@@ -16,6 +16,11 @@ class AuxOutputConfig:
     enable_return_routed_experts: bool = False
     """Capture and return routed-experts auxiliary outputs."""
 
+    enable_return_indexer_topk: bool = False
+    """Store the top-k positions each sparse-attention indexer layer selects
+    in the objects beside the routed experts. Needs `object_key_prefix` and
+    `enable_return_routed_experts`."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -38,12 +43,26 @@ class AuxOutputConfig:
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
+        if self.enable_return_indexer_topk and not (
+            prefix is not None and self.enable_return_routed_experts
+        ):
+            raise ValueError(
+                "enable_return_indexer_topk needs object_key_prefix and "
+                "enable_return_routed_experts."
+            )
         return self
 
     @property
     def enabled(self) -> bool:
         """Whether any execution auxiliary output is enabled."""
         return self.enable_return_routed_experts
+
+    @property
+    def aux_fields(self) -> set[str]:
+        """The auxiliary outputs that the objects store besides the routed
+        experts."""
+        enabled = {"indexer_topk": self.enable_return_indexer_topk}
+        return {name for name, on in enabled.items() if on}
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to

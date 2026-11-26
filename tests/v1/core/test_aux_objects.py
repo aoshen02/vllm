@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import regex as re
 import torch
-from safetensors.numpy import save
+from safetensors.numpy import load, save
 
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
@@ -26,6 +26,7 @@ from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
     send_listed_abort_outputs,
 )
+from vllm.distributed.aux_output_connector.fields import AuxFieldCapturer
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
     aux_object_cache_salt,
@@ -104,9 +105,17 @@ def _requests(
     return out
 
 
+def _capturer_config(**aux_output_config):
+    return SimpleNamespace(
+        aux_output_config=SimpleNamespace(aux_fields=set(), **aux_output_config),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=0),
+    )
+
+
 def _worker(store):
     worker = object.__new__(ObjectAuxOutputWorkerConnector)
     worker._capturer = Mock()
+    worker._field_capturer = AuxFieldCapturer(torch.nn.Module(), _capturer_config())
     worker._writer = AuxObjectWriter(store, timeout_s=600.0)
     worker._runs = {}
     worker._generation = 0
@@ -586,17 +595,95 @@ def test_dropped_object_recomputes_through_worker_and_scheduler_output():
     )
 
 
+def _indexer_rows(routed_experts):
+    return routed_experts.reshape(len(routed_experts), 2, 3).astype(np.int32) - 1
+
+
+class _FieldCapturer(AuxFieldCapturer):
+    """The worker's field capturer, whose indexer top-k rows are the
+    routed-experts rows of the step, which tag the computation of each
+    position, in another shape and dtype."""
+
+    def __init__(self, worker):
+        super().__init__(torch.nn.Module(), _capturer_config())
+        routing = worker._capturer.snapshot_routing_data
+        self._snapshots["indexer_topk"] = lambda num_rows: torch.from_numpy(
+            _indexer_rows(routing.return_value.numpy())
+        )
+
+
+@pytest.mark.parametrize(
+    "async_scheduling,queue_size,lookahead",
+    [(False, 1, 0), (True, 2, 0), (True, 2, 1)],
+    ids=["sync", "async", "async-lookahead"],
+)
+def test_objects_hold_the_enabled_fields_of_the_positions_they_hold(
+    async_scheduling, queue_size, lookahead
+):
+    # Requests share prompts under preemptions and prefix-cache hits: every
+    # object holds, for each position, the enabled fields of the computation
+    # whose routed experts it holds.
+    engine = _Engine(
+        async_scheduling=async_scheduling, num_blocks=20, max_num_batched_tokens=64
+    )
+    engine.worker._field_capturer = _FieldCapturer(engine.worker)
+    pending = [
+        *_requests([f"0-{i}" for i in range(4)], 70, 27, lookahead=lookahead),
+        *_requests([f"1-{i}" for i in range(3)], 102, 27, lookahead=lookahead),
+    ]
+
+    def before_step(step, _):
+        engine.version = step // 4
+        if step % 2 == 0 and pending:
+            engine.scheduler.add_request(pending.pop(0))
+
+    engine.scheduler.add_request(pending.pop(0))
+    PipelinedEngine(engine.scheduler, queue_size=queue_size).run(
+        before_step=before_step
+    )
+    engine.close()
+    assert engine.num_hits and len(engine.finals) == 7
+    for _, objects, _, _ in engine.finals:
+        for key, start, end in objects:
+            fields = load(engine.client.objects[key])
+            assert set(fields) == {"routed_experts", "indexer_topk"}
+            assert len(fields["routed_experts"]) >= end - start
+            np.testing.assert_array_equal(
+                fields["indexer_topk"], _indexer_rows(fields["routed_experts"])
+            )
+
+
+@pytest.mark.parametrize(
+    "routed_experts,key_prefix,error",
+    [(True, "job", None), (True, None, "needs"), (False, "job", "needs")],
+    ids=["objects", "inline", "no-routed-experts"],
+)
+def test_indexer_topk_needs_object_routed_experts(routed_experts, key_prefix, error):
+    def make():
+        return AuxOutputConfig(
+            enable_return_routed_experts=routed_experts,
+            enable_return_indexer_topk=True,
+            object_key_prefix=key_prefix,
+        )
+
+    if error is None:
+        assert make().aux_fields == {"indexer_topk"}
+    else:
+        with pytest.raises(ValueError, match=error):
+            make()
+
+
 @pytest.mark.parametrize("rows_first", [False, True], ids=["on-output", "on-step"])
 def test_object_run_and_worker_step_batching(rows_first):
     # _ObjectRun writes rows in position order and keeps taken objects immutable.
     rows = np.arange(48 * 6, dtype=np.uint8).reshape(48, 3, 2)
     run = _ObjectRun(_BLOCK)
-    run.add(0, rows[:40])
+    run.add(0, {"routed_experts": rows[:40]})
     for pos in range(40, 47):
-        run.add(pos, rows[pos : pos + 1])
+        run.add(pos, {"routed_experts": rows[pos : pos + 1]})
     run.writes = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47)]
     objs = run.take_ready()
-    run.add(47, rows[47:])
+    run.add(47, {"routed_experts": rows[47:]})
     run.writes = [("b2", 32, 48)]
     objs += run.take_ready()
     spans = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47), ("b2", 32, 48)]
@@ -604,7 +691,7 @@ def test_object_run_and_worker_step_batching(rows_first):
         (k, save({"routed_experts": rows[s:e]})) for k, s, e in spans
     ]
     saved_b2 = objs[-1][1]["routed_experts"].copy()
-    run.add(16, np.full((24, 3, 2), 255, dtype=np.uint8))
+    run.add(16, {"routed_experts": np.full((24, 3, 2), 255, dtype=np.uint8)})
     np.testing.assert_array_equal(objs[-1][1]["routed_experts"], saved_b2)
 
     # Worker batches all ready objects of a step into one writer.put call.
