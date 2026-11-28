@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import AuxOutputConfig, CUDAGraphMode
+from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 from vllm.forward_context import (
     BatchDescriptor,
     ForwardContext,
@@ -72,7 +73,7 @@ def state(monkeypatch, request):
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.enable_expert_parallel = False
     cfg.parallel_config.prefill_context_parallel_size = getattr(request, "param", 1)
-    cfg.aux_output_config.enable_return_routed_experts = False
+    cfg.aux_output_config = AuxOutputConfig()
     cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     layers = DecoderReplayLayers(WINDOW, MagicMock(), MagicMock(), set(), "swa_first")
@@ -366,9 +367,14 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
 
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
-def test_aux_output_requests_keep_every_routing_row(state, cg_mode):
-    """R3 needs every prefill row even when final logits only need the window."""
-    state.vllm_config.aux_output_config.enable_return_routed_experts = True
+@pytest.mark.parametrize("mask_trimmed", [False, True], ids=["every-row", "masked"])
+def test_aux_output_requests_keep_every_routing_row(state, cg_mode, mask_trimmed):
+    """R3 needs every prefill row even when final logits only need the window,
+    unless trimmed rows are masked."""
+    state.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True,
+        mask_trimmed_routed_experts=mask_trimmed,
+    )
     for index in range(3):
         state.add_request(
             index,
@@ -380,10 +386,52 @@ def test_aux_output_requests_keep_every_routing_row(state, cg_mode):
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
     state.decoder_replay_layers.trim_threshold = WINDOW + 1
     replay, _ = _prepare(state, batch, cg_mode)
-    if cg_mode == CUDAGraphMode.NONE:
+    if mask_trimmed:
+        assert torch.equal(replay.rows, torch.tensor(REPLAY_ROWS, device=DEVICE))
+    elif cg_mode == CUDAGraphMode.NONE:
         assert replay is None
     else:
         torch.testing.assert_close(replay.rows, torch.arange(401, device=DEVICE))
+
+
+def test_masked_capture_restores_batch_rows(state):
+    """The worker moves the replay layers' packed capture to batch rows and
+    marks the trimmed rows; the layers before them keep every row."""
+    state.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True, mask_trimmed_routed_experts=True
+    )
+    for index in range(3):
+        state.add_request(
+            index, SimpleNamespace(replay_start=0, sampling_params=SamplingParams())
+        )
+    layers = state.decoder_replay_layers
+    layers.start_layer = 1
+    batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
+    replay, _ = _prepare(state, batch, CUDAGraphMode.NONE)
+    capturer = RoutedExpertsCapturer.__new__(RoutedExpertsCapturer)
+    capturer.dp_rank, capturer.tp_size = 0, 1
+    capturer.restore_rows = capturer._restore_local_topk_ids
+    capturer.output_dtype = torch.uint16
+    capturer.device_buffer = torch.zeros((1024, 2, 1), dtype=torch.int32, device=DEVICE)
+    batch_rows = torch.arange(401, device=DEVICE)[:, None]
+    outer = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        batch_descriptor=BatchDescriptor(num_tokens=401),
+    )
+    with override_forward_context(outer):
+        capturer.capture(0, batch_rows)
+    with override_forward_context(replay.forward_context):
+        capturer.capture(1, batch_rows[replay.rows])
+    worker = AuxOutputWorkerConnector.__new__(AuxOutputWorkerConnector)
+    worker._capturer = capturer
+    worker._mask_trimmed_rows(layers, 401)
+    snapshot = capturer.snapshot_routing_data(401).int()
+    expected = torch.full((401,), 65535, dtype=torch.int32, device=DEVICE)
+    expected[REPLAY_ROWS] = torch.tensor(REPLAY_ROWS, device=DEVICE, dtype=torch.int32)
+    assert torch.equal(snapshot[:, 0, 0], batch_rows[:, 0].int())
+    assert torch.equal(snapshot[:, 1, 0], expected)
 
 
 def test_replay_batch_keeps_adaptive_verification_query_bound(state):

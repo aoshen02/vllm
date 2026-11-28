@@ -65,6 +65,31 @@ def test_aux_output_capture_changes_compilation_hash():
     assert hash_config(disabled) != hash_config(enabled)
 
 
+@pytest.mark.parametrize(
+    "enable,mask_trimmed,expected",
+    [(False, False, False), (True, False, True), (True, True, False)],
+    ids=["off", "every-row", "masked"],
+)
+def test_routed_experts_capture_needs_every_row_unless_masked(
+    enable, mask_trimmed, expected
+):
+    args = EngineArgs(
+        enable_return_routed_experts=enable,
+        aux_output_config={"mask_trimmed_routed_experts": mask_trimmed},
+    )
+
+    assert args.aux_output_config.captures_every_row is expected
+
+
+def test_mask_trimmed_routed_experts_keeps_compilation_hash():
+    every_row = AuxOutputConfig(enable_return_routed_experts=True)
+    masked = AuxOutputConfig(
+        enable_return_routed_experts=True, mask_trimmed_routed_experts=True
+    )
+
+    assert hash_config(every_row) == hash_config(masked)
+
+
 def test_legacy_routed_experts_flag_updates_aux_output_config():
     args = EngineArgs(enable_return_routed_experts=True)
 

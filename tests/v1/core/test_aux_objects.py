@@ -129,6 +129,7 @@ def _worker(store):
     worker._pending_outputs = []
     worker._lock = threading.Lock()
     worker._max_concurrent_batches = 2
+    worker._replay_layers = None
     return worker
 
 

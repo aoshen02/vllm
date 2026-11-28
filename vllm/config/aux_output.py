@@ -32,6 +32,10 @@ class AuxOutputConfig:
     """Keyword arguments of the object store's `create`, e.g.
     `MooncakeAuxObjectStore.create`."""
 
+    mask_trimmed_routed_experts: bool = False
+    """Keep DeepSeek-V4.1's decoder replay trimming prompt rows; their routed
+    experts in the replay layers are -1. Other models ignore it."""
+
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
         prefix = self.object_key_prefix
@@ -44,11 +48,19 @@ class AuxOutputConfig:
         """Whether any execution auxiliary output is enabled."""
         return self.enable_return_routed_experts
 
+    @property
+    def captures_every_row(self) -> bool:
+        """Whether every prompt row must run every layer for its routed experts."""
+        return (
+            self.enable_return_routed_experts and not self.mask_trimmed_routed_experts
+        )
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
         """
         ignored_factors = {
+            "mask_trimmed_routed_experts",
             "max_bytes",
             "object_key_prefix",
             "object_store",
