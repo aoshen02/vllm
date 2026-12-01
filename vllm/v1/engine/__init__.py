@@ -3,7 +3,7 @@
 
 import enum
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -351,6 +351,61 @@ class UtilityOutput(
     result: UtilityResult | None = None
 
 
+class PackedOutputField(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    gc=False,
+):  # type: ignore[call-arg]
+    """One per-output array field of every output in a message, batched."""
+
+    # The EngineCoreOutput field, a key of _PACKED_OUTPUT_FIELDS.
+    name: str
+    # Per component, the outputs' arrays concatenated in output order: numpy
+    # fields fill `arrays`, torch fields fill `tensors`, the other stays empty.
+    arrays: list[np.ndarray | None]
+    tensors: list[torch.Tensor | None]
+    # Per component, the row count of each output; -1 where it has none. An
+    # output whose first component is -1 does not have the field.
+    rows: list[list[int]]
+
+
+# EngineCoreOutput fields that pack_for_transport batches: a field value to its
+# component arrays (None if it cannot be batched), back, and whether the
+# components are torch tensors rather than numpy arrays.
+def _no_cu(v: Any, n: int) -> Any:
+    return None if v.cu_num_generated_tokens is not None else v[:n]
+
+
+def _rows_tensor(v: torch.Tensor) -> tuple[torch.Tensor] | None:
+    return (v,) if v.dim() > 0 and v.is_cpu else None
+
+
+_PACKED_OUTPUT_FIELDS: dict[
+    str, tuple[Callable[[Any], Any], Callable[[Any], Any], bool]
+] = {
+    "new_logprobs": (
+        lambda v: _no_cu(v, 3),
+        lambda parts: LogprobsLists(*parts),
+        False,
+    ),
+    "routed_experts": (lambda v: (v,), lambda parts: parts[0], False),
+    "new_sampling_mask": (
+        lambda v: _no_cu(v, 2),
+        lambda parts: SamplingMaskLists(*parts),
+        False,
+    ),
+    "new_prompt_logprobs_tensors": (
+        lambda v: (
+            None if v.cu_num_generated_tokens_tensor is not None else _no_cu(v, 3)
+        ),
+        lambda parts: LogprobsTensors(*parts),
+        True,
+    ),
+    "prompt_token_id_logprobs": (_rows_tensor, lambda parts: parts[0], True),
+    "pooling_output": (_rows_tensor, lambda parts: parts[0], True),
+}
+
+
 class EngineCoreOutputs(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -380,9 +435,76 @@ class EngineCoreOutputs(
     # Weight version used for this step.
     weight_version: str | None = None
 
+    # Per-output array fields batched for transport; see pack_for_transport.
+    packed_fields: list[PackedOutputField] | None = None
+
     def __post_init__(self):
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
+
+    def pack_for_transport(self) -> None:
+        """Batch the outputs' per-output array fields before serialization.
+
+        Sent per output, every array costs a separate encode, send and decode
+        per request per step, which dominates the front end's output handling
+        at high concurrency. Batched, each field costs one array per component
+        per step. A field is sent per output as before when fewer than two
+        outputs have it or its arrays differ in dtype or trailing shape.
+        """
+        packed = []
+        for name, (to_arrays, _, is_torch) in _PACKED_OUTPUT_FIELDS.items():
+            values = [getattr(o, name) for o in self.outputs]
+            parts = [None if v is None else to_arrays(v) for v in values]
+            present = [p for p in parts if p is not None]
+            if len(present) < 2 or len(present) != sum(v is not None for v in values):
+                continue
+            arrays: list[Any] = []
+            rows: list[list[int]] = []
+            cat = torch.cat if is_torch else np.concatenate
+            for c in range(len(present[0])):
+                column = [p[c] for p in present if p[c] is not None]
+                if any(
+                    a.dtype != column[0].dtype or a.shape[1:] != column[0].shape[1:]
+                    for a in column
+                ):
+                    break
+                arrays.append(cat(column) if column else None)
+                rows.append(
+                    [-1 if p is None or p[c] is None else len(p[c]) for p in parts]
+                )
+            else:
+                packed.append(
+                    PackedOutputField(
+                        name,
+                        [] if is_torch else arrays,
+                        arrays if is_torch else [],
+                        rows,
+                    )
+                )
+                for o in self.outputs:
+                    setattr(o, name, None)
+        self.packed_fields = packed or None
+
+    def unpack_after_transport(self) -> None:
+        """Give each output its rows of the batched fields back, as views."""
+        for field in self.packed_fields or ():
+            _, from_arrays, is_torch = _PACKED_OUTPUT_FIELDS[field.name]
+            components = field.tensors if is_torch else field.arrays
+            starts = [0] * len(components)
+            for i, output in enumerate(self.outputs):
+                if field.rows[0][i] < 0:
+                    continue
+                parts = []
+                for c, array in enumerate(components):
+                    n = field.rows[c][i]
+                    if n < 0:
+                        parts.append(None)
+                        continue
+                    assert array is not None
+                    parts.append(array[starts[c] : starts[c] + n])
+                    starts[c] += n
+                setattr(output, field.name, from_arrays(parts))
+        self.packed_fields = None
 
 
 class EngineCoreRequestType(enum.Enum):

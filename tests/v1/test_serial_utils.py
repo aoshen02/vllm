@@ -584,3 +584,133 @@ def test_zero_copy_frames_survive_without_caller_side_references():
         assert torch.equal(decoded.prompt_embeds, expected)
         push.close(linger=0)
         pull.close(linger=0)
+
+
+def _logprobs(rng, rows, width=4, dtype=np.float32):
+    from vllm.v1.outputs import LogprobsLists
+
+    return LogprobsLists(
+        rng.integers(0, 1000, (rows, width), dtype=np.int32),
+        rng.standard_normal((rows, width)).astype(dtype),
+        rng.integers(0, 10, rows, dtype=np.int32),
+    )
+
+
+def _routed_experts(rng, rows, dtype=np.uint8):
+    return rng.integers(0, 64, (rows, 3, 2)).astype(dtype)
+
+
+def _sampling_mask(rng, positions):
+    from vllm.v1.outputs import SamplingMaskLists
+
+    sizes = rng.integers(1, 5, positions)
+    token_ids = rng.integers(0, 1000, sizes.sum(), dtype=np.int64)
+    if positions == 1:
+        return SamplingMaskLists(token_ids)
+    return SamplingMaskLists(token_ids, np.concatenate([[0], np.cumsum(sizes)]))
+
+
+def _prompt_logprobs(rng, rows, width=4):
+    from vllm.v1.outputs import LogprobsTensors
+
+    return LogprobsTensors(
+        torch.from_numpy(rng.integers(0, 1000, (rows, width))),
+        torch.from_numpy(rng.standard_normal((rows, width)).astype(np.float32)),
+        torch.from_numpy(rng.integers(0, 10, rows)),
+    )
+
+
+def _tensor(rng, *shape):
+    return torch.from_numpy(rng.standard_normal(shape).astype(np.float32))
+
+
+def _bf16_tensor(rng, *shape):
+    return _tensor(rng, *shape).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("field", "values", "packed"),
+    [
+        # Outputs without the field and multi-token (spec decode) outputs.
+        ("new_logprobs", [(_logprobs, 1), None, (_logprobs, 3), (_logprobs, 1)], True),
+        ("routed_experts", [(_routed_experts, 5), None, (_routed_experts, 1)], True),
+        # Single-position masks have no offsets; multi-position masks do.
+        ("new_sampling_mask", [(_sampling_mask, 1), None, (_sampling_mask, 3)], True),
+        ("new_sampling_mask", [(_sampling_mask, 1), (_sampling_mask, 1)], True),
+        # Torch fields; prompt logprobs arrive in chunks of different lengths.
+        (
+            "new_prompt_logprobs_tensors",
+            [(_prompt_logprobs, 7), None, (_prompt_logprobs, 2)],
+            True,
+        ),
+        ("prompt_token_id_logprobs", [(_tensor, 7), (_tensor, 2)], True),
+        ("pooling_output", [(_tensor, 3, 8), None, (_tensor, 1, 8)], True),
+        (
+            "pooling_output",
+            [(_bf16_tensor, 8), (_bf16_tensor, 8)],
+            True,
+        ),
+        # A scalar pooling output has no rows to batch.
+        ("pooling_output", [(_tensor,), (_tensor,)], False),
+        # Nothing to batch.
+        ("new_logprobs", [(_logprobs, 1), None], False),
+        # Trailing shape or dtype differs within the message: sent per output.
+        ("new_logprobs", [(_logprobs, 1, 4), (_logprobs, 1, 6)], False),
+        (
+            "routed_experts",
+            [(_routed_experts, 1, np.uint8), (_routed_experts, 1, np.int16)],
+            False,
+        ),
+    ],
+    ids=[
+        "logprobs-mixed",
+        "routed-experts",
+        "mask-offsets-mixed",
+        "mask-no-offsets",
+        "prompt-logprobs",
+        "prompt-token-id-logprobs",
+        "pooling-rows",
+        "pooling-bf16",
+        "pooling-scalar",
+        "single-output",
+        "shape-differs",
+        "dtype-differs",
+    ],
+)
+def test_packed_output_field_roundtrip(field, values, packed):
+    from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+
+    rng = np.random.default_rng(0)
+    expected = [None if v is None else v[0](rng, *v[1:]) for v in values]
+    sent = EngineCoreOutputs(
+        outputs=[
+            EngineCoreOutput(request_id=f"r{i}", new_token_ids=[i], **{field: v})
+            for i, v in enumerate(expected)
+        ]
+    )
+    sent.pack_for_transport()
+    assert (sent.packed_fields is not None) == packed
+
+    received = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(sent))
+    received.unpack_after_transport()
+
+    assert received.packed_fields is None
+    for want, output in zip(expected, received.outputs):
+        got = getattr(output, field)
+        if want is None:
+            assert got is None
+            continue
+        leaf = (np.ndarray, torch.Tensor)
+        want_arrays = (want,) if isinstance(want, leaf) else tuple(want)
+        got_arrays = (got,) if isinstance(got, leaf) else tuple(got)
+        assert type(got) is type(want)
+        for want_arr, got_arr in zip(want_arrays, got_arrays, strict=True):
+            if want_arr is None:
+                assert got_arr is None
+                continue
+            assert type(got_arr) is type(want_arr)
+            assert got_arr.dtype == want_arr.dtype
+            if isinstance(want_arr, torch.Tensor):
+                assert torch.equal(got_arr, want_arr)
+            else:
+                np.testing.assert_array_equal(got_arr, want_arr)
