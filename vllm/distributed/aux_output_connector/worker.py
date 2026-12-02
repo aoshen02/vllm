@@ -43,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.utils.math_utils import cdiv, round_up
 
 if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -182,6 +183,11 @@ class AuxOutputWorkerConnector:
         bind_routed_experts_capturer(model, capturer)
         self._capturer = capturer
         self._vllm_config = vllm_config
+        self._replay_layers: DecoderReplayLayers | None = (
+            getattr(model, "decoder_replay_layers", None)
+            if vllm_config.aux_output_config.mask_trimmed_routed_experts
+            else None
+        )
         self._store: BackgroundBlockObjectStore | None = None
         self._buffer: RoutedExpertsBuffer | None = None
         self._writer: AuxObjectWriter | None = None
@@ -237,6 +243,8 @@ class AuxOutputWorkerConnector:
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        if self._replay_layers is not None:
+            self._mask_trimmed_rows(self._replay_layers, num_rows)
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
@@ -255,6 +263,18 @@ class AuxOutputWorkerConnector:
                 if state.run is not None:
                     pending_output.runs[request_id] = state.run
         return pending_output
+
+    def _mask_trimmed_rows(self, layers: DecoderReplayLayers, num_rows: int) -> None:
+        """Move the replay layers' rows, captured packed by the replay batch, to
+        their batch rows, and set the rows it trimmed to -1 in those layers."""
+        replay_batch = layers.replay_batch
+        if replay_batch is None or replay_batch.rows.numel() == num_rows:
+            return
+        rows = replay_batch.rows
+        buffer = self._capturer.device_buffer[:num_rows, layers.start_layer :]
+        kept = buffer[: rows.numel()].clone()
+        buffer.fill_(-1)
+        buffer.index_copy_(0, rows, kept)
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Commit one consumed R3 snapshot and build request outputs.

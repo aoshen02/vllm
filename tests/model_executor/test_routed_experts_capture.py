@@ -765,7 +765,10 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
     assert result is connector
 
 
-def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatch):
+@pytest.mark.parametrize("mask_trimmed", [False, True], ids=["every-row", "masked"])
+def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
+    monkeypatch, mask_trimmed
+):
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
     capturer = Mock()
@@ -780,7 +783,10 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
     )
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=True),
+        aux_output_config=SimpleNamespace(
+            enable_return_routed_experts=True,
+            mask_trimmed_routed_experts=mask_trimmed,
+        ),
         kv_transfer_config=None,
         max_concurrent_batches=2,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
@@ -799,6 +805,8 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
         vllm_config=config,
     )
     bind.assert_called_once_with(model, capturer)
+    replay_layers = model.decoder_replay_layers if mask_trimmed else None
+    assert connector._replay_layers is replay_layers
     connector.begin_step(Mock())
     assert connector.prepare_output(Mock()) is None
     capturer.snapshot_routing_data.assert_not_called()
@@ -828,7 +836,11 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsBuffer", buffer_constructor)
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(max_bytes=None, object_key_prefix=None),
+        aux_output_config=SimpleNamespace(
+            max_bytes=None,
+            object_key_prefix=None,
+            mask_trimmed_routed_experts=False,
+        ),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),

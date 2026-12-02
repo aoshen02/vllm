@@ -35,6 +35,13 @@ from vllm.distributed.aux_output_connector.store import (
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+    RoutedExpertsCapturer,
+)
+from vllm.models.deepseek_v41.decoder_replay_layers import (
+    DecoderReplayLayers,
+    ReplayBatch,
+)
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import async_utils
@@ -216,6 +223,7 @@ def _make_worker(
     worker._lock = threading.Lock()
     worker._max_concurrent_batches = max_concurrent_batches
     worker._writer = None
+    worker._replay_layers = None
     return worker
 
 
@@ -352,6 +360,69 @@ def test_finished_request_teardown_waits_for_pending_output(num_pending):
     # The finished request's store keys must be released after commit.
     assert not worker._store._references
     worker.close()
+
+
+class TestMaskTrimmedRows:
+    """A decode (row 0) and a 5-row prefill (rows 1-5) whose replay batch kept
+    rows 0, 3, 4 and 5; layers 1 and 2 are the replay layers."""
+
+    KEPT = [0, 3, 4, 5]
+
+    @staticmethod
+    def _capture() -> torch.Tensor:
+        rows = torch.full((8, *_SHAPE), 77, dtype=torch.int32)
+        rows[:6, 0] = torch.arange(6)[:, None] * 2 + torch.arange(2)
+        packed = torch.tensor(TestMaskTrimmedRows.KEPT)[:, None, None]
+        rows[:4, 1:] = 100 + packed * 4 + torch.arange(4).view(1, 2, 2)
+        return rows
+
+    @pytest.mark.parametrize(
+        "mask_trimmed,kept,masked",
+        [
+            (True, KEPT, True),
+            (True, None, False),
+            (True, list(range(6)), False),
+            (False, KEPT, False),
+        ],
+        ids=["trimmed", "no-replay-batch", "keeps-every-row", "option-off"],
+    )
+    @pytest.mark.parametrize("dtype", [torch.uint8, torch.uint16])
+    def test_snapshot(self, mask_trimmed, kept, masked, dtype):
+        worker = _make_worker(2)
+        capturer = RoutedExpertsCapturer.__new__(RoutedExpertsCapturer)
+        capturer.output_dtype = dtype
+        capturer.device_buffer = self._capture()
+        worker._capturer = capturer
+        layers = DecoderReplayLayers(1, Mock(), Mock(), set(), "swa", start_layer=1)
+        if kept is not None:
+            layers.replay_batch = ReplayBatch(torch.tensor(kept), Mock())
+        if mask_trimmed:
+            worker._replay_layers = layers
+        worker.begin_step(
+            _metadata(
+                0,
+                [
+                    _request_metadata("decode", 4, 1, 4, []),
+                    _request_metadata("prefill", 0, 5, 0, []),
+                ],
+                {},
+            ).metadata
+        )
+        pending = worker.prepare_output(
+            _input_batch(["decode", "prefill"], np.array([4, 0]), np.array([0, 1, 6]))
+        )
+        assert pending is not None
+        snapshot = pending.routed_experts_gpu
+        expected = self._capture()[:6]
+        if masked:
+            expected[:, 1:] = -1
+            expected[self.KEPT, 1:] = self._capture()[:4, 1:]
+        assert snapshot.dtype == dtype
+        assert torch.equal(snapshot.int(), expected.to(dtype).int())
+        if masked:
+            all_bits = (1 << 8 * dtype.itemsize) - 1
+            assert snapshot.int()[1, 1:].unique().item() == all_bits
+        worker.close()
 
 
 def test_pending_outputs_bounded_by_max_concurrent_batches():
