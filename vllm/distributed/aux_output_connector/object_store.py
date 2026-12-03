@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from urllib.parse import quote
 
 import numpy as np
 import regex as re
+import torch
 from safetensors.numpy import load, save
 
 from vllm.distributed.aux_output_connector.store import BlockObjectStoreError
@@ -203,6 +205,75 @@ def client_cache_salt(cache_salt: str | None) -> str | None:
     return salt if salt is None or isinstance(salt, str) else cache_salt
 
 
+class AuxObjectCorrupted(ValueError):
+    """An object that does not parse or does not match its checksum."""
+
+
+class AuxRowsMisaligned(ValueError):
+    """Rows that are not those of the tokens they were placed next to.
+
+    `index` is the first misaligned row, `position` the position the trainer
+    placed it at, and `offset` the position it was computed for minus
+    `position`: nonzero for rows shifted against their tokens, 0 for rows of
+    other tokens at the same position, such as another sample's."""
+
+    def __init__(self, message: str, index: int, position: int, offset: int):
+        super().__init__(message)
+        self.index = index
+        self.position = position
+        self.offset = offset
+
+    def __reduce__(self):
+        return type(self), (self.args[0], self.index, self.position, self.offset)
+
+
+def _checksum(fields: dict[str, np.ndarray], metadata: dict[str, str]) -> str:
+    """CRC-32 of the metadata other than the checksum, and of the arrays with
+    their names, dtypes and shapes."""
+    rest = sorted((k, v) for k, v in metadata.items() if k != "crc32")
+    crc = zlib.crc32(json.dumps(rest).encode())
+    for name in sorted(fields):
+        array = np.ascontiguousarray(fields[name])
+        crc = zlib.crc32(f"{name}:{array.dtype.str}:{array.shape}".encode(), crc)
+        crc = zlib.crc32(array, crc)
+    return f"{crc:08x}"
+
+
+def _load(key: str, data: bytes) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+    """The arrays and metadata of an object, checked against its checksum.
+    Objects written without metadata are not checked."""
+    try:
+        size = int.from_bytes(data[:8], "little")
+        metadata = json.loads(data[8 : 8 + size]).get("__metadata__") or {}
+        fields = load(data)
+    except Exception as e:
+        raise AuxObjectCorrupted(
+            f"auxiliary-output object {key!r} does not parse"
+        ) from e
+    if metadata and metadata.get("crc32") != _checksum(fields, metadata):
+        raise AuxObjectCorrupted(
+            f"auxiliary-output object {key!r} does not match its checksum"
+        )
+    return fields, metadata
+
+
+def _get(store: AuxObjectStore, key: str, deadline: float, timeout_s: float) -> bytes:
+    while (data := store.get(key)) is None:
+        if (reason := store.get(_drop_marker(key))) is not None:
+            if (data := store.get(key)) is not None:
+                break
+            raise BlockObjectStoreError(
+                f"auxiliary-output object {key!r} is missing, and the engine "
+                f"dropped it: {reason.decode()}"
+            )
+        if time.monotonic() >= deadline:
+            raise BlockObjectStoreError(
+                f"auxiliary-output object {key!r} is missing after {timeout_s}s"
+            )
+        time.sleep(0.05)
+    return data
+
+
 def read_aux_rows(
     store: AuxObjectStore,
     keys: Sequence[str],
@@ -212,23 +283,110 @@ def read_aux_rows(
     """Concatenate `field` of the objects `keys`; wait up to `timeout_s` in
     total for objects still being written, unless the engine dropped them."""
     deadline = time.monotonic() + timeout_s
-    parts = []
-    for key in keys:
-        while (data := store.get(key)) is None:
-            if (reason := store.get(_drop_marker(key))) is not None:
-                if (data := store.get(key)) is not None:
-                    break
-                raise BlockObjectStoreError(
-                    f"auxiliary-output object {key!r} is missing, and the engine "
-                    f"dropped it: {reason.decode()}"
-                )
-            if time.monotonic() >= deadline:
-                raise BlockObjectStoreError(
-                    f"auxiliary-output object {key!r} is missing after {timeout_s}s"
-                )
-            time.sleep(0.05)
-        parts.append(load(data)[field])
+    parts = [
+        _load(key, _get(store, key, deadline, timeout_s))[0][field] for key in keys
+    ]
     return np.concatenate(parts) if parts else np.empty(0)
+
+
+def read_aux_spans(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    field: str = "routed_experts",
+    timeout_s: float = 600.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read positions `[start, end)` of object `key` for each `(key, start,
+    end)`, in order: an `aux_objects` listing as returned, or as spliced onto
+    a trajectory. The spans must abut: a gap masks the sample. Return the rows
+    of `field`, the token ids they were computed for, and their positions, for
+    `verify_aux_rows`. Waits up to `timeout_s` in total for objects that are
+    still being written."""
+    deadline = time.monotonic() + timeout_s
+    rows, token_ids, positions = [], [], []
+    for index, (key, start, end) in enumerate(spans):
+        if index and start != spans[index - 1][2]:
+            raise ValueError(
+                f"auxiliary-output span {key!r} starts at {start}, not at the "
+                f"end of the span before it, {spans[index - 1][2]}"
+            )
+        fields, metadata = _load(key, _get(store, key, deadline, timeout_s))
+        if (
+            "crc32" not in metadata
+            or "start" not in metadata
+            or "token_ids" not in fields
+        ):
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} has no token ids or checksum"
+            )
+        if len(fields[field]) != len(fields["token_ids"]):
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} holds {len(fields[field])} rows "
+                f"of {field!r} for {len(fields['token_ids'])} token ids"
+            )
+        first = int(metadata["start"])
+        last = first + len(fields["token_ids"])
+        if not first <= start <= end <= last:
+            raise ValueError(
+                f"positions [{start}, {end}) are not in auxiliary-output object "
+                f"{key!r}, which holds [{first}, {last})"
+            )
+        rows.append(fields[field][start - first : end - first])
+        token_ids.append(fields["token_ids"][start - first : end - first])
+        positions.append(np.arange(start, end, dtype=np.int64))
+    if not rows:
+        return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64)
+    return np.concatenate(rows), np.concatenate(token_ids), np.concatenate(positions)
+
+
+def verify_aux_rows(
+    token_ids: torch.Tensor | np.ndarray,
+    positions: torch.Tensor | np.ndarray,
+    row_token_ids: torch.Tensor | np.ndarray,
+    row_positions: torch.Tensor | np.ndarray,
+    *,
+    mask: torch.Tensor | np.ndarray | None = None,
+) -> None:
+    """Check that the rows placed at `token_ids` and `positions` (a trainer
+    rank's inputs, after splicing, packing or context-parallel sharding) were
+    computed for these tokens at these positions. `row_token_ids` and
+    `row_positions` come from `read_aux_spans` and must go through every step
+    that moves the rows, as the rows do. Positions are indices into the token
+    sequence the engine was sent. Only the rows where `mask` is true are
+    checked, such as the replay mask; all by default. Raises
+    `AuxRowsMisaligned`."""
+    expected = torch.as_tensor(token_ids).reshape(-1)
+    device = expected.device
+    position = torch.as_tensor(positions, device=device).reshape(-1)
+    row_token = torch.as_tensor(row_token_ids, device=device).reshape(-1)
+    row_position = torch.as_tensor(row_positions, device=device).reshape(-1)
+    selected = (
+        torch.ones_like(expected, dtype=torch.bool)
+        if mask is None
+        else torch.as_tensor(mask, device=device).reshape(-1).bool()
+    )
+    tensors = (expected, position, row_token, row_position, selected)
+    if len({t.numel() for t in tensors}) > 1:
+        raise ValueError(
+            f"{expected.numel()} token ids, {position.numel()} positions, "
+            f"{row_token.numel()} rows bound to {row_position.numel()} positions "
+            f"and a mask of {selected.numel()}"
+        )
+    bad = selected & ((row_token != expected) | (row_position != position))
+    if not bool(bad.any()):
+        return
+    num_mismatched = int(bad.sum())
+    index = int(bad.nonzero()[0, 0])
+    at = int(position[index])
+    offset = int(row_position[index]) - at
+    raise AuxRowsMisaligned(
+        f"{num_mismatched} auxiliary-output rows are misaligned; the first, "
+        f"row {index} at position {at}, was computed for token "
+        f"{int(row_token[index])} at position {at + offset} (offset {offset}), "
+        f"not token {int(expected[index])}",
+        index,
+        at,
+        offset,
+    )
 
 
 def _drop_marker(key: str) -> str:
@@ -301,7 +459,8 @@ _RETRY_INTERVAL_S = 0.2
 _FULL_WARNING_INTERVAL_S = 10.0
 _MAX_QUEUED_BATCHES = 256
 
-AuxObjects = list[tuple[str, dict[str, np.ndarray]]]
+AuxObjects = list[tuple[str, dict[str, np.ndarray], dict[str, str]]]
+"""`(key, fields, metadata)`; the writer adds the checksum to the metadata."""
 
 
 @dataclass(slots=True)
@@ -312,13 +471,14 @@ class _Batch:
 
 class AuxObjectWriter:
     """Write objects in the background, as safetensors with one array per
-    field. A batch not written within `timeout_s` of being queued is dropped:
-    the store refused it until then (refusals are retried every
-    `_RETRY_INTERVAL_S`), or it was still queued behind a put that had not
-    returned. A batch whose put fails otherwise is dropped at once. Each of
-    its objects gets a drop marker that readers stop at, which names the cause.
-    Once a batch the store refuses has waited `_FULL_WARNING_INTERVAL_S`, a
-    warning at most that often says how long it has waited.
+    field and the CRC-32 of the arrays in the metadata. A batch not written
+    within `timeout_s` of being queued is dropped: the store refused it until
+    then (refusals are retried every `_RETRY_INTERVAL_S`), or it was still
+    queued behind a put that had not returned. A batch whose put fails
+    otherwise is dropped at once. Each of its objects gets a drop marker that
+    readers stop at, which names the cause. Once a batch the store refuses
+    has waited `_FULL_WARNING_INTERVAL_S`, a warning at most that often says
+    how long it has waited.
     Queuing waits while `_MAX_QUEUED_BATCHES` batches are queued or being
     written, at most until the first of them is written or misses its deadline.
     Once a batch has missed its deadline, until a put succeeds, queuing never
@@ -344,8 +504,8 @@ class AuxObjectWriter:
         self._thread.start()
 
     def put(self, objects: AuxObjects) -> None:
-        """Queue `(key, fields)` objects as one batch: a caller that puts once
-        per step waits at most once per step."""
+        """Queue `(key, fields, metadata)` objects as one batch: a caller that
+        puts once per step waits at most once per step."""
         with self._cond:
             self._expire(time.monotonic())
             while self._num_queued() >= _MAX_QUEUED_BATCHES and not self._failing:
@@ -358,7 +518,7 @@ class AuxObjectWriter:
                 )
                 self._cond.notify_all()
                 return
-            for key, _ in objects:
+            for key, *_ in objects:
                 self._markers.pop(_drop_marker(key), None)
             self._pending.append(_Batch(objects, time.monotonic() + self._timeout_s))
             self._cond.notify_all()
@@ -389,7 +549,7 @@ class AuxObjectWriter:
                         self._expire(time.monotonic())
                     if self._pending:
                         batch = self._active = self._pending.popleft()
-                        for key, _ in batch.objects:
+                        for key, *_ in batch.objects:
                             self._markers.pop(_drop_marker(key), None)
                     else:
                         markers, self._markers = self._markers, {}
@@ -414,7 +574,7 @@ class AuxObjectWriter:
                     self._active = None
                     if error is None:
                         self._failing = False
-                        for key, _ in batch.objects:
+                        for key, *_ in batch.objects:
                             self._markers.pop(_drop_marker(key), None)
                     else:
                         self._drop(batch.objects, error)
@@ -439,7 +599,7 @@ class AuxObjectWriter:
             reason,
         )
         text = str(reason).encode(errors="backslashreplace") or b"?"
-        for key, _ in objects:
+        for key, *_ in objects:
             self._markers.setdefault(_drop_marker(key), text)
             self._dropped.append(key)
 
@@ -450,7 +610,7 @@ class AuxObjectWriter:
         return dropped
 
     def _clear_markers(self, objects: AuxObjects) -> None:
-        for key, _ in objects:
+        for key, *_ in objects:
             marker = _drop_marker(key)
             self._unwritten_markers.pop(marker, None)
             if marker in self._marked:
@@ -473,8 +633,17 @@ class AuxObjectWriter:
         return f"still queued behind another write {self._timeout_s:g} s after queuing"
 
     def _write(self, deadline: float, objects: AuxObjects) -> str | None:
-        keys = [key for key, _ in objects]
-        values = [save(fields) for _, fields in objects]
+        keys = [key for key, _, _ in objects]
+        values = []
+        for _, fields, metadata in objects:
+            # safetensors writes the buffer of a strided array, not its values,
+            # and stores little-endian values.
+            fields = {
+                name: np.ascontiguousarray(a, a.dtype.newbyteorder("<"))
+                for name, a in fields.items()
+            }
+            crc32 = _checksum(fields, metadata)
+            values.append(save(fields, metadata={**metadata, "crc32": crc32}))
         refusal: BlockObjectStoreError | None = None
         while (wait := deadline - time.monotonic()) > 0:
             try:
