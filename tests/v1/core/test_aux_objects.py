@@ -28,11 +28,14 @@ from vllm.distributed.aux_output_connector.connector import (
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
+    _load,
     aux_object_cache_salt,
     aux_salt_dir,
     aux_salt_prefix,
     client_cache_salt,
     read_aux_rows,
+    read_aux_spans,
+    verify_aux_rows,
 )
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
@@ -117,11 +120,14 @@ def _worker(store):
     return worker
 
 
-def _input_batch(request_ids, starts, counts):
+def _input_batch(request_ids, starts, counts, input_ids=None):
     return SimpleNamespace(
         req_ids=request_ids,
         num_computed_tokens_np=np.array(starts),
         query_start_loc_np=np.cumsum([0, *counts]),
+        input_ids=torch.full((sum(counts),), -1, dtype=torch.int32)
+        if input_ids is None
+        else torch.tensor(input_ids, dtype=torch.int32),
     )
 
 
@@ -227,6 +233,8 @@ class _Engine:
             sampled = dict(
                 zip(model_runner_output.req_ids, model_runner_output.sampled_token_ids)
             )
+            if pending.input_ids_gpu is not None:
+                self._fill_input_ids(pending, scheduled, sampled)
             tokens = [sampled.get(r, []) for r in pending.request_ids]
             pending.enqueue_cpu_copy(
                 np.array([len(t) for t in tokens]),
@@ -243,6 +251,20 @@ class _Engine:
                     self.finals.append((req, output.aux_objects, req.num_tokens, False))
                     self.listings[req.request_id] = output.aux_objects
         return outputs
+
+    @staticmethod
+    def _fill_input_ids(pending, scheduled, sampled):
+        # The device fills in the tokens the step's inputs take from earlier
+        # steps; those it keeps are known once it samples.
+        loc = pending.query_start_loc
+        for index, request_id in enumerate(pending.request_ids):
+            start = int(pending.token_starts[index])
+            req = scheduled[request_id]
+            tokens = [*req.all_token_ids, *sampled.get(request_id, [])]
+            for row in range(loc[index], loc[index + 1]):
+                position = start + row - loc[index]
+                known = position < len(tokens)
+                pending.input_ids_gpu[row] = tokens[position] if known else -2
 
     def step(self, scheduler_output, sampled=None):
         outputs = self.update_from_output(
@@ -282,6 +304,11 @@ class _Engine:
 
 
 def _check(engine: _Engine):
+    for key, data in engine.client.objects.items():
+        if not key.endswith(".dropped"):
+            fields, metadata = _load(key, data)
+            assert "crc32" in metadata, key
+            assert len(fields["token_ids"]) == len(fields["routed_experts"]), key
     for req, objects, num_tokens, aborted in engine.finals:
         salt_dir = aux_salt_dir(client_cache_salt(req.cache_salt))
         if aborted and objects is None:
@@ -302,6 +329,13 @@ def _check(engine: _Engine):
                 bh = req.block_hashes[(s + size) // _BLOCK - 1]
                 assert key == f"{_PREFIX}/{salt_dir}/{bh.hex()}" and s % size == 0
             cursor = e
+        # Every listed row is bound to the token it was computed for.
+        _, row_tokens, row_positions = read_aux_spans(
+            engine.store, objects, timeout_s=0
+        )
+        assert row_positions.tolist() == list(range(first, cursor))
+        tokens = np.array(req.all_token_ids)
+        verify_aux_rows(tokens[row_positions], row_positions, row_tokens, row_positions)
         if aborted:
             assert cursor <= end
         else:
@@ -590,22 +624,29 @@ def test_dropped_object_recomputes_through_worker_and_scheduler_output():
 def test_object_run_and_worker_step_batching(rows_first):
     # _ObjectRun writes rows in position order and keeps taken objects immutable.
     rows = np.arange(48 * 6, dtype=np.uint8).reshape(48, 3, 2)
+    ids = np.arange(1000, 1048, dtype=np.int32)
     run = _ObjectRun(_BLOCK)
-    run.add(0, rows[:40])
+    run.add(0, rows[:40], ids[:40])
     for pos in range(40, 47):
-        run.add(pos, rows[pos : pos + 1])
+        run.add(pos, rows[pos : pos + 1], ids[pos : pos + 1])
     run.writes = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47)]
     objs = run.take_ready()
-    run.add(47, rows[47:])
+    run.add(47, rows[47:], ids[47:])
     run.writes = [("b2", 32, 48)]
     objs += run.take_ready()
     spans = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47), ("b2", 32, 48)]
-    assert [(k, save(f)) for k, f in objs] == [
-        (k, save({"routed_experts": rows[s:e]})) for k, s, e in spans
+    assert [(k, save(f), m) for k, f, m in objs] == [
+        (
+            k,
+            save({"routed_experts": rows[s:e], "token_ids": ids[s:e]}),
+            {"start": str(s)},
+        )
+        for k, s, e in spans
     ]
-    saved_b2 = objs[-1][1]["routed_experts"].copy()
-    run.add(16, np.full((24, 3, 2), 255, dtype=np.uint8))
-    np.testing.assert_array_equal(objs[-1][1]["routed_experts"], saved_b2)
+    saved_b2 = {name: a.copy() for name, a in objs[-1][1].items()}
+    run.add(16, np.full((24, 3, 2), 255, dtype=np.uint8), np.full(24, 7, np.int32))
+    for name, array in saved_b2.items():
+        np.testing.assert_array_equal(objs[-1][1][name], array)
 
     # Worker batches all ready objects of a step into one writer.put call.
     client, store = fake_store()
@@ -614,7 +655,7 @@ def test_object_run_and_worker_step_batching(rows_first):
     orig_put = worker._writer.put
 
     def _record_put(o):
-        puts.append([k for k, _ in o])
+        puts.append([k for k, _, _ in o])
         return orig_put(o)
 
     worker._writer.put = _record_put
@@ -644,6 +685,55 @@ def test_object_run_and_worker_step_batching(rows_first):
     worker.close()
     assert puts == [["job/g/1/a", "job/g/2/b"]]
     assert sorted(client.objects) == ["job/g/1/a", "job/g/2/b"]
+
+
+def test_a_step_without_requests_writes_nothing():
+    client, store = fake_store()
+    worker = _worker(store)
+    worker.begin_step(AuxOutputConnectorMetadata(0, {}, {}, ()))
+    worker._capturer.snapshot_routing_data.return_value = torch.zeros(
+        (0, 3, 2), dtype=torch.uint8
+    )
+    pending = worker.prepare_output(_input_batch([], [], []))
+    pending.enqueue_cpu_copy(np.empty(0, np.int64), np.empty(0, np.int64))
+    assert pending.process_output() == {}
+    worker.close()
+    assert not client.objects
+
+
+def test_objects_bind_the_input_ids_of_their_step():
+    # The next step refills the input buffer before this step's output is
+    # consumed: the objects keep the token ids the step took.
+    client, store = fake_store()
+    worker = _worker(store)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0, {}, {}, (), object_runs=["r", "s"], object_block_size=_BLOCK
+        )
+    )
+    worker._capturer.snapshot_routing_data.return_value = torch.zeros(
+        (32, 3, 2), dtype=torch.uint8
+    )
+    ids = list(range(1000, 1032))
+    batch = _input_batch(["r", "s"], [0, 0], [16, 16], ids)
+    pending = worker.prepare_output(batch)
+    batch.input_ids.fill_(-1)
+    pending.enqueue_cpu_copy(np.array([1, 1]), np.array([0, 0]))
+    pending.process_output()
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_writes={"r": [("job/g/1/a", 0, 16)], "s": [("job/g/2/b", 0, 16)]},
+        )
+    )
+    worker.close()
+    for key, expected in [("job/g/1/a", ids[:16]), ("job/g/2/b", ids[16:])]:
+        fields, metadata = _load(key, client.objects[key])
+        assert fields["token_ids"].tolist() == expected
+        assert metadata["start"] == "0"
 
 
 @pytest.mark.parametrize(
