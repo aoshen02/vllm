@@ -298,6 +298,12 @@ class Worker(WorkerBase):
         # NCCL slices a tensor across TP ranks and all-gathers it on receive.
         # A sequence-sharded model's TP-local tensors are sent whole instead.
         self._pp_all_gather_tensors: dict[str, bool] | None = None
+        if vllm_config.aux_output_config.enable_return_routed_experts:
+            from vllm.distributed.aux_output_connector.worker import (
+                PP_ROUTED_EXPERTS_KEY,
+            )
+
+            self._pp_all_gather_tensors = {PP_ROUTED_EXPERTS_KEY: False}
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
