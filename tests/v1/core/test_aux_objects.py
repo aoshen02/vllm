@@ -16,7 +16,7 @@ from safetensors.numpy import save
 
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
-from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
+from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler, mock_kv
 from vllm.config import AuxOutputConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
@@ -61,7 +61,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.worker_base import WorkerBase
@@ -83,6 +83,7 @@ def _requests(
     lookahead=0,
     token=0,
     cache_salt=_SALT,
+    kv_transfer_params=None,
 ):
     init_none_hash(sha256)
     prompt = prompt or [token] * num_tokens
@@ -92,6 +93,11 @@ def _requests(
             max_tokens=max_tokens,
             ignore_eos=True,
             routed_experts_prompt_start=prompt_start,
+            extra_args=(
+                {"kv_transfer_params": dict(kv_transfer_params)}
+                if kv_transfer_params is not None
+                else None
+            ),
         )
         params.update_from_generation_config({}, EOS_TOKEN_ID)
         out.append(
@@ -175,14 +181,16 @@ class _Engine:
     """Minimal harness pairing real Scheduler + ObjectAuxOutputSchedulerConnector
     + ObjectAuxOutputWorkerConnector + FakeMooncake store."""
 
-    def __init__(self, scheduler: Scheduler | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self, scheduler: Scheduler | None = None, store: Any = None, **kwargs: Any
+    ) -> None:
         if scheduler is None:
             scheduler = create_scheduler(enable_prefix_caching=True, **kwargs)
         self.scheduler = scheduler
         manager = scheduler.kv_cache_manager
         self.connector = ObjectAuxOutputSchedulerConnector(manager, _PREFIX)
         scheduler.aux_output_connector = self.connector
-        self.client, self.store = fake_store()
+        self.client, self.store = store or fake_store()
         self.worker = _worker(self.store)
         self.version = 0
         self.num_hits = 0
@@ -787,7 +795,7 @@ def test_scheduler_connector_config_validation(
             full_attention_group_id=fa_id,
             enable_partial_hash_hits=partial,
         ),
-        block_pool=SimpleNamespace(hash_block_size=_BLOCK),
+        block_pool=SimpleNamespace(hash_block_size=_BLOCK, num_hash_lookahead_tokens=0),
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
                 SimpleNamespace(prefix_replay_tokens=replay) for _ in managers
@@ -993,3 +1001,522 @@ def test_abort_outputs_carry_listings_per_client():
         (request.request_id, FinishReason.ABORT, request.aux_objects)
         for request in (listed[0], listed[2], listed[1])
     ]
+
+
+_TAIL_KEY = f"{aux_salt_prefix(_PREFIX, _SALT)}tail-{'0' * 32}"
+_TAIL = [_TAIL_KEY, 32, 40]
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_local,num_external,tail,expected",
+    [
+        (40, 0, 40, None, 0),
+        (40, 0, 40, _TAIL, 40),
+        (48, 0, 48, None, 48),
+        (40, 0, 39, _TAIL, 39),
+        (49, 0, 48, None, 48),
+        (40, 16, 24, _TAIL, 24),
+        (40, 0, 40, [_TAIL_KEY, 16, 40], 0),
+        (40, 0, 40, [_TAIL_KEY, 32, 38], 0),
+        (50, 0, 48, [_TAIL_KEY, 32, 48], 0),
+        (64, 0, 64, [_TAIL_KEY, 32, 64], 0),
+        (64, 0, 48, [_TAIL_KEY, 48, 64], 48),
+        (40, 0, 40, [f"{aux_salt_prefix(_PREFIX, 'g')}tail-{'0' * 32}", 32, 40], 0),
+        (40, 0, 40, [_TAIL_KEY.replace("tail-" + "0" * 32, "0" * 64), 32, 40], 0),
+        (40, 0, 40, [f"{_TAIL_KEY}.dropped", 32, 40], 0),
+        (40, 0, 40, [_TAIL_KEY], 0),
+        (40, 0, 40, True, 0),
+        (40, 0, 40, [_TAIL_KEY, 32, "40"], 0),
+    ],
+    ids=[
+        "inside-a-span-without-a-tail",
+        "inside-a-span",
+        "on-a-span-boundary",
+        "backoff-inside-a-span",
+        "backoff-on-a-span-boundary",
+        "after-a-local-hit",
+        "tail-in-another-span",
+        "tail-short-of-the-hit",
+        "tail-below-a-boundary-hit",
+        "tail-below-the-last-span",
+        "tail-after-the-hit",
+        "tail-of-another-salt",
+        "block-object",
+        "drop-marker",
+        "no-bounds",
+        "not-a-listing-entry",
+        "bound-not-an-int",
+    ],
+)
+def test_remote_prefill_hit_inside_a_span_needs_the_prefillers_tail(
+    num_tokens, num_local, num_external, tail, expected
+):
+    engine = _Engine()
+    params: dict[str, Any] = {"do_remote_prefill": True}
+    if tail is not None:
+        params["aux_tail"] = tail
+    (req,) = _requests(["r"], num_tokens, 1, kv_transfer_params=params)
+    assert engine.connector.cap_external_hit(req, num_local, num_external) == expected
+    engine.worker.close()
+
+
+def _connector_scheduler(**kwargs: Any) -> Scheduler:
+    scheduler = create_scheduler(
+        enable_prefix_caching=True, use_kv_connector=mock_kv(0, False), **kwargs
+    )
+    connector = scheduler.connector
+    assert connector is not None
+
+    def finished(req, block_ids):
+        # Like the P/D connectors: transfer params for a remote decoder.
+        if not (req.kv_transfer_params or {}).get("do_remote_decode"):
+            return False, None
+        return False, {"remote_engine_id": "p"}
+
+    connector.request_finished = finished  # type: ignore[method-assign]
+    connector.request_finished_all_groups = finished  # type: ignore[method-assign]
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    "num_tokens,kv_transfer_params,tail",
+    [
+        (40, {"do_remote_decode": True}, (32, 40)),
+        (48, {"do_remote_decode": True}, None),
+        (40, None, None),
+    ],
+    ids=["inside-a-span", "on-a-span-boundary", "no-remote-decoder"],
+)
+def test_prefill_for_a_remote_decoder_returns_its_tail(
+    num_tokens, kv_transfer_params, tail
+):
+    engine = _Engine(_connector_scheduler())
+    _add(engine, "r", num_tokens, 1, kv_transfer_params=kv_transfer_params)
+    outputs = {}
+    while engine.scheduler.has_requests():
+        out = engine.schedule()
+        outputs.update(engine.step(out, engine.complete(out)))
+    params = outputs["r"].kv_transfer_params
+    if tail is None:
+        assert not params or "aux_tail" not in params
+    else:
+        assert params["aux_tail"] == list(engine.listings["r"][-1])
+        assert tuple(params["aux_tail"][1:]) == tail
+    engine.close()
+
+
+def _remote_decoder(decoder: _Engine, backoff: int) -> None:
+    """Load a remote prefill asynchronously: the prompt up to `backoff`
+    positions before its end."""
+    connector = decoder.scheduler.connector
+    assert connector is not None
+    recving: set[str] = set()
+
+    def matched(req, num_computed_tokens):
+        if not (req.kv_transfer_params or {}).get("do_remote_prefill"):
+            return 0, False
+        num_remote = req.num_prompt_tokens - backoff - num_computed_tokens
+        return max(num_remote, 0), num_remote > 0
+
+    def allocated(req, blocks, num_external_tokens):
+        if num_external_tokens:
+            recving.add(req.request_id)
+
+    update = decoder.update_from_output
+
+    def update_from_output(scheduler_output, model_runner_output):
+        if recving:
+            model_runner_output.kv_connector_output = KVConnectorOutput(
+                finished_recving=set(recving)
+            )
+            recving.clear()
+        return update(scheduler_output, model_runner_output)
+
+    connector.get_num_new_matched_tokens = matched  # type: ignore[method-assign]
+    connector.update_state_after_alloc = allocated  # type: ignore[method-assign]
+    decoder.update_from_output = update_from_output  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    "num_tokens,backoff",
+    [(40, 0), (48, 0), (49, 0), (40, 1)],
+    ids=[
+        "inside-a-span",
+        "on-a-span-boundary",
+        "one-past-a-span-boundary",
+        "connector-backoff",
+    ],
+)
+@pytest.mark.parametrize("cache_salt", ["g/1", "g/1/s0"], ids=["group", "trajectory"])
+def test_remote_decoder_lists_the_prefillers_tail_and_its_own_rows(
+    num_tokens, backoff, cache_salt
+):
+    prefiller = _Engine(_connector_scheduler())
+    decoder = _Engine(_connector_scheduler(), store=(prefiller.client, prefiller.store))
+    _remote_decoder(decoder, backoff)
+    prefiller.version, decoder.version = 1, 2
+    tokens, held = list(range(num_tokens)), 0
+    for turn, (extra, max_tokens) in enumerate([(0, 26), (14, 5)]):
+        req_id = f"t{turn}"
+        tokens += list(range(100, 100 + extra))
+        num_prompt = len(tokens)
+        prefill = _add(
+            prefiller,
+            req_id,
+            0,
+            1,
+            prompt=tokens[: num_prompt - backoff],
+            prompt_start=held,
+            cache_salt=cache_salt,
+            kv_transfer_params={"do_remote_decode": True},
+        )
+        outputs = {}
+        while prefiller.scheduler.has_requests():
+            out = prefiller.schedule()
+            outputs.update(prefiller.step(out, prefiller.complete(out)))
+        prefiller.pause()
+        assert prefill.is_finished()
+        params = outputs[req_id].kv_transfer_params or {}
+        decode = _add(
+            decoder,
+            req_id,
+            0,
+            max_tokens,
+            prompt=list(tokens),
+            prompt_start=held,
+            cache_salt=cache_salt,
+            kv_transfer_params={**params, "do_remote_prefill": True},
+        )
+        decoder.run()
+        decoder.pause()
+        assert decoder.hits[req_id] == num_prompt - 1
+        # The decoder's own rows start where it computes, or at the span
+        # boundary after a whole-prompt hit that ends on one.
+        own = num_prompt - 1 if backoff or num_prompt % _BLOCK else num_prompt
+        listing = decoder.listings[req_id]
+        first = listing[0][1]
+        versions = _versions(decoder, listing)
+        for position in range(held, num_prompt + max_tokens - 1):
+            expected = 2 if position >= own else 1
+            assert versions[position - first] == expected, position
+        seam = (num_prompt - backoff) // _BLOCK
+        assert decoder.connector._dropped == (
+            {decode.block_hashes[seam]}
+            if seam * _BLOCK < num_prompt - 1 and seam < len(decode.block_hashes)
+            else set()
+        )
+        tokens = list(decode.all_token_ids)
+        held = len(tokens) - 1
+    prefiller.close()
+    decoder.close()
+
+
+def test_split_span_is_not_hit_while_the_decoder_runs():
+    prefiller = _Engine(_connector_scheduler())
+    decoder = _Engine(_connector_scheduler(), store=(prefiller.client, prefiller.store))
+    _remote_decoder(decoder, 0)
+    tokens = list(range(40))
+    _add(
+        prefiller,
+        "r",
+        0,
+        1,
+        prompt=tokens,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    outputs = {}
+    while prefiller.scheduler.has_requests():
+        out = prefiller.schedule()
+        outputs.update(prefiller.step(out, prefiller.complete(out)))
+    prefiller.pause()
+    params = outputs["r"].kv_transfer_params
+    decode = _add(
+        decoder,
+        "r",
+        0,
+        40,
+        prompt=tokens,
+        kv_transfer_params={**params, "do_remote_prefill": True},
+    )
+    while decode.num_computed_tokens < 66:
+        out = decoder.schedule()
+        decoder.step(out, decoder.complete(out))
+    # A sibling sharing the decoder's KV past the span split with the prefiller.
+    _add(decoder, "s", 0, 1, prompt=list(decode.all_token_ids[:64]) + [7])
+    decoder.run()
+    assert decoder.hits["s"] == 32
+    prefiller.close()
+    decoder.close()
+
+
+@pytest.mark.parametrize(
+    "num_hit,num_computed,tail,resumed",
+    [
+        (40, 39, (32, 39), True),
+        (48, 47, None, True),
+        (40, 48, None, False),
+        (40, 16, None, False),
+    ],
+    ids=[
+        "from-the-remote-hit",
+        "whole-prompt-hit-on-a-span-boundary",
+        "from-a-longer-local-hit",
+        "below-the-remote-hit",
+    ],
+)
+def test_run_takes_a_remote_hit_only_when_it_runs_from_it(
+    num_hit, num_computed, tail, resumed
+):
+    engine = _Engine()
+    params: dict[str, Any] = {"do_remote_prefill": True}
+    if num_hit % _BLOCK:
+        params["aux_tail"] = _TAIL
+    (req,) = _requests(["r"], 65, 1, kv_transfer_params=params)
+    dropped = req.block_hashes[1]
+    engine.connector._dropped.add(dropped)
+    assert engine.connector.cap_external_hit(req, 0, num_hit) == num_hit
+    assert dropped in engine.connector._dropped
+    req.num_computed_tokens = num_computed
+    engine.connector._start_run(req)
+    state = engine.connector._requests["r"]
+    assert state.tail == (None if tail is None else (_TAIL_KEY, *tail))
+    assert ("r" in engine.connector._seams) == (tail is not None)
+    assert (dropped not in engine.connector._dropped) == resumed
+    engine.worker.close()
+
+
+def test_decode_aborted_before_its_prompt_start_lists_nothing():
+    prefiller = _Engine(_connector_scheduler())
+    decoder = _Engine(_connector_scheduler(), store=(prefiller.client, prefiller.store))
+    _remote_decoder(decoder, 0)
+    tokens = list(range(40))
+    _add(
+        prefiller,
+        "r",
+        0,
+        1,
+        prompt=tokens,
+        prompt_start=39,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    outputs = {}
+    while prefiller.scheduler.has_requests():
+        out = prefiller.schedule()
+        outputs.update(prefiller.step(out, prefiller.complete(out)))
+    prefiller.pause()
+    params = outputs["r"].kv_transfer_params
+    assert params["aux_tail"][1:] == [32, 40]
+    _add(
+        decoder,
+        "r",
+        0,
+        20,
+        prompt=tokens,
+        prompt_start=39,
+        kv_transfer_params={**params, "do_remote_prefill": True},
+    )
+    while True:
+        out = decoder.schedule()
+        if "r" in decoder.hits:
+            break
+        decoder.step(out, decoder.complete(out))
+    output = _abort(decoder, "r")
+    decoder.step(out, decoder.complete(out))
+    assert output.aux_objects is None
+    prefiller.close()
+    decoder.close()
+
+
+def test_run_resumed_below_the_split_span_does_not_drop_it():
+    engine = _Engine()
+    params = {"do_remote_prefill": True, "aux_tail": _TAIL}
+    (req,) = _requests(["r"], 40, 30, kv_transfer_params=params)
+    connector = engine.connector
+    assert connector.cap_external_hit(req, 0, 40) == 40
+    req.num_computed_tokens = 39
+    connector._start_run(req)
+    # Preempted before the split span is hashed, then run again from 32: the
+    # run computes and writes the span whole.
+    connector.request_finished(req)
+    req.num_computed_tokens = 32
+    connector._start_run(req)
+    req.append_output_token_ids([0] * 9)
+    assert len(req.block_hashes) == 3
+    assert connector._before_dropped(req) == req.num_tokens
+    engine.worker.close()
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_params", [True, "yes", [1]], ids=["bool", "str", "list"]
+)
+def test_transfer_params_that_are_not_a_mapping_are_ignored(kv_transfer_params):
+    engine = _Engine(_connector_scheduler())
+    (req,) = _requests(["r"], 40, 1)
+    req.kv_transfer_params = kv_transfer_params
+    assert engine.connector.cap_external_hit(req, 0, 32) == 32
+    req.aux_objects = [(_TAIL_KEY, 32, 40)]
+    assert engine.connector.remote_tail(req, {"k": 1}) == {"k": 1}
+    engine.worker.close()
+
+
+def test_failed_remote_load_does_not_drop_the_span_it_would_split():
+    engine = _Engine()
+    params = {"do_remote_prefill": True, "aux_tail": _TAIL}
+    (req,) = _requests(["r"], 65, 1, kv_transfer_params=params)
+    assert engine.connector.cap_external_hit(req, 0, 40) == 40
+    req.status = RequestStatus.FINISHED_ERROR
+    engine.connector.request_finished(req)
+    assert not engine.connector._dropped and not engine.connector._seams
+    engine.worker.close()
+
+
+def test_remote_hit_past_the_prefillers_hashed_spans_lists_its_tail():
+    # Under hash look-ahead the prefiller, given a prompt cut 2 tokens short,
+    # writes [32, 48) in its tail; the decoder's hit ends on that boundary.
+    prefiller = _Engine(_connector_scheduler())
+    decoder = _Engine(_connector_scheduler(), store=(prefiller.client, prefiller.store))
+    prefiller.connector._hash_lookahead = decoder.connector._hash_lookahead = 2
+    _remote_decoder(decoder, 2)
+    tokens = list(range(50))
+    _add(
+        prefiller,
+        "r",
+        0,
+        1,
+        prompt=tokens[:48],
+        lookahead=2,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    outputs = {}
+    while prefiller.scheduler.has_requests():
+        out = prefiller.schedule()
+        outputs.update(prefiller.step(out, prefiller.complete(out)))
+    prefiller.pause()
+    params = outputs["r"].kv_transfer_params
+    assert params["aux_tail"][1:] == [32, 48]
+    _add(
+        decoder,
+        "r",
+        0,
+        5,
+        prompt=tokens,
+        lookahead=2,
+        kv_transfer_params={**params, "do_remote_prefill": True},
+    )
+    decoder.run()
+    assert decoder.hits["r"] == 48
+    assert decoder.listings["r"][2] == (params["aux_tail"][0], 32, 48)
+    prefiller.close()
+    decoder.close()
+
+
+@pytest.mark.parametrize(
+    "num_hit,tail,expected",
+    [
+        (48, None, 0),
+        (48, [_TAIL_KEY, 32, 48], 48),
+        (49, [_TAIL_KEY, 32, 49], 0),
+        (50, [_TAIL_KEY, 48, 50], 50),
+        (50, None, 0),
+    ],
+    ids=[
+        "boundary-without-a-tail",
+        "boundary-in-the-tail",
+        "tail-over-two-spans",
+        "inside-a-span",
+        "inside-a-span-without-a-tail",
+    ],
+)
+def test_remote_hit_under_hash_lookahead_needs_the_tail_past_hashed_spans(
+    num_hit, tail, expected
+):
+    engine = _Engine()
+    engine.connector._hash_lookahead = 2
+    params: dict[str, Any] = {"do_remote_prefill": True}
+    if tail is not None:
+        params["aux_tail"] = tail
+    (req,) = _requests(["r"], 65, 1, lookahead=2, kv_transfer_params=params)
+    assert engine.connector.cap_external_hit(req, 0, num_hit) == expected
+    engine.worker.close()
+
+
+def test_decode_ending_before_the_split_span_is_hashed_lists_the_tail():
+    # Under hash look-ahead the decoder accepts a hit whose split span it has
+    # not hashed yet; it ends before computing the positions that hash it.
+    prefiller = _Engine(_connector_scheduler())
+    decoder = _Engine(_connector_scheduler(), store=(prefiller.client, prefiller.store))
+    prefiller.connector._hash_lookahead = decoder.connector._hash_lookahead = 2
+    _remote_decoder(decoder, 1)
+    tokens = list(range(49))
+    _add(
+        prefiller,
+        "r",
+        0,
+        1,
+        prompt=tokens[:48],
+        lookahead=2,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    outputs = {}
+    while prefiller.scheduler.has_requests():
+        out = prefiller.schedule()
+        outputs.update(prefiller.step(out, prefiller.complete(out)))
+    prefiller.pause()
+    params = outputs["r"].kv_transfer_params
+    assert params["aux_tail"][1:] == [32, 48]
+    decode = _add(
+        decoder,
+        "r",
+        0,
+        20,
+        prompt=tokens,
+        lookahead=2,
+        kv_transfer_params={**params, "do_remote_prefill": True},
+    )
+    while True:
+        out = decoder.schedule()
+        if "r" in decoder.hits:
+            break
+        decoder.step(out, decoder.complete(out))
+    assert len(decode.block_hashes) == 2
+    output = _abort(decoder, "r")
+    decoder.step(out, decoder.complete(out))
+    assert output.aux_objects[-1] == (params["aux_tail"][0], 32, 48)
+    prefiller.close()
+    decoder.close()
+
+
+@pytest.mark.parametrize("loading", [True, False], ids=["loading", "not-admitted"])
+def test_remote_hit_is_taken_only_by_the_admission_that_loads_it(loading):
+    engine = _Engine()
+    connector = engine.connector
+    connector._hash_lookahead = 2
+    params = {"do_remote_prefill": True, "aux_tail": [_TAIL_KEY, 32, 48]}
+    (req,) = _requests(["r"], 65, 1, lookahead=2, kv_transfer_params=params)
+    assert connector.cap_external_hit(req, 0, 48) == 48
+    if loading:
+        connector.request_loading(req, 48)
+    # The schedule ends; the request runs from 48 in a later one, from the
+    # remote load or, not admitted, from a local hit of that length.
+    connector.build_connector_meta(SimpleNamespace(num_scheduled_tokens={}), {})
+    req.num_computed_tokens = 48
+    connector._start_run(req)
+    state = connector._requests["r"]
+    assert state.tail == ((_TAIL_KEY, 32, 48) if loading else None)
+    assert ("r" in connector._seams) == loading
+    engine.worker.close()
+
+
+def test_reset_during_a_remote_load_keeps_the_split_span_dropped():
+    engine = _Engine()
+    connector = engine.connector
+    params = {"do_remote_prefill": True, "aux_tail": _TAIL}
+    (req,) = _requests(["r"], 40, 30, kv_transfer_params=params)
+    assert connector.cap_external_hit(req, 0, 40) == 40
+    connector.request_loading(req, 40)
+    connector.reset(clear_dropped=True)
+    req.num_computed_tokens = 39
+    connector._start_run(req)
+    req.append_output_token_ids([0] * 9)
+    assert connector._before_dropped(req) == 32
+    engine.worker.close()

@@ -58,8 +58,8 @@ class _ObjectRun:
     a block computed over several steps is filled in place in its own
     buffer. Positions computed again, after a failed KV load, go to copies of
     their blocks: the writer may still read objects taken from them. Runs
-    start on a block boundary and every object starts at one; a tail object
-    may span blocks."""
+    start on a block boundary, or after a remote prefill's tail; a tail object
+    may start inside a block and span blocks."""
 
     block_size: int
     end: int = -1
@@ -121,16 +121,16 @@ class _ObjectRun:
 
     def _fields(self, start: int, end: int) -> dict[str, np.ndarray]:
         size = self.block_size
-        first = start // size
-        if end - start <= size:
+        first, offset = divmod(start, size)
+        if offset + end - start <= size:
             rows, token_ids = self.blocks[first]
         else:
             blocks = [self.blocks[block] for block in range(first, cdiv(end, size))]
             rows = np.concatenate([rows for rows, _ in blocks])
             token_ids = np.concatenate([ids for _, ids in blocks])
         return {
-            "routed_experts": rows[: end - start],
-            "token_ids": token_ids[: end - start],
+            "routed_experts": rows[offset : offset + end - start],
+            "token_ids": token_ids[offset : offset + end - start],
         }
 
 
