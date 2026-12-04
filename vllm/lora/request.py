@@ -35,6 +35,11 @@ class LoRARequest(
     tensors per expert). Only consulted when the engine is started with
     `enable_mixed_moe_lora_format=True`; otherwise it is ignored and the
     on-disk format is inferred from the base model."""
+    lora_version: str | None = None
+    """Optional caller-supplied version identifier for this adapter's weights
+    (e.g. a training step). When set, it is included in prefix-cache block hash
+    keys so reloading updated weights under the same `lora_name` and `lora_path`
+    does not reuse stale KV blocks."""
 
     def __post_init__(self):
         if self.lora_int_id < 1:
@@ -78,11 +83,12 @@ class _TensorLoRARequest(LoRARequest):
     the public add_lora RPC. The framework owns update synchronization.
 
     Warning:
-        Prefix cache keys use the adapter name and path, not tensor contents.
-        Replacing weights under the same name and path can reuse stale KV cache
-        and produce incorrect outputs, even if the adapter ID changes. The
-        framework must invalidate the old KV cache before resuming inference;
-        loading or removing an adapter does not do this automatically.
+        Prefix cache keys use the adapter name, path, and optional
+        `lora_version`, not tensor contents. Replacing weights under the same
+        name and path without bumping `lora_version` can reuse stale KV cache
+        and produce incorrect outputs, even if the adapter ID changes. Either
+        supply a new `lora_version` per weight update or invalidate the old KV
+        cache before resuming inference.
 
     """
 
