@@ -1192,6 +1192,41 @@ def test_lora_path_change_changes_block_hashes(hash_fn):
     assert first.block_hashes[0] != second.block_hashes[0]
 
 
+@pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
+def test_lora_version_change_changes_block_hashes(hash_fn):
+    """Bumping lora_version on the same name and path invalidates prefix cache
+    while leaving unversioned hashes unchanged."""
+
+    def make_lora_request(lora_version: str | None) -> Request:
+        return Request(
+            request_id=f"req-{lora_version}",
+            prompt_token_ids=[0, 1, 2],
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            lora_request=LoRARequest(
+                lora_name="foo",
+                lora_int_id=1,
+                lora_path="/path/to/lora",
+                lora_version=lora_version,
+            ),
+            block_hasher=get_request_block_hasher(3, hash_fn),
+        )
+
+    unversioned = make_lora_request(None)
+    empty_version = make_lora_request("")
+    step1 = make_lora_request("step_1")
+    step2 = make_lora_request("step_2")
+    step1_again = make_lora_request("step_1")
+
+    assert unversioned.block_hashes[0] == empty_version.block_hashes[0]
+    assert step1.block_hashes[0] == step1_again.block_hashes[0]
+    assert unversioned.block_hashes[0] != step1.block_hashes[0]
+    assert step1.block_hashes[0] != step2.block_hashes[0]
+    assert to_event_extra_keys([generate_block_hash_extra_keys(step1, 0, 3, 0)[0]]) == [
+        ("foo",)
+    ]
+
+
 def test_to_event_extra_keys_keeps_untagged_event_format():
     """KV events keep publishing the extra-key shapes consumers already parse."""
     request = make_request(
