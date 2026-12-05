@@ -11,6 +11,7 @@ import pytest
 
 from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
+from vllm.engine.arg_utils import EngineArgs
 from vllm.utils import numa_utils
 
 
@@ -709,6 +710,15 @@ def test_auto_numa_accepts_pcp_dp_topology(monkeypatch, dp_local_rank):
     )
     assert numa_utils._can_auto_bind(config, local_rank=0, dp_local_rank=dp_local_rank)
     assert config.numa_bind_nodes == [0, 0, 1, 1]
+
+
+def test_auto_numa_accepts_sleep_checkpoint(monkeypatch):
+    """`--sleep-checkpoint` must not opt the engine out of automatic binding."""
+    config = EngineArgs(
+        model="Qwen/Qwen3-0.6B", enable_sleep_mode=True, sleep_checkpoint=True
+    ).create_engine_config()
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0])
+    assert numa_utils._can_auto_bind(config.parallel_config, local_rank=0)
 
 
 def test_auto_numa_redetects_when_visible_devices_change(monkeypatch):

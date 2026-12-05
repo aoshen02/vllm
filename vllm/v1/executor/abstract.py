@@ -68,6 +68,10 @@ class Executor(ABC):
         executor_class: type[Executor]
         parallel_config = vllm_config.parallel_config
         distributed_executor_backend = parallel_config.distributed_executor_backend
+        model_config = vllm_config.model_config
+        sleep_checkpoint = model_config is not None and model_config.sleep_checkpoint
+        if sleep_checkpoint and distributed_executor_backend != "mp":
+            raise ValueError("--sleep-checkpoint requires the mp executor backend")
         # distributed_executor_backend must be set in VllmConfig.__post_init__
         if isinstance(distributed_executor_backend, type):
             if not issubclass(distributed_executor_backend, Executor):
@@ -80,6 +84,12 @@ class Executor(ABC):
             from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
 
             executor_class = RayExecutorV2
+        elif distributed_executor_backend == "mp" and sleep_checkpoint:
+            from vllm.v1.executor.cuda_checkpoint_executor import (
+                CUDACheckpointExecutor,
+            )
+
+            executor_class = CUDACheckpointExecutor
         elif distributed_executor_backend == "mp":
             from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 

@@ -796,6 +796,7 @@ class EngineArgs:
 
     generation_config: str = ModelConfig.generation_config
     enable_sleep_mode: bool = ModelConfig.enable_sleep_mode
+    sleep_checkpoint: bool = ModelConfig.sleep_checkpoint
     sleep_mode_backend: str = ModelConfig.sleep_mode_backend
     sleep_mode_offload_cudagraph: bool = ModelConfig.sleep_mode_offload_cudagraph
     sleep_preserve_parameter_names: list[str] = get_field(
@@ -1042,6 +1043,9 @@ class EngineArgs:
         )
         model_group.add_argument(
             "--enable-sleep-mode", **model_kwargs["enable_sleep_mode"]
+        )
+        model_group.add_argument(
+            "--sleep-checkpoint", **model_kwargs["sleep_checkpoint"]
         )
         model_group.add_argument(
             "--sleep-mode-backend", **model_kwargs["sleep_mode_backend"]
@@ -2101,6 +2105,7 @@ class EngineArgs:
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
             enable_sleep_mode=self.enable_sleep_mode,
+            sleep_checkpoint=self.sleep_checkpoint,
             sleep_mode_backend=self.sleep_mode_backend,
             sleep_mode_offload_cudagraph=self.sleep_mode_offload_cudagraph,
             sleep_preserve_parameter_names=self.sleep_preserve_parameter_names,
@@ -2663,7 +2668,8 @@ class EngineArgs:
             ray_workers_use_nsight=self.ray_workers_use_nsight,
             ray_runtime_env=ray_runtime_env,
             placement_group=placement_group,
-            distributed_executor_backend=self.distributed_executor_backend,
+            distributed_executor_backend=self.distributed_executor_backend
+            or ("mp" if self.sleep_checkpoint else None),
             worker_cls=self.worker_cls,
             worker_extension_cls=self.worker_extension_cls,
             decode_context_parallel_size=self.decode_context_parallel_size,

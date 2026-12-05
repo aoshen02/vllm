@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from vllm.engine.arg_utils import EngineArgs
+from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.cuda_checkpoint_executor import CUDACheckpointExecutor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
@@ -412,3 +414,25 @@ def test_unsupported_checkpoint_configuration_fails_before_workers(
     ):
         CUDACheckpointExecutor(config)
     initialize.assert_not_called()
+
+
+def _sleep_checkpoint_config(backend):
+    return EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        enable_sleep_mode=True,
+        sleep_checkpoint=True,
+        distributed_executor_backend=backend,
+    ).create_engine_config()
+
+
+@pytest.mark.parametrize("backend", [None, "mp"], ids=["auto", "explicit"])
+def test_sleep_checkpoint_selects_executor_under_mp_backend(backend):
+    """Name-based dispatch such as NUMA auto-binding must still see `mp`."""
+    config = _sleep_checkpoint_config(backend)
+    assert config.parallel_config.distributed_executor_backend == "mp"
+    assert Executor.get_class(config) is CUDACheckpointExecutor
+
+
+def test_sleep_checkpoint_rejects_uniproc_backend():
+    with pytest.raises(ValueError, match="--sleep-checkpoint requires the mp"):
+        _sleep_checkpoint_config("uni")
