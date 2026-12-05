@@ -29,6 +29,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     get_mla_dims,
     init_mla_context_partial,
 )
+from vllm.model_executor.layers.indexer_topk_capturer import IndexerTopkSource
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
@@ -923,7 +924,9 @@ class SharedTopkIndicesBuffer:
         self._topk_indices_buffer = buffer
 
 
-class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic[T]):
+class SparseMLACommonImpl(
+    MLACommonBaseImpl[T], SharedTopkIndicesBuffer, IndexerTopkSource, Generic[T]
+):
     """Sparse MLA base with dense and masked-MHA prefill paths."""
 
     is_sparse = True
@@ -1048,6 +1051,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         )
 
     def record_logical_topk_ready(self) -> None:
+        self.capture_indexer_topk()
         if self.index_group is not None:
             self.index_group.set_logical_topk_ready(self.index_group_index)
 

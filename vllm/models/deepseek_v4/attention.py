@@ -45,6 +45,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.indexer_topk_capturer import IndexerTopkSource
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import extract_layer_index
@@ -717,8 +718,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 None,
                 index_weights,
             )
-        if self.indexer is not None and self.indexer.topk_capture_fn is not None:
-            self.indexer.topk_capture_fn(hidden_states.shape[0])
+            self.indexer.capture_indexer_topk()
 
         # MLA attention writes into the pre-allocated `out` buffer
         # (see _alloc_attn_out).
@@ -895,7 +895,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         return DeepseekV4IndexerBackend
 
 
-class DeepseekV4Indexer(nn.Module):
+class DeepseekV4Indexer(nn.Module, IndexerTopkSource):
     # The index K cache, its writer and the scoring layer; a platform subclass
     # returns its own.
     def _get_cache_cls(self) -> type[DeepseekV4IndexerCache]:
@@ -978,7 +978,6 @@ class DeepseekV4Indexer(nn.Module):
         )
         self.prefix = prefix
         self.layer_id = extract_layer_index(prefix)
-        self.topk_capture_fn: Callable[[int], None] | None = None
 
         self.max_total_seq_len = (
             get_max_prefill_buffer_size(vllm_config) // self.compress_ratio
