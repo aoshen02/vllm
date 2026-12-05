@@ -331,8 +331,8 @@ On ROCm, the virtual memory allocation on ROCm is done through chunked memory al
 
 ## Experimental CUDA checkpoint executor
 
-This capability is experimental and disabled by default. Selecting the executor
-below checkpoints each CUDA worker after ordinary level-1 sleep,
+This capability is experimental and disabled by default. Setting
+`sleep_checkpoint=True` checkpoints each CUDA worker after ordinary level-1 sleep,
 then restores all workers before waking allocator-managed memory. This preserves
 the remaining CUDA state, including captured graph executable objects, without
 recapturing graphs. Ordinary level-1 semantics still apply: KV cache contents are
@@ -346,13 +346,15 @@ from vllm import LLM
 llm = LLM(
     "Qwen/Qwen3-0.6B",
     enable_sleep_mode=True,
-    distributed_executor_backend=(
-        "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
-    ),
+    sleep_checkpoint=True,
 )
 llm.sleep(level=1)
 llm.wake_up()
 ```
+
+or `vllm serve <model> --enable-sleep-mode --sleep-checkpoint`. This selects the `mp`
+executor backend when none is given and rejects other backends. Passing the
+executor class path as `distributed_executor_backend` still works.
 
 This experimental implementation requires Linux, NVIDIA driver checkpoint APIs,
 and dedicated worker processes. It uses an external helper to call
