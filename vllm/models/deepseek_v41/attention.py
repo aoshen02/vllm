@@ -1481,7 +1481,6 @@ class DeepseekV4Indexer(nn.Module, IndexerTopkSource):
         self.config = config
         self.quant_config = quant_config
         self.topk_tokens = config.index_topk
-        self.layer_id = extract_layer_index(prefix)
         self.n_head = config.index_n_heads  # 32
         self.head_dim = config.index_head_dim  # 128
         self.rope_dim = config.qk_rope_head_dim  # 64

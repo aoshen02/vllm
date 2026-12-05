@@ -977,7 +977,6 @@ class DeepseekV4Indexer(nn.Module, IndexerTopkSource):
             vllm_config.model_config.max_model_len // self.compress_ratio
         )
         self.prefix = prefix
-        self.layer_id = extract_layer_index(prefix)
 
         self.max_total_seq_len = (
             get_max_prefill_buffer_size(vllm_config) // self.compress_ratio
