@@ -410,6 +410,8 @@ class ModelConfig:
     snapshot) may be registered in-tree or by plugins (RFC #34303)."""
     sleep_mode_offload_cudagraph: bool = False
     """Release the CUDA graph memory pool on sleep; graph executables stay resident."""
+    sleep_checkpoint: bool = False
+    """Checkpoint worker processes after level-1 sleep and restore them on wake."""
     enable_nccl_comm_suspend: bool = False
     """Enable releasing NCCL communicator memory during sleep mode
     (`ncclCommSuspend`/`ncclCommResume`). Experimental; when disabled
@@ -540,6 +542,7 @@ class ModelConfig:
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
             "checkpoint_prepare_on_startup",
+            "sleep_checkpoint",
             "masked_token_ids",
         }
 

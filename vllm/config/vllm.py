@@ -2509,6 +2509,8 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
+        if self.model_config is not None and self.model_config.sleep_checkpoint:
+            executor_class.verify_sleep_checkpoint(self)
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")

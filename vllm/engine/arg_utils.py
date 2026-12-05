@@ -798,6 +798,7 @@ class EngineArgs:
     enable_sleep_mode: bool = ModelConfig.enable_sleep_mode
     sleep_mode_backend: str = ModelConfig.sleep_mode_backend
     sleep_mode_offload_cudagraph: bool = ModelConfig.sleep_mode_offload_cudagraph
+    sleep_checkpoint: bool = ModelConfig.sleep_checkpoint
     sleep_preserve_parameter_names: list[str] = get_field(
         ModelConfig, "sleep_preserve_parameter_names"
     )
@@ -1049,6 +1050,9 @@ class EngineArgs:
         model_group.add_argument(
             "--sleep-mode-offload-cudagraph",
             **model_kwargs["sleep_mode_offload_cudagraph"],
+        )
+        model_group.add_argument(
+            "--sleep-checkpoint", **model_kwargs["sleep_checkpoint"]
         )
         model_group.add_argument(
             "--sleep-preserve-parameter-names",
@@ -2103,6 +2107,7 @@ class EngineArgs:
             enable_sleep_mode=self.enable_sleep_mode,
             sleep_mode_backend=self.sleep_mode_backend,
             sleep_mode_offload_cudagraph=self.sleep_mode_offload_cudagraph,
+            sleep_checkpoint=self.sleep_checkpoint,
             sleep_preserve_parameter_names=self.sleep_preserve_parameter_names,
             masked_token_ids=self.masked_token_ids,
             enable_cumem_allocator=self.enable_cumem_allocator,
@@ -2663,7 +2668,12 @@ class EngineArgs:
             ray_workers_use_nsight=self.ray_workers_use_nsight,
             ray_runtime_env=ray_runtime_env,
             placement_group=placement_group,
-            distributed_executor_backend=self.distributed_executor_backend,
+            # Sleep checkpoint needs worker processes, even at world size 1.
+            distributed_executor_backend=(
+                "mp"
+                if self.sleep_checkpoint and self.distributed_executor_backend is None
+                else self.distributed_executor_backend
+            ),
             worker_cls=self.worker_cls,
             worker_extension_cls=self.worker_extension_cls,
             decode_context_parallel_size=self.decode_context_parallel_size,

@@ -9,7 +9,7 @@ import os
 import platform
 import sys
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, get_args
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, get_args
 
 import torch
 
@@ -136,6 +136,22 @@ class DeviceCapability(NamedTuple):
         return self.major * 10 + self.minor
 
 
+class ProcessCheckpointer(Protocol):
+    """Checkpoints the device state of whole local processes."""
+
+    def checkpoint(self, pids: list[int]) -> None:
+        """Lock and checkpoint all processes, concurrently across pids."""
+        ...
+
+    def restore(self) -> None:
+        """Restore and unlock every process passed to `checkpoint`."""
+        ...
+
+    def close(self) -> None:
+        """Release helper resources without restoring any process."""
+        ...
+
+
 class Platform:
     _enum: PlatformEnum
     device_name: str
@@ -241,6 +257,11 @@ class Platform:
         # exact GPU model statelessly here. So we return True for
         # all ROCm platforms for now.
         return self._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
+
+    @classmethod
+    def process_checkpointer(cls) -> type[ProcessCheckpointer] | None:
+        """Return the class that checkpoints worker processes during sleep."""
+        return None
 
     def is_cumem_allocator_available(self) -> bool:
         try:

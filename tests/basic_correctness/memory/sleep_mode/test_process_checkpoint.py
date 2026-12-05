@@ -78,9 +78,7 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
         os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
         dtype="bfloat16",
         tensor_parallel_size=tp,
-        distributed_executor_backend=(
-            "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
-        ),
+        sleep_checkpoint=True,
         disable_custom_all_reduce=tp > 1,
         enable_nccl_comm_suspend=tp > 1,
         enable_sleep_mode=True,

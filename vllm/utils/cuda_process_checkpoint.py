@@ -3,8 +3,10 @@
 """Linux CUDA process checkpoint calls run in a separate interpreter."""
 
 import ctypes as C
+import json
+import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, TextIO, cast
 
 CheckpointOperation = Literal["Lock", "Checkpoint", "Restore", "Unlock"]
@@ -14,6 +16,12 @@ _OPERATIONS: tuple[CheckpointOperation, ...] = (
     "Restore",
     "Unlock",
 )
+logger = logging.getLogger(__name__)
+
+
+def _log_event(**event: object) -> None:
+    event["monotonic_s"] = time.monotonic()
+    logger.info("CUDA_PROCESS_CHECKPOINT %s", json.dumps(event))
 
 
 class LockArgs(C.Structure):
@@ -187,9 +195,9 @@ class Driver:
 
 
 class CudaProcessCheckpoint:
-    """Suspend all local worker processes, or resume all before returning."""
+    """Checkpoint all local worker processes, or restore all before returning."""
 
-    def __init__(self, emit):
+    def __init__(self, emit: Callable[..., None] = _log_event):
         self.emit = emit
         self.driver = Driver(emit)
         self.pids = []
@@ -206,7 +214,7 @@ class CudaProcessCheckpoint:
             self.failed = True
             raise
 
-    def suspend(self, pids):
+    def checkpoint(self, pids: list[int]) -> None:
         if self.pids:
             raise RuntimeError("CUDA processes are already checkpointed")
         if not pids or len(set(pids)) != len(pids):
@@ -214,7 +222,7 @@ class CudaProcessCheckpoint:
         self.pids = list(pids)
         self._run(("Lock", "Checkpoint"))
 
-    def resume(self):
+    def restore(self) -> None:
         if not self.pids:
             return
         self._run(("Restore", "Unlock"))

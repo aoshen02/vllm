@@ -125,6 +125,14 @@ class Executor(ABC):
         self.kv_output_aggregator: KVOutputAggregator | None = None
         self.ec_output_aggregator: ECOutputAggregator | None = None
 
+    @classmethod
+    def verify_sleep_checkpoint(cls, vllm_config: VllmConfig) -> None:
+        """Raise unless this executor can checkpoint its workers during sleep."""
+        raise ValueError(
+            f"{cls.__name__} cannot checkpoint worker processes; "
+            "sleep_checkpoint requires the mp distributed executor backend"
+        )
+
     @abstractmethod
     def _init_executor(self) -> None:
         raise NotImplementedError

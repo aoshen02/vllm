@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
@@ -23,11 +24,18 @@ from typing_extensions import ParamSpec
 import vllm._C_stable_libtorch  # noqa
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.cuda_process_checkpoint import CudaProcessCheckpoint
 from vllm.utils.import_utils import import_pynvml
 from vllm.utils.platform_utils import cuda_get_device_properties
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
+from .interface import (
+    DeviceCapability,
+    Platform,
+    PlatformEnum,
+    ProcessCheckpointer,
+    in_wsl,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -294,6 +302,10 @@ class CudaPlatformBase(Platform):
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
         pass
+
+    @classmethod
+    def process_checkpointer(cls) -> type[ProcessCheckpointer] | None:
+        return CudaProcessCheckpoint if sys.platform == "linux" else None
 
     @property
     def supported_dtypes(self) -> list[torch.dtype]:

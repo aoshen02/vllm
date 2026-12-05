@@ -21,8 +21,8 @@ def test_all_ranks_restore_before_any_unlock(rank_count):
             (pid, op) for pid in pids
         )
         checkpoint = CudaProcessCheckpoint(lambda **event: None)
-        checkpoint.suspend(list(range(1, rank_count + 1)))
-        checkpoint.resume()
+        checkpoint.checkpoint(list(range(1, rank_count + 1)))
+        checkpoint.restore()
     assert events == [
         (pid, op)
         for op in ("Lock", "Checkpoint", "Restore", "Unlock")
@@ -44,12 +44,12 @@ def test_partial_failure_prevents_further_rank_operations():
             invoke(pid, op) for pid in pids
         ]
         checkpoint = CudaProcessCheckpoint(lambda **event: None)
-        checkpoint.suspend([11, 22])
+        checkpoint.checkpoint([11, 22])
         with pytest.raises(RuntimeError, match="injected"):
-            checkpoint.resume()
+            checkpoint.restore()
         count = len(events)
         with pytest.raises(RuntimeError, match="restart required"):
-            checkpoint.resume()
+            checkpoint.restore()
         assert len(events) == count
         assert not any(op == "Unlock" for _, op in events)
         assert checkpoint.failed

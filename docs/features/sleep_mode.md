@@ -329,10 +329,11 @@ See the docstrings on `BaseModelLoader` for the exact contract.
 
 On ROCm, the virtual memory allocation on ROCm is done through chunked memory allocation. You can control the chunk size through `VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE` (in MB). The default value is set at 256MB. The larger the chunk size the faster the performance. However, setting it too large will cause OOM. So if you encounter OOM when using sleep mode. Try reducing the chunk size. It is recommended to define the chunk size as a power of 2.
 
-## Experimental CUDA checkpoint executor
+## Experimental sleep checkpoint
 
-This capability is experimental and disabled by default. Selecting the executor
-below checkpoints each CUDA worker after ordinary level-1 sleep,
+This capability is experimental and disabled by default. Setting
+`sleep_checkpoint=True` (`--sleep-checkpoint`) checkpoints each CUDA worker
+after ordinary level-1 sleep,
 then restores all workers before waking allocator-managed memory. This preserves
 the remaining CUDA state, including captured graph executable objects, without
 recapturing graphs. Ordinary level-1 semantics still apply: KV cache contents are
@@ -346,16 +347,19 @@ from vllm import LLM
 llm = LLM(
     "Qwen/Qwen3-0.6B",
     enable_sleep_mode=True,
-    distributed_executor_backend=(
-        "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
-    ),
+    sleep_checkpoint=True,
 )
 llm.sleep(level=1)
 llm.wake_up()
 ```
 
+The former `distributed_executor_backend=
+"vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"` is a
+deprecated alias for this setting.
+
 This experimental implementation requires Linux, NVIDIA driver checkpoint APIs,
-and dedicated worker processes. It uses an external helper to call
+and dedicated worker processes, so it uses the `mp` executor backend even at
+tensor parallel size 1 (other backends are rejected). It uses an external helper to call
 `cuCheckpointProcessLock`, `cuCheckpointProcessCheckpoint`,
 `cuCheckpointProcessRestore`, and `cuCheckpointProcessUnlock`. CPU threads remain
 alive, but worker CUDA calls cannot execute while checkpointed. The helper uses
@@ -371,8 +375,8 @@ for other GPU, driver, and communication-library combinations is not established
 Only single-node tensor parallelism is accepted. Tensor parallel sizes 1, 2,
 and 4 have been GPU-tested; other sizes remain unvalidated. Use the standard
 GPU worker and the `cumem` sleep backend. Pipeline, data, context and expert parallelism, external cache or
-weight transfer, custom worker classes, and sleep level 2 are rejected before
-worker startup (sleep level 2 is rejected when requested). Worker extensions
+weight transfer, custom worker classes, and sleep level 2 are rejected at
+startup (sleep level 2 is rejected when requested). Worker extensions
 that allocate additional CUDA IPC resources are outside the validated scope.
 Level 0 remains
 a scheduler pause and does not perform a CUDA checkpoint.
@@ -422,7 +426,7 @@ A more restrictive Socket-only configuration is also accepted without
 `VLLM_ALLREDUCE_USE_FLASHINFER=0`, retaining the other communication restrictions
 above. This configuration is primarily useful for compatibility comparisons.
 Do not create additional CUDA IPC resources or fall back to an independently
-created PyTorch NCCL process group while using the checkpoint executor.
+created PyTorch NCCL process group while using sleep checkpoint.
 
 Provide host memory for both the ordinary weight backup and the driver's
 remaining CUDA state backup. Restore needs sufficient free GPU memory; release
