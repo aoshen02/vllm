@@ -7,6 +7,7 @@ During RL rollouts and on-policy distillation, the trainer often needs auxiliary
 | Artifact | Document | Use Case | Key Flag / Parameter |
 | --- | --- | --- | --- |
 | **Routed Experts (R3)** | [Routed Experts Return](routed_experts.md) | MoE routing replay: reuse rollout router expert IDs during the training forward pass | `--enable-return-routed-experts` |
+| **Indexer Top-K** | [Indexer Top-K Return](indexer_topk.md) | Sparse-attention replay: reuse the positions each indexer layer selected (DeepSeek-V3.2, GLM-5, DeepSeek-V4); delivered as objects beside the routed experts | `enable_return_indexer_topk` in `--aux-output-config` |
 | **Sampling Mask** | [Sampling Mask](sampling_mask.md) | Distribution replay: return the exact token IDs that survived top-k / top-p / min-p filtering | `--return-sampling-mask`, `--logprobs-mode processed_logprobs` |
 | **Prompt Token ID Logprobs** | [Prompt Token ID Logprobs](prompt_token_id_logprobs.md) | On-policy distillation (teacher scoring): compute teacher logprobs for exact student top-K candidate tokens | `prompt_logprob_token_ids` |
 | **Hidden States** | [Hidden State Extraction](../../features/speculative_decoding/extract_hidden_states.md) | Export hidden states via connector for training speculative-decoding draft models (e.g., EAGLE) | `kv_transfer_params` / hidden states connector |

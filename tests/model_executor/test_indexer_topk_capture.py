@@ -45,6 +45,19 @@ class TestIndexerTopkCapture:
             [[7, -1], [3, 4]],
         ]
 
+    def test_a_layer_whose_attention_never_captures_is_refused(self):
+        # An attention path that skips the hook would leave the layer's rows
+        # -1; the first snapshot says so, later ones do not check again.
+        model = torch.nn.Sequential(FakeIndexer(0), FakeIndexer(1))
+        capturer = bind_indexer_topk_capturer(model, 4)
+        model[0].topk_capture_fn(1)
+        with pytest.raises(RuntimeError, match=r"layers \[1\]"):
+            capturer.snapshot(1)
+        model[1].topk_capture_fn(1)
+        capturer.snapshot(1)
+        model[0].topk_capture_fn(1)
+        capturer.snapshot(1)
+
     @pytest.mark.parametrize(
         "layers,error",
         [
@@ -59,16 +72,42 @@ class TestIndexerTopkCapture:
             bind_indexer_topk_capturer(model, 4)
 
 
-def test_field_capturer_snapshots_every_enabled_field():
-    model = torch.nn.Sequential(FakeIndexer(0))
-    config = SimpleNamespace(
+def _field_config(dcp=1, pcp=1, tp=1, shard_q=True):
+    return SimpleNamespace(
         aux_output_config=SimpleNamespace(aux_fields={"indexer_topk"}),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp,
+            prefill_context_parallel_size=pcp,
+            tensor_parallel_size=tp,
+        ),
+        attention_config=SimpleNamespace(sparse_mla_shard_q=shard_q),
     )
-    capturer = AuxFieldCapturer(model, config)
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [dict(), dict(tp=2, shard_q=False)],
+    ids=["tp1", "tp2-without-shardq"],
+)
+def test_field_capturer_snapshots_every_enabled_field(parallel):
+    model = torch.nn.Sequential(FakeIndexer(0))
+    capturer = AuxFieldCapturer(model, _field_config(**parallel))
     model[0].topk_indices_buffer[:3] = torch.tensor([[1, 2], [3, 4], [5, 6]])
     model[0].topk_capture_fn(3)
     snapshot = capturer.snapshot(2)
     assert {name: rows.tolist() for name, rows in snapshot.items()} == {
         "indexer_topk": [[[1, 2]], [[3, 4]]]
     }
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [dict(dcp=2), dict(pcp=2), dict(tp=2)],
+    ids=["dcp", "pcp", "tp-shardq"],
+)
+def test_indexer_topk_refuses_token_sharded_indexers(parallel):
+    # The first rank's top-k rows would cover only its share of the step.
+    model = torch.nn.Sequential(FakeIndexer(0))
+    with pytest.raises(ValueError, match="parallelism"):
+        AuxFieldCapturer(model, _field_config(**parallel))

@@ -41,6 +41,8 @@ class IndexerTopkCapturer:
             dtype=torch.int32,
             device=device,
         )
+        # Layers whose attention path called `capture`, until every one has.
+        self._unseen: set[int] | None = set(self.layer_ids)
 
     def capture(self, source: IndexerTopkCaptureSource, num_tokens: int) -> None:
         offset = dbo_current_ubatch_token_offset()
@@ -48,9 +50,20 @@ class IndexerTopkCapturer:
         self.device_buffer[
             offset : offset + num_tokens, self._slots[source.layer_id]
         ] = rows
+        if self._unseen is not None:
+            self._unseen.discard(source.layer_id)
 
     def snapshot(self, num_tokens: int) -> torch.Tensor:
-        """A stable copy of the current step's rows."""
+        """A stable copy of the current step's rows. Raises if an indexer
+        layer's attention path never captured: its rows would stay -1."""
+        if self._unseen is not None:
+            if self._unseen:
+                raise RuntimeError(
+                    "enable_return_indexer_topk: indexer layers "
+                    f"{sorted(self._unseen)} run an attention path that does "
+                    "not capture their top-k."
+                )
+            self._unseen = None
         return self.device_buffer[:num_tokens].clone()
 
 
