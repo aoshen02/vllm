@@ -767,6 +767,24 @@ class Worker(WorkerBase):
         # the microbatch runner, so its lane only needs microbatch 0.
         current_workspace_manager().reserve_ubatch_workspaces(lane=0)
 
+    def pull_weights(
+        self,
+        local_checkpoint_dir: str,
+        source_dir: str,
+        target_version: int,
+    ) -> dict[str, Any]:
+        from vllm.utils.local_checkpoint import pull_checkpoint
+
+        pull_checkpoint(
+            local_checkpoint_dir=local_checkpoint_dir,
+            base_dir=self.model_config.model,
+            source_dir=source_dir,
+            target_version=target_version,
+            pre_read_hook=self.model_config.custom_pull_weights_pre_read_hook,
+        )
+
+        return {"success": True, "weight_version": str(target_version)}
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much

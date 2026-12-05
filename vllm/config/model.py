@@ -394,6 +394,9 @@ class ModelConfig:
     """Token ids that are never sampled (their logits are set to -inf before
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
     Prompt logprobs are unaffected."""
+    custom_pull_weights_pre_read_hook: str | None = None
+    """Import path of a hook(source_dir, target_version) called before reading
+    published weights."""
     enable_sleep_mode: bool = False
     """Enable sleep mode for the engine (only cuda and
     hip platforms are supported)."""

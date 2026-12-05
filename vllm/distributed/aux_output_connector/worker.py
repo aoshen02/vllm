@@ -63,11 +63,20 @@ class _ObjectRun:
 
     block_size: int
     end: int = -1
-    # Block -> (rows, token ids).
-    blocks: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    # Block -> field name -> array (including "token_ids").
+    blocks: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
     writes: list[AuxObject] = field(default_factory=list)
+    extra_metadata: dict[str, str] = field(default_factory=dict)
 
-    def add(self, token_start: int, rows: np.ndarray, token_ids: np.ndarray) -> None:
+    def add(
+        self,
+        token_start: int,
+        fields: dict[str, np.ndarray],
+        extra_metadata: dict[str, str] | None = None,
+    ) -> None:
+        if extra_metadata:
+            self.extra_metadata.update(extra_metadata)
+        num_rows = len(fields["token_ids"])
         if 0 <= self.end < token_start:
             # A step scheduled while drafts were in flight starts after the
             # ones rejected: its rows follow those kept.
@@ -76,26 +85,28 @@ class _ObjectRun:
         if token_start < self.end:
             for block in range(token_start // size, cdiv(self.end, size)):
                 if (buffer := self.blocks.get(block)) is not None:
-                    self.blocks[block] = (buffer[0].copy(), buffer[1].copy())
+                    self.blocks[block] = {k: v.copy() for k, v in buffer.items()}
         position = token_start
-        self.end = end = token_start + len(rows)
+        self.end = end = token_start + num_rows
         while position < end:
             block, offset = divmod(position, size)
             stop = min(end, position - offset + size)
-            part = rows[position - token_start : stop - token_start]
-            ids = token_ids[position - token_start : stop - token_start]
+            parts = {
+                name: array[position - token_start : stop - token_start]
+                for name, array in fields.items()
+            }
             count = stop - position
             position = stop
             if count == size:
-                self.blocks[block] = (part, ids)
+                self.blocks[block] = parts
                 continue
             if (buffer := self.blocks.get(block)) is None:
-                buffer = self.blocks[block] = (
-                    np.empty((size, *part.shape[1:]), part.dtype),
-                    np.empty(size, np.int32),
-                )
-            buffer[0][offset : offset + count] = part
-            buffer[1][offset : offset + count] = ids
+                buffer = self.blocks[block] = {
+                    name: np.empty((size, *part.shape[1:]), part.dtype)
+                    for name, part in parts.items()
+                }
+            for name, part in parts.items():
+                buffer[name][offset : offset + count] = part
 
     def take_ready(self) -> AuxObjects:
         """Objects whose rows are all here. Later writes start at or after
@@ -108,7 +119,11 @@ class _ObjectRun:
         self.writes = [write for write in self.writes if write[2] > self.end]
         size = self.block_size
         objects = [
-            (key, self._fields(start, end), {"start": str(start)})
+            (
+                key,
+                self._fields(start, end),
+                {"start": str(start), **self.extra_metadata},
+            )
             for key, start, end in ready
         ]
         keep = min(
@@ -123,14 +138,17 @@ class _ObjectRun:
         size = self.block_size
         first, offset = divmod(start, size)
         if offset + end - start <= size:
-            rows, token_ids = self.blocks[first]
-        else:
-            blocks = [self.blocks[block] for block in range(first, cdiv(end, size))]
-            rows = np.concatenate([rows for rows, _ in blocks])
-            token_ids = np.concatenate([ids for _, ids in blocks])
+            block = self.blocks[first]
+            return {
+                name: rows[offset : offset + end - start]
+                for name, rows in block.items()
+            }
+        blocks = [self.blocks[block] for block in range(first, cdiv(end, size))]
         return {
-            "routed_experts": rows[offset : offset + end - start],
-            "token_ids": token_ids[offset : offset + end - start],
+            name: np.concatenate([b[name] for b in blocks])[
+                offset : offset + end - start
+            ]
+            for name in blocks[0]
         }
 
 
@@ -166,16 +184,20 @@ class _WorkerRequestState:
 
 @dataclass(slots=True)
 class PendingAuxOutput:
-    """Own one step's R3 snapshot until its asynchronous copy is consumed."""
+    """Own one step's auxiliary-output snapshot until its asynchronous copy is
+    consumed."""
 
     connector: AuxOutputWorkerConnector
     request_ids: list[str]
     token_starts: np.ndarray
     query_start_loc: np.ndarray
-    # GPU snapshot taken on the main stream.
-    routed_experts_gpu: torch.Tensor
+    # GPU snapshots taken on the main stream.
+    routed_experts_gpu: torch.Tensor | None
+    hidden_states_gpu: torch.Tensor | None = None
+    hidden_states_dtype: str | None = None
     # Filled by enqueue_cpu_copy on the output copy stream.
     routed_experts: np.ndarray | None = None
+    hidden_states: np.ndarray | None = None
     num_sampled: np.ndarray | None = None
     num_rejected: np.ndarray | None = None
     # Object delivery: the run each request's rows go to.
@@ -191,9 +213,14 @@ class PendingAuxOutput:
         """Enqueue asynchronous D2H copies; call on the output copy stream."""
         self.num_sampled = num_sampled
         self.num_rejected = num_rejected
-        self.routed_experts = self.routed_experts_gpu.to(
-            "cpu", non_blocking=True
-        ).numpy()
+        if self.routed_experts_gpu is not None:
+            self.routed_experts = self.routed_experts_gpu.to(
+                "cpu", non_blocking=True
+            ).numpy()
+        if self.hidden_states_gpu is not None:
+            self.hidden_states = self.hidden_states_gpu.to(
+                "cpu", non_blocking=True
+            ).numpy()
         if self.input_ids_gpu is not None:
             self.input_ids = self.input_ids_gpu.to("cpu", non_blocking=True).numpy()
 
@@ -213,11 +240,10 @@ class PendingAuxOutput:
 
     def kept_slices(self) -> Iterator[tuple[str, int, int, int, slice]]:
         """As `kept_rows`, with the slice of the step's rows each request kept."""
-        routed_experts = self.routed_experts
         num_sampled = self.num_sampled
         num_rejected = self.num_rejected
         assert (
-            routed_experts is not None
+            (self.routed_experts is not None or self.hidden_states is not None)
             and num_sampled is not None
             and num_rejected is not None
         ), "auxiliary output CPU copy was not enqueued"
@@ -261,34 +287,40 @@ class AuxOutputWorkerConnector(ABC):
         vllm_config: VllmConfig,
         model: torch.nn.Module,
     ) -> None:
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        capturer = RoutedExpertsCapturer(
-            max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
-        )
-        pp_group = get_pp_group()
-        if pp_group.world_size == 1:
-            bind_routed_experts_capturer(model, capturer)
-        else:
-            error: ValueError | None = None
-            try:
-                num_bound = bind_routed_experts_capturer(
-                    model, capturer, allow_no_router=True
-                )
-            except ValueError as e:
-                error, num_bound = e, 0
-            totals = torch.tensor([num_bound, error is not None])
-            torch.distributed.all_reduce(totals, group=pp_group.cpu_group)
-            if error is not None:
-                raise error
-            if totals[1]:
-                raise ValueError(
-                    "Routed-experts capture failed on another pipeline stage."
-                )
-            if not totals[0]:
-                raise ValueError(
-                    "No supported MoE router found for routed-experts capture."
-                )
+        aux_cfg = vllm_config.aux_output_config
+        capturer: RoutedExpertsCapturer | None = None
+        if getattr(aux_cfg, "enable_return_routed_experts", True):
+            max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            capturer = RoutedExpertsCapturer(
+                max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
+            )
+            pp_group = get_pp_group()
+            if pp_group.world_size == 1:
+                bind_routed_experts_capturer(model, capturer)
+            else:
+                error: ValueError | None = None
+                try:
+                    num_bound = bind_routed_experts_capturer(
+                        model, capturer, allow_no_router=True
+                    )
+                except ValueError as e:
+                    error, num_bound = e, 0
+                totals = torch.tensor([num_bound, error is not None])
+                torch.distributed.all_reduce(totals, group=pp_group.cpu_group)
+                if error is not None:
+                    raise error
+                if totals[1]:
+                    raise ValueError(
+                        "Routed-experts capture failed on another pipeline stage."
+                    )
+                if not totals[0]:
+                    raise ValueError(
+                        "No supported MoE router found for routed-experts capture."
+                    )
         self._capturer = capturer
+        self._return_hidden_states = bool(
+            getattr(aux_cfg, "enable_return_hidden_states", False)
+        )
         self._vllm_config = vllm_config
         self._generation = 0
         self._step_metadata: AuxOutputConnectorMetadata | None = None
@@ -326,31 +358,56 @@ class AuxOutputWorkerConnector(ABC):
         self, intermediate_tensors: IntermediateTensors, num_tokens: int
     ) -> None:
         """Take the earlier stages' rows; this stage's forward writes its own."""
+        assert self._capturer is not None
         received = intermediate_tensors[PP_ROUTED_EXPERTS_KEY]
         self._capturer.device_buffer[:num_tokens] = received[:num_tokens]
 
     def send_pp_routes(
         self, output_intermediate_tensors: IntermediateTensors
     ) -> IntermediateTensors:
+        assert self._capturer is not None
         return IntermediateTensors(
             output_intermediate_tensors.tensors
             | {PP_ROUTED_EXPERTS_KEY: self._capturer.device_buffer}
         )
 
-    def prepare_output(self, input_batch: InputBatch) -> PendingAuxOutput | None:
-        """Snapshot one step's R3 tensor for asynchronous CPU transfer."""
+    def prepare_output(
+        self, input_batch: InputBatch, hidden_states: torch.Tensor | None = None
+    ) -> PendingAuxOutput | None:
+        """Snapshot one step's auxiliary tensors for asynchronous CPU transfer."""
         if not self._owns_output() or self._step_metadata is None:
             return None
 
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        routed_experts_gpu = (
+            self._capturer.snapshot_routing_data(num_rows)
+            if self._capturer is not None
+            else None
+        )
+        hidden_states_gpu: torch.Tensor | None = None
+        hidden_states_dtype: str | None = None
+        if self._return_hidden_states:
+            assert hidden_states is not None, (
+                "enable_return_hidden_states requires LM-head hidden_states"
+            )
+            hs = hidden_states[:num_rows].contiguous()
+            hidden_states_dtype = str(hs.dtype).removeprefix("torch.")
+            # NumPy has no bfloat16: carry its bit pattern as int16.
+            hidden_states_gpu = (
+                hs.view(torch.int16).clone()
+                if hs.dtype == torch.bfloat16
+                else hs.clone()
+            )
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
             token_starts=input_batch.num_computed_tokens_np,
             query_start_loc=query_start_loc,
-            routed_experts_gpu=self._capturer.snapshot_routing_data(num_rows),
+            routed_experts_gpu=routed_experts_gpu,
+            hidden_states_gpu=hidden_states_gpu,
+            hidden_states_dtype=hidden_states_dtype,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -415,6 +472,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             return
 
         vllm_config = self._vllm_config
+        assert self._capturer is not None
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
         num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
@@ -683,16 +741,28 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         }
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
-        """Add one consumed R3 snapshot to the runs it covers and write the
+        """Add one consumed snapshot to the runs it covers and write the
         objects whose rows are all there. Returns no rows."""
         with self._lock:
             try:
                 objects: AuxObjects = []
-                routed_experts, input_ids = pending.routed_experts, pending.input_ids
+                routed_experts = pending.routed_experts
+                hidden_states = pending.hidden_states
+                input_ids = pending.input_ids
+                extra_meta = (
+                    {"hidden_states_dtype": pending.hidden_states_dtype}
+                    if pending.hidden_states_dtype is not None
+                    else None
+                )
                 for request_id, token_start, _, _, kept in pending.kept_slices():
-                    assert routed_experts is not None and input_ids is not None
+                    assert input_ids is not None
+                    fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
+                    if routed_experts is not None:
+                        fields["routed_experts"] = routed_experts[kept]
+                    if hidden_states is not None:
+                        fields["hidden_states"] = hidden_states[kept]
                     run = pending.runs[request_id]
-                    run.add(token_start, routed_experts[kept], input_ids[kept])
+                    run.add(token_start, fields, extra_metadata=extra_meta)
                     objects.extend(run.take_ready())
                 self._put_objects(objects)
             finally:

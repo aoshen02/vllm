@@ -737,14 +737,17 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._seams.pop(request.request_id, None)
         start = max(num_hit - self._hash_lookahead, 0) // size * size
         key = None
-        if self._is_tail(request, tail) and tail[1] < start:
-            return 0
+        is_valid_tail = self._is_tail(request, tail)
+        if is_valid_tail:
+            assert tail is not None
+            if tail[1] < start:
+                return 0
         if start < num_hit:
+            if not is_valid_tail:
+                return 0
+            assert tail is not None
             if not (
-                self._is_tail(request, tail)
-                and tail[1] == start
-                and tail[2] >= num_hit
-                and num_hit - start <= size
+                tail[1] == start and tail[2] >= num_hit and num_hit - start <= size
             ):
                 return 0
             key = tail[0]
