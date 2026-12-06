@@ -17,6 +17,7 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.indexer_topk_capturer import IndexerTopkSource
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -1130,6 +1131,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 None,
                 index_weights,
             )
+            self.indexer.capture_indexer_topk()
 
         # MLA attention writes into the pre-allocated `out` buffer
         # ([num_tokens, padded_heads, head_dim]).
@@ -1433,7 +1435,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         return DeepseekV41IndexerBackend
 
 
-class DeepseekV4Indexer(nn.Module):
+class DeepseekV4Indexer(nn.Module, IndexerTopkSource):
     """DeepSeek V4.1 sparse-attention indexer.
 
     Exists only on `index_source_layer_ids`; consumers reuse the topk

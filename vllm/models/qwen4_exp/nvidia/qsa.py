@@ -23,6 +23,7 @@ from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.indexer_topk_capturer import IndexerTopkSource
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -703,7 +704,7 @@ class Qwen4ExpQSAImpl(
         )
 
 
-class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase, IndexerTopkSource):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
 
     supports_dcp = False
@@ -1067,6 +1068,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
+        self.capture_indexer_topk()
         positions_buffer = self.topk_positions_buffer
         if positions_buffer is None:
             selected_positions = indexer_metadata.logical_positions[:num_tokens]

@@ -1362,6 +1362,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # Only the HiSparse top-k conversion waits on this event.
         if self.use_hisparse:
             super().record_logical_topk_ready()
+        else:
+            self.capture_indexer_topk()
 
     def _forward_mla(
         self,

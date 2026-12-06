@@ -239,6 +239,7 @@ class DeepseekV32Attention(MLAAttention):
             not is_mtp_layer
             and not skip_topk
             and not self.use_pcp
+            and not vllm_config.aux_output_config.enable_return_indexer_topk
             and current_platform.is_cuda_alike()
             and self.supports_dense_mha_prefill
         )

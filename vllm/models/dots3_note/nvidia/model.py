@@ -194,6 +194,8 @@ def _forward_note_mla(
 
     if attention.indexer and attention.is_sparse and not attention.skip_topk:
         attention.indexer(hidden_states, q_c, positions, attention.indexer_rope_emb)
+    if attention.is_sparse:
+        attention.mla_attn.impl.record_logical_topk_ready()
     if llama_4_scaling is not None:
         q *= llama_4_scaling
 
