@@ -37,6 +37,11 @@ class AuxOutputConfig:
     """Keyword arguments of the object store's `create`, e.g.
     `MooncakeAuxObjectStore.create`."""
 
+    object_block_size: int | None = Field(default=None, gt=0)
+    """Tokens per shared object (must be a multiple of the KV cache block
+    size), or `None` to match the KV cache block size. Larger values reduce
+    object-store metadata and RPC overhead on long sequences."""
+
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
         prefix = self.object_key_prefix
@@ -58,6 +63,7 @@ class AuxOutputConfig:
         ignored_factors = {
             "enable_return_hidden_states",
             "max_bytes",
+            "object_block_size",
             "object_key_prefix",
             "object_store",
             "object_store_extra_config",
