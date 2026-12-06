@@ -143,10 +143,12 @@ class AuxOutputConnectorMetadata:
     released_block_hashes: PackedBlockHashes | None = None
     # Object delivery: requests whose worker keeps the rows they compute from
     # now on, in a new run; the objects to write from them; positions per
-    # object.
+    # object; and optional per-run lower bound (`emit_block_start`) below which
+    # rows are never written and may be skipped on the worker.
     object_runs: list[str] | None = None
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
+    object_run_min_starts: dict[str, int] | None = None
 
 
 @dataclass(slots=True)
@@ -565,6 +567,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._hash_lookahead = kv_cache_manager.block_pool.num_hash_lookahead_tokens
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
+        self._run_min_starts: dict[str, int] = {}
         self._writes: dict[str, list[AuxObject]] = {}
         self._dropped: set[bytes] = set()
         # Spans intentionally skipped because they lie strictly before a
@@ -611,8 +614,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             object_runs=self._runs or None,
             object_writes=self._writes or None,
             object_block_size=size,
+            object_run_min_starts=self._run_min_starts or None,
         )
-        self._runs, self._writes = [], {}
+        self._runs, self._writes, self._run_min_starts = [], {}, {}
         return metadata
 
     def _start_run(self, request: Request) -> None:
@@ -652,6 +656,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if state.tail is None:
             self._seams.pop(request.request_id, None)
         state.written = state.start
+        emit_block_start = state.prompt_start - state.prompt_start % self._object_size
+        if emit_block_start > 0:
+            self._run_min_starts[request.request_id] = emit_block_start
         self._runs.append(request.request_id)
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
@@ -904,14 +911,21 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 self._dropped.add(bytes.fromhex(name))
 
     def _before_dropped(self, request: Request) -> int:
-        """Start of the first object of `request` that was dropped or that no
-        object holds whole."""
+        """Start of the first object of `request` that was dropped, that has no
+        rows from `emit_block_start` onward, or that no object holds whole."""
         self._mark_seams()
-        if self._dropped:
-            step = self._object_size // self._hash_block_size
+        if self._dropped or self._rowless:
+            size = self._object_size
+            emit_start = self._emit_start(request)
+            emit_block_start = emit_start - emit_start % size
+            step = size // self._hash_block_size
             for end in range(step, len(request.block_hashes) + 1, step):
-                if request.block_hashes[end - 1] in self._dropped:
-                    return (end - step) * self._hash_block_size
+                span_start = (end - step) * self._hash_block_size
+                block_hash = request.block_hashes[end - 1]
+                if block_hash in self._dropped or (
+                    span_start >= emit_block_start and block_hash in self._rowless
+                ):
+                    return span_start
         return request.num_tokens
 
     def _mark_seams(self) -> None:

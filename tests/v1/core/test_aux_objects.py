@@ -1656,3 +1656,154 @@ def test_pinned_d2h_slab_ring_buffer_isolates_concurrent_steps():
     worker._copy_to_pinned_cpu(t2, "hidden_states", worker._next_d2h_slot())
     np.testing.assert_array_equal(run.blocks[0]["hidden_states"], t0.numpy())
     worker.close()
+
+
+def test_rowless_worker_pruning_skips_prefix_capture_and_buffers():
+    # _ObjectRun skips allocating/copying blocks strictly before min_keep_start.
+    run = _ObjectRun(block_size=16, min_keep_start=32)
+    run.add(
+        0,
+        {
+            "token_ids": np.arange(20, dtype=np.int32),
+            "hidden_states": np.arange(20 * 4, dtype=np.int16).reshape(20, 4),
+        },
+    )
+    assert run.end == 20
+    assert run.blocks == {}
+    # Chunk crossing min_keep_start=32 keeps only [32, 48) and ignores [20, 32).
+    run.add(
+        20,
+        {
+            "token_ids": np.arange(20, 48, dtype=np.int32),
+            "hidden_states": np.arange(20 * 4, 48 * 4, dtype=np.int16).reshape(28, 4),
+        },
+    )
+    assert run.end == 48
+    assert sorted(run.blocks.keys()) == [2]
+    np.testing.assert_array_equal(
+        run.blocks[2]["token_ids"], np.arange(32, 48, dtype=np.int32)
+    )
+
+    # Full-step capture skip when every scheduled request ends <= min_keep_start.
+    _, store = fake_store()
+    worker = _worker(store)
+    worker._return_hidden_states = True
+    worker._capturer = None
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=["r"],
+            object_block_size=16,
+            object_run_min_starts={"r": 32},
+        )
+    )
+    batch0 = SimpleNamespace(
+        req_ids=["r"],
+        query_start_loc_np=np.array([0, 16], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        input_ids=torch.arange(16, dtype=torch.int32),
+    )
+    hs0 = torch.zeros((16, 4), dtype=torch.bfloat16)
+    pending0 = worker.prepare_output(batch0, hidden_states=hs0)
+    assert pending0 is not None
+    assert pending0.capture_skipped is True
+    assert pending0.hidden_states_gpu is None
+    assert pending0.input_ids_gpu is None
+    pending0.enqueue_cpu_copy(
+        num_sampled=np.array([0], dtype=np.int32),
+        num_rejected=np.array([0], dtype=np.int32),
+    )
+    assert pending0.hidden_states is None
+    assert worker.process_output(pending0) == {}
+    assert worker._runs["r"].end == 16
+    assert worker._runs["r"].blocks == {}
+
+    # Next chunk [16, 48) crosses min_keep_start=32 -> captures and keeps block 2.
+    batch1 = SimpleNamespace(
+        req_ids=["r"],
+        query_start_loc_np=np.array([0, 32], dtype=np.int32),
+        num_computed_tokens_np=np.array([16], dtype=np.int32),
+        input_ids=torch.arange(16, 48, dtype=torch.int32),
+    )
+    hs1 = torch.arange(32 * 4, dtype=torch.int16).reshape(32, 4).view(torch.bfloat16)
+    pending1 = worker.prepare_output(batch1, hidden_states=hs1)
+    assert pending1 is not None
+    assert pending1.capture_skipped is False
+    assert pending1.hidden_states_gpu is not None
+    pending1.enqueue_cpu_copy(
+        num_sampled=np.array([0], dtype=np.int32),
+        num_rejected=np.array([0], dtype=np.int32),
+    )
+    assert worker.process_output(pending1) == {}
+    assert pending1.hidden_states_gpu is None
+    assert sorted(worker._runs["r"].blocks.keys()) == [2]
+    np.testing.assert_array_equal(
+        worker._runs["r"].blocks[2]["token_ids"], np.arange(32, 48, dtype=np.int32)
+    )
+    worker.close()
+
+
+def test_cap_external_hit_stops_at_rowless_spans():
+    engine = _Engine()
+    connector = engine.connector
+    (req_late,) = _requests(["r_late"], 48, 4, prompt_start=32)
+    connector._start_run(req_late)
+    req_late.num_computed_tokens = 48
+    connector._write_blocks(connector._requests["r_late"], 48)
+    # Request with prompt_start=0 needs rows from block 0 (which is _rowless),
+    # so external hit over [0, 32) must be rejected.
+    (req_early,) = _requests(["r_early"], 48, 4, prompt_start=0)
+    assert connector.cap_external_hit(req_early, 0, 32) == 0
+    # Request with prompt_start=32 skips [0, 32) and may take the external hit.
+    (req_same,) = _requests(["r_same"], 48, 4, prompt_start=32)
+    assert connector.cap_external_hit(req_same, 0, 32) == 32
+    engine.worker.close()
+
+
+def test_worker_releases_lock_before_writer_put():
+    _, store = fake_store()
+    worker = _worker(store)
+    observed_locked: list[bool] = []
+    real_put = worker._writer.put
+
+    def checked_put(objects):
+        observed_locked.append(worker._lock.locked())
+        return real_put(objects)
+
+    worker._writer.put = checked_put
+    worker._return_hidden_states = True
+    worker._capturer = None
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0, {}, {}, (), object_runs=["r"], object_block_size=4
+        )
+    )
+    batch = SimpleNamespace(
+        req_ids=["r"],
+        query_start_loc_np=np.array([0, 4], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        input_ids=torch.arange(4, dtype=torch.int32),
+    )
+    pending = worker.prepare_output(batch, hidden_states=torch.zeros((4, 2)))
+    assert pending is not None
+    pending.enqueue_cpu_copy(
+        num_sampled=np.array([0], dtype=np.int32),
+        num_rejected=np.array([0], dtype=np.int32),
+    )
+    worker.process_output(pending)
+    # Schedule write via begin_step -> put must run outside worker._lock.
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_writes={"r": [("job/@none/k0", 0, 4)]},
+            object_block_size=4,
+        )
+    )
+    assert observed_locked == [False]
+    worker.close()
