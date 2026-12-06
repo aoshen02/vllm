@@ -722,13 +722,16 @@ class AuxObjectWriter:
         values = []
         for _, fields, metadata in objects:
             # safetensors writes the buffer of a strided array, not its values,
-            # and stores little-endian values.
-            fields = {
-                name: np.ascontiguousarray(a, a.dtype.newbyteorder("<"))
-                for name, a in fields.items()
-            }
-            crc32 = _checksum(fields, metadata)
-            values.append(save(fields, metadata={**metadata, "crc32": crc32}))
+            # and stores little-endian values; avoid copying when already ready.
+            ready_fields: dict[str, np.ndarray] = {}
+            for name, a in fields.items():
+                le_dtype = a.dtype.newbyteorder("<")
+                if a.flags["C_CONTIGUOUS"] and a.dtype == le_dtype:
+                    ready_fields[name] = a
+                else:
+                    ready_fields[name] = np.ascontiguousarray(a, le_dtype)
+            crc32 = _checksum(ready_fields, metadata)
+            values.append(save(ready_fields, metadata={**metadata, "crc32": crc32}))
         refusal: BlockObjectStoreError | None = None
         while (wait := deadline - time.monotonic()) > 0:
             try:

@@ -1529,3 +1529,25 @@ def test_reset_during_a_remote_load_keeps_the_split_span_dropped():
     req.append_output_token_ids([0] * 9)
     assert connector._before_dropped(req) == 32
     engine.worker.close()
+
+
+def test_pinned_d2h_slab_ring_buffer_isolates_concurrent_steps():
+    _, store = fake_store()
+    worker = _worker(store)
+    worker._max_concurrent_batches = 2
+    t0 = torch.arange(12, dtype=torch.int16).reshape(3, 4)
+    t1 = torch.arange(100, 112, dtype=torch.int16).reshape(3, 4)
+    slot0 = worker._next_d2h_slot()
+    slot1 = worker._next_d2h_slot()
+    assert slot0 != slot1
+    a0 = worker._copy_to_pinned_cpu(t0, "hidden_states", slot0)
+    a1 = worker._copy_to_pinned_cpu(t1, "hidden_states", slot1)
+    np.testing.assert_array_equal(a0, t0.numpy())
+    np.testing.assert_array_equal(a1, t1.numpy())
+    # Reusing slot0 in step 2 does not corrupt _ObjectRun's copied full block.
+    run = _ObjectRun(block_size=3)
+    run.add(0, {"hidden_states": a0, "token_ids": np.arange(3, dtype=np.int32)})
+    t2 = torch.full((3, 4), 777, dtype=torch.int16)
+    worker._copy_to_pinned_cpu(t2, "hidden_states", worker._next_d2h_slot())
+    np.testing.assert_array_equal(run.blocks[0]["hidden_states"], t0.numpy())
+    worker.close()
