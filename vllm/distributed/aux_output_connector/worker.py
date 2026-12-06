@@ -98,7 +98,9 @@ class _ObjectRun:
             count = stop - position
             position = stop
             if count == size:
-                self.blocks[block] = parts
+                # Copy out of the ring-buffered pinned D2H slab so future steps
+                # can safely reuse the slab while this block awaits flush.
+                self.blocks[block] = {name: part.copy() for name, part in parts.items()}
                 continue
             if (buffer := self.blocks.get(block)) is None:
                 buffer = self.blocks[block] = {
@@ -215,19 +217,23 @@ class PendingAuxOutput:
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
     ) -> None:
-        """Enqueue asynchronous D2H copies; call on the output copy stream."""
+        """Enqueue asynchronous D2H copies into pinned host slabs; call on the
+        output copy stream."""
         self.num_sampled = num_sampled
         self.num_rejected = num_rejected
+        slot = self.connector._next_d2h_slot()
         if self.routed_experts_gpu is not None:
-            self.routed_experts = self.routed_experts_gpu.to(
-                "cpu", non_blocking=True
-            ).numpy()
+            self.routed_experts = self.connector._copy_to_pinned_cpu(
+                self.routed_experts_gpu, "routed_experts", slot
+            )
         if self.hidden_states_gpu is not None:
-            self.hidden_states = self.hidden_states_gpu.to(
-                "cpu", non_blocking=True
-            ).numpy()
+            self.hidden_states = self.connector._copy_to_pinned_cpu(
+                self.hidden_states_gpu, "hidden_states", slot
+            )
         if self.input_ids_gpu is not None:
-            self.input_ids = self.input_ids_gpu.to("cpu", non_blocking=True).numpy()
+            self.input_ids = self.connector._copy_to_pinned_cpu(
+                self.input_ids_gpu, "input_ids", slot
+            )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
         return self.connector.process_output(self)
@@ -241,7 +247,15 @@ class PendingAuxOutput:
         routed_experts = self.routed_experts
         assert routed_experts is not None, "auxiliary output CPU copy was not enqueued"
         for request_id, token_start, num_tokens, sampled, kept in self.kept_slices():
-            yield request_id, token_start, num_tokens, sampled, routed_experts[kept]
+            # Copy out of the ring-buffered pinned D2H slab so inline outputs
+            # returned to callers remain immutable across future steps.
+            yield (
+                request_id,
+                token_start,
+                num_tokens,
+                sampled,
+                routed_experts[kept].copy(),
+            )
 
     def kept_slices(self) -> Iterator[tuple[str, int, int, int, slice]]:
         """As `kept_rows`, with the slice of the step's rows each request kept."""
@@ -335,6 +349,46 @@ class AuxOutputWorkerConnector(ABC):
         self._pending_outputs: list[PendingAuxOutput] = []
         self._lock = Lock()
         self._max_concurrent_batches = vllm_config.max_concurrent_batches
+        # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
+        self._d2h_slot_cursor = 0
+        self._pinned_slabs: dict[tuple[str, int], torch.Tensor] = {}
+
+    def _next_d2h_slot(self) -> int:
+        slot = getattr(self, "_d2h_slot_cursor", 0)
+        self._d2h_slot_cursor = (slot + 1) % max(
+            getattr(self, "_max_concurrent_batches", 1), 1
+        )
+        return slot
+
+    def _copy_to_pinned_cpu(
+        self, src: torch.Tensor, field_name: str, slot: int
+    ) -> np.ndarray:
+        slabs = getattr(self, "_pinned_slabs", None)
+        if slabs is None:
+            slabs = {}
+            self._pinned_slabs = slabs
+        key = (field_name, slot)
+        slab = slabs.get(key)
+        need_rows = src.shape[0]
+        trailing = src.shape[1:]
+        if (
+            slab is None
+            or slab.dtype != src.dtype
+            or slab.shape[1:] != trailing
+            or slab.shape[0] < need_rows
+        ):
+            alloc_rows = max(need_rows, slab.shape[0] * 2 if slab is not None else 0)
+            use_pin = src.is_cuda
+            slab = torch.empty(
+                (alloc_rows, *trailing),
+                dtype=src.dtype,
+                device="cpu",
+                pin_memory=use_pin,
+            )
+            slabs[key] = slab
+        dst = slab[:need_rows]
+        dst.copy_(src, non_blocking=src.is_cuda)
+        return dst.numpy()
 
     @abstractmethod
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
@@ -395,18 +449,17 @@ class AuxOutputWorkerConnector(ABC):
         )
         hidden_states_gpu: torch.Tensor | None = None
         hidden_states_dtype: str | None = None
-        if self._return_hidden_states:
+        if getattr(self, "_return_hidden_states", False):
             assert hidden_states is not None, (
                 "enable_return_hidden_states requires LM-head hidden_states"
             )
-            hs = hidden_states[:num_rows].contiguous()
+            hs = hidden_states[:num_rows]
             hidden_states_dtype = str(hs.dtype).removeprefix("torch.")
             # NumPy has no bfloat16: carry its bit pattern as int16.
-            hidden_states_gpu = (
-                hs.view(torch.int16).clone()
-                if hs.dtype == torch.bfloat16
-                else hs.clone()
-            )
+            if hs.dtype == torch.bfloat16:
+                hs = hs.view(torch.int16)
+            # Single contiguous GPU snapshot (avoids .contiguous() + .clone()).
+            hidden_states_gpu = hs.clone(memory_format=torch.contiguous_format)
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
