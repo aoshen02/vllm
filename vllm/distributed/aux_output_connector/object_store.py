@@ -76,7 +76,10 @@ class MooncakeAuxObjectStore:
 
     @classmethod
     def create(
-        cls, config_path: str | None = None, hard_pin: bool = False
+        cls,
+        config_path: str | None = None,
+        hard_pin: bool = False,
+        local_hostname: str | None = None,
     ) -> MooncakeAuxObjectStore:
         """Connect with the Mooncake configuration file `config_path`, or the
         one at `MOONCAKE_CONFIG_PATH` if it is `None`, with a master and pool
@@ -106,8 +109,9 @@ class MooncakeAuxObjectStore:
                 "configuration."
             )
         store = MooncakeDistributedStore()
+        host = local_hostname or get_ip()
         setup_mooncake_store(
-            store, config, rdma_utils.get_requester_local_hostname(get_ip())
+            store, config, rdma_utils.get_requester_local_hostname(host)
         )
         replicate_config = ReplicateConfig()
         replicate_config.with_hard_pin = hard_pin
@@ -130,6 +134,18 @@ class MooncakeAuxObjectStore:
         """Return the object, or `None` if it does not exist."""
         return self._store.get(key) or None
 
+    def get_batch(self, keys: Sequence[str]) -> list[bytes | None]:
+        """Return each object in `keys`, or `None` for any key not present."""
+        key_list = list(keys)
+        if not key_list:
+            return []
+        batch_fn = getattr(self._store, "get_batch", None)
+        if callable(batch_fn):
+            raw = batch_fn(key_list)
+            if isinstance(raw, list) and len(raw) == len(key_list):
+                return [item or None for item in raw]
+        return [self.get(key) for key in key_list]
+
     def remove_prefix(self, prefix: str) -> None:
         if (code := self._store.remove_by_regex(f"^{_escape(prefix)}", True)) < 0:
             raise RuntimeError(
@@ -137,7 +153,14 @@ class MooncakeAuxObjectStore:
             )
 
     def remove(self, keys: Sequence[str]) -> None:
-        for key in keys:
+        key_list = list(keys)
+        if not key_list:
+            return
+        batch_fn = getattr(self._store, "batch_remove", None)
+        if callable(batch_fn):
+            batch_fn(key_list, True)
+            return
+        for key in key_list:
             self._store.remove(key, True)
 
     def close(self) -> None:
@@ -258,6 +281,7 @@ def _load(key: str, data: bytes) -> tuple[dict[str, np.ndarray], dict[str, str]]
 
 
 def _get(store: AuxObjectStore, key: str, deadline: float, timeout_s: float) -> bytes:
+    sleep_s = 0.001
     while (data := store.get(key)) is None:
         if (reason := store.get(_drop_marker(key))) is not None:
             if (data := store.get(key)) is not None:
@@ -266,12 +290,61 @@ def _get(store: AuxObjectStore, key: str, deadline: float, timeout_s: float) -> 
                 f"auxiliary-output object {key!r} is missing, and the engine "
                 f"dropped it: {reason.decode()}"
             )
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise BlockObjectStoreError(
                 f"auxiliary-output object {key!r} is missing after {timeout_s}s"
             )
-        time.sleep(0.05)
+        time.sleep(min(sleep_s, remaining))
+        sleep_s = min(sleep_s * 4.0, 0.05)
     return data
+
+
+def _get_batch(
+    store: AuxObjectStore, keys: Sequence[str], deadline: float, timeout_s: float
+) -> dict[str, bytes]:
+    """Fetch all `keys` in vectorized batches when the store supports `get_batch`."""
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys:
+        return {}
+    batch_fn = getattr(store, "get_batch", None)
+    if not callable(batch_fn):
+        return {k: _get(store, k, deadline, timeout_s) for k in unique_keys}
+    results: dict[str, bytes] = {}
+    missing = unique_keys
+    sleep_s = 0.001
+    while missing:
+        values = batch_fn(missing)
+        still_missing: list[str] = []
+        for k, v in zip(missing, values, strict=True):
+            if v is not None:
+                results[k] = v
+            else:
+                still_missing.append(k)
+        if not still_missing:
+            break
+        marker_keys = [_drop_marker(k) for k in still_missing]
+        markers = batch_fn(marker_keys)
+        for k, reason in zip(still_missing, markers, strict=True):
+            if reason is not None:
+                if (retry := store.get(k)) is not None:
+                    results[k] = retry
+                else:
+                    raise BlockObjectStoreError(
+                        f"auxiliary-output object {k!r} is missing, and the engine "
+                        f"dropped it: {reason.decode()}"
+                    )
+        missing = [k for k in still_missing if k not in results]
+        if not missing:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BlockObjectStoreError(
+                f"auxiliary-output object {missing[0]!r} is missing after {timeout_s}s"
+            )
+        time.sleep(min(sleep_s, remaining))
+        sleep_s = min(sleep_s * 4.0, 0.05)
+    return results
 
 
 def read_aux_rows(
@@ -342,6 +415,7 @@ def _read_aux_spans_with_metadata(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
     deadline = time.monotonic() + timeout_s
     rows, token_ids, positions = [], [], []
+    raw_by_key = _get_batch(store, [k for k, _, _ in spans], deadline, timeout_s)
     loaded: dict[str, tuple[dict[str, np.ndarray], dict[str, str]]] = {}
     last_metadata: dict[str, str] = {}
     for index, (key, start, end) in enumerate(spans):
@@ -351,7 +425,7 @@ def _read_aux_spans_with_metadata(
                 f"end of the span before it, {spans[index - 1][2]}"
             )
         if (cached := loaded.get(key)) is None:
-            cached = _load(key, _get(store, key, deadline, timeout_s))
+            cached = _load(key, raw_by_key[key])
             loaded[key] = cached
         fields, metadata = cached
         if (
@@ -695,16 +769,19 @@ class AuxObjectWriter:
         return dropped
 
     def _clear_markers(self, objects: AuxObjects) -> None:
+        to_remove: list[str] = []
         for key, *_ in objects:
             marker = _drop_marker(key)
             self._unwritten_markers.pop(marker, None)
             if marker in self._marked:
-                try:
-                    self._store.remove_prefix(marker)
-                except Exception as e:
-                    logger.warning("Drop marker %r could not be removed: %s", marker, e)
-                else:
-                    self._marked.discard(marker)
+                to_remove.append(marker)
+        if to_remove:
+            try:
+                self._store.remove(to_remove)
+            except Exception as e:
+                logger.warning("Drop markers %r could not be removed: %s", to_remove, e)
+            else:
+                self._marked.difference_update(to_remove)
 
     def _write_markers(self, markers: dict[str, bytes]) -> None:
         self._marked.update(markers)

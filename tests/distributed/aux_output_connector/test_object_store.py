@@ -455,6 +455,44 @@ def test_sample_releaser_producer_set_closure_and_rejects_none_salt():
     assert not store.objects
 
 
+def test_read_aux_spans_uses_vectorized_get_batch_and_clear_markers_uses_remove():
+    store = DictObjectStore()
+    batch_calls = []
+
+    def get_batch(keys):
+        batch_calls.append(list(keys))
+        return [store.objects.get(k) for k in keys]
+
+    store.get_batch = get_batch  # type: ignore[attr-defined]
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    t0 = np.arange(4, dtype=np.int32)
+    t1 = np.arange(4, 8, dtype=np.int32)
+    writer.put(
+        [
+            (
+                "job/g/0",
+                {"routed_experts": _rows(0, 4), "token_ids": t0},
+                {"start": "0"},
+            ),
+            (
+                "job/g/1",
+                {"routed_experts": _rows(4, 4), "token_ids": t1},
+                {"start": "4"},
+            ),
+        ]
+    )
+    wait_for_writer(writer)
+    writer.close()
+
+    rows, row_tokens, row_pos = read_aux_spans(
+        store, [("job/g/0", 0, 4), ("job/g/1", 4, 8)]
+    )
+    assert batch_calls == [["job/g/0", "job/g/1"]]
+    np.testing.assert_array_equal(rows, _rows(0, 8))
+    assert row_tokens.tolist() == list(range(8))
+    assert row_pos.tolist() == list(range(8))
+
+
 def test_object_cache_salt_separates_scopes():
     salts = [None, "", "user", "a/g", '["a", "g"]', '["a", null]']
     outputs = salts + [

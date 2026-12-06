@@ -56,6 +56,19 @@ def test_aux_output_config_defaults():
     assert not config.enabled
     assert not config.enable_return_routed_experts
     assert config.max_bytes is None
+    assert config.object_block_size is None
+
+
+def test_aux_output_object_block_size_ignored_in_compilation_hash():
+    base = AuxOutputConfig(enable_return_hidden_states=True, object_key_prefix="run-1")
+    larger = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        object_key_prefix="run-1",
+        object_block_size=128,
+    )
+    assert hash_config(base) == hash_config(larger)
+    with pytest.raises(ValueError):
+        AuxOutputConfig(object_block_size=0)
 
 
 def test_aux_output_capture_changes_compilation_hash():
