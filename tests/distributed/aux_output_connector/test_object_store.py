@@ -983,3 +983,167 @@ def test_every_artifact_is_bound_and_checksummed(artifact):
     store.objects["job/g/0"] = _corrupt(store.objects["job/g/0"], "payload")
     with pytest.raises(AuxObjectCorrupted, match="does not match"):
         read_aux_spans(store, [("job/g/0", 0, 6)], next(iter(fields)))
+
+
+def test_parallel_writer_and_reader_roundtrip_and_corruption():
+    # Exceeds parallel write/read thresholds (>= 4 objects, >= 4 MiB total).
+    rng = np.random.default_rng(7)
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=10)
+    num_objs = 6
+    rows_per_obj = 128
+    hidden_dim = 4096
+    expected_rows = []
+    expected_tids = []
+    batch = []
+    spans = []
+    for i in range(num_objs):
+        start = i * rows_per_obj
+        tids = np.arange(start, start + rows_per_obj, dtype=np.int32)
+        hs = rng.integers(-30000, 30000, (rows_per_obj, hidden_dim), dtype=np.int16)
+        key = f"job/g/p-{i}"
+        batch.append(
+            (
+                key,
+                {"token_ids": tids, "hidden_states": hs},
+                {"start": str(start), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((key, start, start + rows_per_obj))
+        expected_rows.append(hs)
+        expected_tids.append(tids)
+    writer.put(batch)
+    wait_for_writer(writer)
+    writer.close()
+
+    rows, tids, pos = read_aux_spans(store, spans, field="hidden_states")
+    np.testing.assert_array_equal(rows, np.concatenate(expected_rows))
+    np.testing.assert_array_equal(tids, np.concatenate(expected_tids))
+    np.testing.assert_array_equal(
+        pos, np.arange(num_objs * rows_per_obj, dtype=np.int64)
+    )
+
+    store.objects["job/g/p-3"] = _corrupt(store.objects["job/g/p-3"], "payload")
+    with pytest.raises(AuxObjectCorrupted, match="'job/g/p-3' does not match"):
+        read_aux_spans(store, spans, field="hidden_states")
+
+
+def test_verify_aux_rows_readonly_numpy_emits_no_warning():
+    import warnings
+
+    import torch
+
+    tids_ro = np.arange(16, dtype=np.int32)
+    tids_ro.setflags(write=False)
+    pos_ro = np.arange(16, dtype=np.int64)
+    pos_ro.setflags(write=False)
+    mask_ro = np.ones(16, dtype=bool)
+    mask_ro.setflags(write=False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # Pure-NumPy path
+        verify_aux_rows(tids_ro, pos_ro, tids_ro, pos_ro, mask=mask_ro)
+        # Mixed torch.Tensor + read-only NumPy path (as used by trainers)
+        verify_aux_rows(
+            torch.arange(16, dtype=torch.int32),
+            torch.arange(16, dtype=torch.int64),
+            tids_ro,
+            pos_ro,
+            mask=mask_ro,
+        )
+    assert not [w for w in caught if "not writable" in str(w.message)]
+
+    bad_tids = np.arange(16, dtype=np.int32)
+    bad_tids[5] = 999
+    bad_tids.setflags(write=False)
+    with pytest.raises(AuxRowsMisaligned) as exc:
+        verify_aux_rows(tids_ro, pos_ro, bad_tids, pos_ro)
+    assert (exc.value.index, exc.value.position, exc.value.offset) == (5, 5, 0)
+
+
+def test_fast_safetensors_codec_cross_compatible_with_reference_safetensors():
+    from safetensors.numpy import load as ref_load
+    from safetensors.numpy import save as ref_save
+
+    from vllm.distributed.aux_output_connector.object_store import (
+        _checksum,
+        _fast_safetensors_load,
+        _serialize_object,
+    )
+
+    rng = np.random.default_rng(99)
+    fields = {
+        "token_ids": np.arange(32, dtype=np.int32),
+        "hidden_states": rng.integers(-30000, 30000, (32, 64), dtype=np.int16),
+        "routed_experts": rng.integers(0, 255, (32, 4, 2), dtype=np.uint8),
+        "scores": rng.standard_normal((32, 4)).astype(np.float32),
+    }
+    base_meta = {"start": "128", "hidden_states_dtype": "bfloat16"}
+    meta = {**base_meta, "crc32": _checksum(fields, base_meta)}
+
+    # Fast serialize -> reference safetensors.numpy.load
+    fast_bytes = _serialize_object(fields, base_meta)
+    ref_loaded = ref_load(fast_bytes)
+    assert set(ref_loaded) == set(fields)
+    for k, arr in fields.items():
+        np.testing.assert_array_equal(ref_loaded[k], arr)
+
+    # Reference safetensors.numpy.save -> fast load
+    ref_bytes = ref_save(fields, metadata=meta)
+    fast_loaded, fast_meta = _fast_safetensors_load(ref_bytes)
+    assert fast_meta == meta
+    assert set(fast_loaded) == set(fields)
+    for k, arr in fields.items():
+        np.testing.assert_array_equal(fast_loaded[k], arr)
+
+
+def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
+    class _BufferViewStore(DictObjectStore):
+        _accepts_buffer_view = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.saw_memoryview = False
+
+        def put_batch(self, keys, values):
+            for v in values:
+                if isinstance(v, memoryview):
+                    self.saw_memoryview = True
+            super().put_batch(keys, [bytes(v) for v in values])
+
+    store = _BufferViewStore()
+    writer = AuxObjectWriter(store, timeout_s=5, serialize_workers=4)
+    done_count = 0
+
+    def _mark_done() -> None:
+        nonlocal done_count
+        done_count += 1
+
+    rng = np.random.default_rng(11)
+    for step in range(2):
+        batch = []
+        for i in range(4):
+            tids = np.arange(i * 8, (i + 1) * 8, dtype=np.int32)
+            hs = rng.integers(-1000, 1000, (8, 32), dtype=np.int16)
+            batch.append(
+                (
+                    f"job/g/s{step}-{i}",
+                    {"token_ids": tids, "hidden_states": hs},
+                    {"start": str(i * 8), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+        writer.put(batch, on_done=_mark_done)
+    wait_for_writer(writer)
+    writer.close()
+
+    assert store.saw_memoryview is True
+    assert done_count == 2
+    rows, tids, pos = read_aux_spans(
+        store,
+        [(f"job/g/s1-{i}", i * 8, (i + 1) * 8) for i in range(4)],
+        "hidden_states",
+    )
+    assert rows.shape == (32, 32)
+    np.testing.assert_array_equal(tids, np.arange(32, dtype=np.int32))
+    np.testing.assert_array_equal(pos, np.arange(32, dtype=np.int64))
