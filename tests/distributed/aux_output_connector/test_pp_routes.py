@@ -84,3 +84,26 @@ def test_routes_buffer_matches_the_capture_layout(monkeypatch):
     buffer = tensors[PP_ROUTED_EXPERTS_KEY]
     assert buffer.shape == (_MAX_TOKENS, _NUM_LAYERS, _TOP_K)
     assert buffer.dtype == _stage()._capturer.device_buffer.dtype
+
+
+def test_pp_routes_noop_when_routed_experts_disabled():
+    from types import SimpleNamespace
+
+    vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(
+            enable_return_routed_experts=False,
+            enable_return_hidden_states=True,
+        )
+    )
+    tensors = IntermediateTensors({})
+    add_pp_routes_buffer(tensors, vllm_config, _MAX_TOKENS, torch.device("cpu"))
+    assert PP_ROUTED_EXPERTS_KEY not in tensors.tensors
+
+    worker = object.__new__(ObjectAuxOutputWorkerConnector)
+    worker._capturer = None
+    hidden = torch.zeros(_MAX_TOKENS, 3)
+    incoming = IntermediateTensors({"hidden_states": hidden})
+    worker.receive_pp_routes(incoming, 4)
+    outgoing = worker.send_pp_routes(incoming)
+    assert outgoing is incoming
+    assert PP_ROUTED_EXPERTS_KEY not in outgoing.tensors
