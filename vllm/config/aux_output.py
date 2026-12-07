@@ -20,6 +20,10 @@ class AuxOutputConfig:
     """Store the final hidden states, the input of the LM head, in shared
     objects under `object_key_prefix`."""
 
+    enable_return_mm_embeds: bool = False
+    """Write the multimodal encoder output of each multimodal item consumed as
+    a shared object under `object_key_prefix` and list it in `aux_objects`."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -49,12 +53,18 @@ class AuxOutputConfig:
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
         if self.enable_return_hidden_states and prefix is None:
             raise ValueError("enable_return_hidden_states requires object_key_prefix.")
+        if self.enable_return_mm_embeds and prefix is None:
+            raise ValueError("enable_return_mm_embeds requires object_key_prefix.")
         return self
 
     @property
     def enabled(self) -> bool:
         """Whether any execution auxiliary output is enabled."""
-        return self.enable_return_routed_experts or self.enable_return_hidden_states
+        return (
+            self.enable_return_routed_experts
+            or self.enable_return_hidden_states
+            or self.enable_return_mm_embeds
+        )
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
@@ -62,6 +72,7 @@ class AuxOutputConfig:
         """
         ignored_factors = {
             "enable_return_hidden_states",
+            "enable_return_mm_embeds",
             "max_bytes",
             "object_block_size",
             "object_key_prefix",

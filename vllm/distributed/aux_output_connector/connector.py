@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
@@ -13,6 +14,7 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import regex as re
 
 import vllm.envs as envs
 from vllm.distributed.aux_output_connector.object_store import (
@@ -23,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
@@ -111,14 +114,24 @@ def create_aux_output_scheduler_connector(
             kv_cache_manager,
             key_prefix,
             object_block_size=aux_cfg.object_block_size,
+            mm_embeds=aux_cfg.enable_return_mm_embeds,
+            token_outputs=(
+                aux_cfg.enable_return_routed_experts
+                or aux_cfg.enable_return_hidden_states
+            ),
         )
     num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
     return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
 
 
+_MAX_MM_WRITTEN = 1 << 16
+_SAFE_MM_IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]+")
+
 AuxObject = tuple[str, int, int]
 """`(key, start, end)`: positions `[start, end)` are the first `end - start`
-rows of the object `key`, whose first position is `start`."""
+rows of the object `key`, whose first position is `start`. An encoder-output
+object (`is_mm_embeds_key`) holds the rows of the item's placeholder
+`[start, end)` that take an embedding."""
 
 
 @dataclass(slots=True)
@@ -149,6 +162,9 @@ class AuxOutputConnectorMetadata:
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
     object_run_min_starts: dict[str, int] | None = None
+    # `(key, identifier)`: write the encoder output `identifier`, which this
+    # step consumes, as the object `key`.
+    mm_embed_writes: list[tuple[str, str]] | None = None
 
 
 @dataclass(slots=True)
@@ -518,6 +534,8 @@ class _ObjectRequest:
     in_worker: bool = False
     tail: AuxObject | None = None
     head: AuxObject | None = None
+    # Leading multimodal items whose encoder output was scheduled for writing.
+    mm_items: int = 0
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -531,6 +549,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         key_prefix: str,
         *,
         object_block_size: int | None = None,
+        mm_embeds: bool = False,
+        token_outputs: bool = True,
     ) -> None:
         super().__init__(kv_cache_manager)
         if not kv_cache_manager.enable_caching:
@@ -580,6 +600,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._remote: dict[str, tuple[int, int, int, str | None]] = {}
         self._loading: dict[str, tuple[int, int, int, str | None]] = {}
         self._seams: dict[str, tuple[Request, int]] = {}
+        # Encoder-output objects written by this engine, most recent last.
+        self._token_outputs = token_outputs
+        self._mm_embeds = mm_embeds
+        self._mm_written: OrderedDict[str, None] = OrderedDict()
+        self._mm_writes: list[tuple[str, str]] = []
 
     def build_connector_meta(
         self,
@@ -587,8 +612,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         requests: dict[str, Request],
     ) -> AuxOutputConnectorMetadata:
         """Build one step's incremental worker metadata."""
-        for request_id in scheduler_output.num_scheduled_tokens:
-            self._start_run(requests[request_id])
+        for request_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            request = requests[request_id]
+            self._start_run(request)
+            if self._mm_embeds:
+                self._write_mm_embeds(request, num_tokens)
         # A remote hit not taken in its schedule is computed again when the
         # request is admitted later.
         for request_id in self._remote:
@@ -601,13 +629,15 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
     def _take_object_metadata(self) -> AuxOutputConnectorMetadata:
         size = self._object_size
-        for state in self._requests.values():
-            # Only settled steps publish; most steps complete no span.
-            if (
-                state.running
-                and (settled := self._settled(state.request)) >= state.written + size
-            ):
-                self._write_blocks(state, settled)
+        if self._token_outputs:
+            for state in self._requests.values():
+                # Only settled steps publish; most steps complete no span.
+                if (
+                    state.running
+                    and (settled := self._settled(state.request))
+                    >= state.written + size
+                ):
+                    self._write_blocks(state, settled)
         metadata = self._take_metadata(
             {},
             {},
@@ -615,9 +645,59 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             object_writes=self._writes or None,
             object_block_size=size,
             object_run_min_starts=self._run_min_starts or None,
+            mm_embed_writes=self._mm_writes or None,
         )
-        self._runs, self._writes, self._run_min_starts = [], {}, {}
+        self._runs, self._writes, self._run_min_starts, self._mm_writes = (
+            [],
+            {},
+            {},
+            [],
+        )
         return metadata
+
+    def _write_mm_embeds(self, request: Request, num_tokens: int) -> None:
+        """Write the encoder outputs of the multimodal items whose positions
+        this step computes and that end after `prompt_start`."""
+        if not request.mm_features:
+            return
+        state = self._requests[request.request_id]
+        lo, hi = get_mm_features_in_window(
+            request.mm_features,
+            request.num_computed_tokens,
+            request.num_computed_tokens + num_tokens,
+        )
+        for feature in request.mm_features[lo:hi]:
+            pos = feature.mm_position
+            # Skip items strictly before prompt_start (never listed in _mm_listing).
+            if pos.offset + pos.length <= state.prompt_start:
+                continue
+            key = self._mm_key(state, feature.identifier)
+            if key in self._mm_written:
+                self._mm_written.move_to_end(key)
+                continue
+            self._mm_written[key] = None
+            if len(self._mm_written) > _MAX_MM_WRITTEN:
+                self._mm_written.popitem(last=False)
+            self._mm_writes.append((key, feature.identifier))
+        state.mm_items = max(state.mm_items, hi)
+
+    def _mm_key(self, state: _ObjectRequest, identifier: str) -> str:
+        if not _SAFE_MM_IDENTIFIER.fullmatch(identifier):
+            identifier = hashlib.sha256(identifier.encode()).hexdigest()
+        return f"{self._key_prefix}/{state.salt_dir}/mm-{identifier}"
+
+    def _mm_listing(self, state: _ObjectRequest) -> list[AuxObject]:
+        """`(key, offset, offset + length)` of written items ending after
+        `prompt_start`."""
+        listing: list[AuxObject] = []
+        for feature in state.request.mm_features[: state.mm_items]:
+            pos = feature.mm_position
+            end = pos.offset + pos.length
+            if end > state.prompt_start:
+                listing.append(
+                    (self._mm_key(state, feature.identifier), pos.offset, end)
+                )
+        return listing
 
     def _start_run(self, request: Request) -> None:
         """Start a run of a scheduled request, in which the worker keeps the
@@ -634,7 +714,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
             state = _ObjectRequest(request, salt_dir, self._emit_start(request))
             self._requests[request.request_id] = state
-        if state.running:
+        if not self._token_outputs or state.running:
             return
         state.running = state.in_worker = True
         num_computed = request.num_computed_tokens
@@ -763,6 +843,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         )
 
     def max_cache_hit(self, request: Request) -> int:
+        if not self._token_outputs:
+            return request.num_tokens - 1
         self._mark_seams()
         emit_start = self._emit_start(request)
         # `_end_run` lists every full `object_size` span starting from
@@ -793,6 +875,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
     ) -> int:
+        if not self._token_outputs:
+            return num_external
         if self._transfer_params(request).get("do_remote_prefill"):
             return self._remote_hit(request, num_local, num_external)
         num_hit = num_local + num_external
@@ -907,7 +991,10 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         """Stop hits on the spans whose objects the writer dropped, until a
         request computes and writes them again."""
         for key in keys or ():
-            if not (name := key.rpartition("/")[2]).startswith("tail-"):
+            name = key.rpartition("/")[2]
+            if name.startswith("mm-"):
+                self._mm_written.pop(key, None)
+            elif not name.startswith("tail-"):
                 self._dropped.add(bytes.fromhex(name))
 
     def _before_dropped(self, request: Request) -> int:
@@ -965,6 +1052,16 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._dropped.add(request.block_hashes[seam[1]])
         if state is None:
             return
+        if not self._token_outputs:
+            if not request.is_finished():
+                return
+            del self._requests[request_id]
+            if request.status == RequestStatus.FINISHED_ERROR:
+                return
+            listing = self._mm_listing(state) if self._mm_embeds else []
+            aborted = request.status == RequestStatus.FINISHED_ABORTED
+            request.aux_objects = None if aborted and not listing else listing
+            return
         num_computed = request.num_computed_tokens
         if not request.is_finished():
             self._write_blocks(state, num_computed)
@@ -993,6 +1090,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             end = state.computed
             limit = min(state.computed, request.num_tokens - 1)
         listing = self._end_run(state, end, limit, tail)
+        if self._mm_embeds:
+            listing += self._mm_listing(state)
         aborted = request.status == RequestStatus.FINISHED_ABORTED
         request.aux_objects = None if aborted and not listing else listing
 
@@ -1006,3 +1105,4 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._dropped.clear()
             self._rowless.clear()
             self._seams.clear()
+            self._mm_written.clear()
