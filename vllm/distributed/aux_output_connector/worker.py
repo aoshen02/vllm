@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import queue
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
@@ -24,9 +25,12 @@ from vllm.distributed.aux_output_connector.connector import (
     retained_objects,
 )
 from vllm.distributed.aux_output_connector.object_store import (
+    _PREFRAMED_HEADER_RESERVE,
     AuxObjects,
     AuxObjectWriter,
+    PreframedAuxObject,
     create_aux_object_store,
+    mm_embeds_fields,
 )
 from vllm.distributed.aux_output_connector.routed_experts import (
     RoutedExpertsBuffer,
@@ -39,6 +43,7 @@ from vllm.distributed.aux_output_connector.store import (
     BlockObjectStore,
 )
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     _get_routed_experts_shape,
@@ -47,9 +52,12 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 
+logger = init_logger(__name__)
+
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 
 _COPY_POOL_MIN_ITEMS = 4
@@ -343,6 +351,255 @@ def add_pp_routes_buffer(
     )
 
 
+_MM_RAW_TORCH_DTYPES = {
+    1: torch.uint8,
+    2: torch.int16,
+    4: torch.int32,
+    8: torch.int64,
+}
+
+
+@dataclass(slots=True)
+class _MmEmbedsStepCopy:
+    """One step's multimodal encoder outputs staged on a reusable pinned host
+    slab (or pre-framed directly inside a CUDA-pinned RDMA MR slab), ready once
+    `event` completes."""
+
+    items: list[tuple[str, str, np.ndarray]]
+    event: torch.cuda.Event | None
+    preframed: list[PreframedAuxObject] | None = None
+    release_slot: Any = None
+
+    def materialize(
+        self,
+        pool: _HostArrayPool,
+        copy_fn: Any,
+    ) -> tuple[AuxObjects, list[np.ndarray]]:
+        if self.event is not None:
+            self.event.synchronize()
+            self.event = None
+        objects: AuxObjects = []
+        recyclable: list[np.ndarray] = []
+        pending_copies: list[tuple[np.ndarray, np.ndarray]] = []
+        for key, field_name, src in self.items:
+            dst = pool.acquire(src.shape, src.dtype)
+            recyclable.append(dst)
+            pending_copies.append((dst, src))
+            objects.append((key, {field_name: dst}, {}))
+        copy_fn(pending_copies)
+        self.items = []
+        return objects, recyclable
+
+
+_MM_MR_SLOT_BASE = 100
+
+
+class _MmEmbeds:
+    """Copies the encoder outputs a step consumes into a reusable pinned host
+    slab ring on a side CUDA stream (zero per-item `cudaHostAlloc` stalls).
+    When the backing store supports pre-registered RDMA MR slabs, GPU DMA
+    writes directly into a CUDA-pinned MR slab with `_PREFRAMED_HEADER_RESERVE`
+    bytes ahead of each tensor for 1-copy GPU -> MR -> NIC delivery."""
+
+    def __init__(
+        self, max_concurrent_batches: int = 3, *, mr_store: Any = None
+    ) -> None:
+        self.writes: list[tuple[str, str]] = []
+        self.copies: list[_MmEmbedsStepCopy] = []
+        self._stream: torch.cuda.Stream | None = None
+        n_slots = max(max_concurrent_batches, 2)
+        self._pinned_slabs: list[torch.Tensor | None] = [None] * n_slots
+        self._slot_cursor = 0
+        self._mr_store = mr_store
+        self._free_mr_slots: queue.Queue[int] | None = None
+        if mr_store is not None and getattr(mr_store, "_supports_mr_put", False):
+            self._free_mr_slots = queue.Queue()
+            for i in range(n_slots):
+                self._free_mr_slots.put(_MM_MR_SLOT_BASE + i)
+
+    def take_copies(self) -> list[_MmEmbedsStepCopy]:
+        copies, self.copies = self.copies, []
+        return copies
+
+    def begin_step(
+        self, writes: list[tuple[str, str]] | None
+    ) -> list[_MmEmbedsStepCopy]:
+        leftover = self.take_copies()
+        if writes:
+            self.writes.extend(writes)
+        return leftover
+
+    def _acquire_pinned_slab(self, total_bytes: int) -> torch.Tensor:
+        n_slots = len(self._pinned_slabs)
+        slot = self._slot_cursor % n_slots
+        self._slot_cursor = (slot + 1) % n_slots
+        slab = self._pinned_slabs[slot]
+        if slab is None or slab.numel() < total_bytes:
+            alloc = max(total_bytes, slab.numel() * 2 if slab is not None else 0)
+            slab = torch.empty((alloc,), dtype=torch.uint8, pin_memory=True)
+            self._pinned_slabs[slot] = slab
+        return slab
+
+    def copy(self, encoder_outputs: dict[str, torch.Tensor]) -> None:
+        if not self.writes:
+            return
+        writes, self.writes = self.writes, []
+        cuda_items: list[tuple[str, torch.Tensor]] = []
+        cpu_items: list[tuple[str, str, np.ndarray]] = []
+        for key, identifier in writes:
+            tensor = encoder_outputs.get(identifier)
+            if tensor is None:
+                logger.error(
+                    "Encoder output %s of object %r is gone; not written.",
+                    identifier,
+                    key,
+                )
+                continue
+            if tensor.is_cuda:
+                cuda_items.append((key, tensor))
+            else:
+                fields = mm_embeds_fields(tensor.clone())
+                ((field_name, arr),) = fields.items()
+                cpu_items.append((key, field_name, arr))
+
+        if cpu_items:
+            self.copies.append(_MmEmbedsStepCopy(cpu_items, None))
+
+        if not cuda_items:
+            return
+
+        # Fast 1-copy path: GPU DMA directly into a CUDA-pinned RDMA MR slab.
+        if (
+            self._free_mr_slots is not None
+            and self._mr_store is not None
+            and getattr(self._mr_store, "_supports_mr_put", False)
+        ):
+            payload_offsets: list[tuple[int, int]] = []
+            cursor = 0
+            for _, tensor in cuda_items:
+                nbytes = tensor.numel() * tensor.element_size()
+                payload_off = (cursor + _PREFRAMED_HEADER_RESERVE + 63) & ~63
+                payload_offsets.append((payload_off, nbytes))
+                cursor = (payload_off + nbytes + 63) & ~63
+            slot = self._free_mr_slots.get()
+            slab_triple = (
+                self._mr_store.acquire_mr_tensor(slot, max(cursor, 64))
+                if hasattr(self._mr_store, "acquire_mr_tensor")
+                else None
+            )
+            if slab_triple is None:
+                slab_pair = self._mr_store.acquire_mr_slab(
+                    slot, max(cursor, 64), pin_cuda=True
+                )
+                if slab_pair is not None:
+                    slab_triple = (
+                        torch.from_numpy(slab_pair[0]),
+                        slab_pair[0],
+                        slab_pair[1],
+                    )
+            if slab_triple is not None:
+                slab_tensor, slab_arr, slab_ptr = slab_triple
+                device = cuda_items[0][1].device
+                if self._stream is None:
+                    self._stream = torch.cuda.Stream(device)
+                stream = self._stream
+                stream.wait_stream(torch.cuda.current_stream(device))
+                preframed: list[PreframedAuxObject] = []
+                with torch.cuda.stream(stream):
+                    for (key, tensor), (off, nbytes) in zip(
+                        cuda_items, payload_offsets, strict=True
+                    ):
+                        raw_dtype = _MM_RAW_TORCH_DTYPES[tensor.element_size()]
+                        field_name = "mm_embeds." + str(tensor.dtype).removeprefix(
+                            "torch."
+                        )
+                        src = tensor.contiguous().view(raw_dtype)
+                        dst = (
+                            slab_tensor[off : off + nbytes]
+                            .view(raw_dtype)
+                            .view(tensor.shape)
+                        )
+                        dst.copy_(src, non_blocking=True)
+                        preframed.append(
+                            PreframedAuxObject(
+                                key=key,
+                                field_name=field_name,
+                                slab_arr=slab_arr,
+                                slab_ptr=slab_ptr,
+                                payload_offset=off,
+                                shape=tuple(tensor.shape),
+                                dtype=dst.numpy().dtype,
+                                metadata={},
+                            )
+                        )
+                    event = torch.cuda.Event()
+                    event.record(stream)
+                for _, tensor in cuda_items:
+                    tensor.record_stream(stream)
+                free_q = self._free_mr_slots
+                self.copies.append(
+                    _MmEmbedsStepCopy(
+                        items=[],
+                        event=event,
+                        preframed=preframed,
+                        release_slot=lambda s=slot, q=free_q: q.put(s),
+                    )
+                )
+                return
+            self._free_mr_slots.put(slot)
+
+        # Fallback pinned slab ring when MR direct DMA is unavailable.
+        aligned_offsets: list[tuple[int, int]] = []
+        cursor = 0
+        for _, tensor in cuda_items:
+            nbytes = tensor.numel() * tensor.element_size()
+            aligned_offsets.append((cursor, nbytes))
+            cursor = (cursor + nbytes + 15) & ~15
+        slab = self._acquire_pinned_slab(max(cursor, 16))
+        device = cuda_items[0][1].device
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device)
+        stream = self._stream
+        stream.wait_stream(torch.cuda.current_stream(device))
+        step_items: list[tuple[str, str, np.ndarray]] = []
+        with torch.cuda.stream(stream):
+            for (key, tensor), (off, nbytes) in zip(
+                cuda_items, aligned_offsets, strict=True
+            ):
+                raw_dtype = _MM_RAW_TORCH_DTYPES[tensor.element_size()]
+                field_name = "mm_embeds." + str(tensor.dtype).removeprefix("torch.")
+                src = tensor.contiguous().view(raw_dtype)
+                dst = slab[off : off + nbytes].view(raw_dtype).view(tensor.shape)
+                dst.copy_(src, non_blocking=True)
+                step_items.append((key, field_name, dst.numpy()))
+            event = torch.cuda.Event()
+            event.record(stream)
+        for _, tensor in cuda_items:
+            tensor.record_stream(stream)
+        if step_items:
+            self.copies.append(_MmEmbedsStepCopy(step_items, event))
+
+    def clear(self) -> None:
+        self.writes.clear()
+        for step_copy in self.copies:
+            if step_copy.release_slot is not None:
+                step_copy.release_slot()
+                step_copy.release_slot = None
+        self.copies.clear()
+        self._pinned_slabs = [None] * len(self._pinned_slabs)
+
+
+def copy_aux_mm_embeds(
+    connector: AuxOutputWorkerConnector | None,
+    encoder_cache: EncoderCache | None,
+) -> None:
+    """Copy the encoder outputs this step writes as objects; call once the
+    step's encoder outputs are in `encoder_cache`."""
+    if connector is not None and connector._mm is not None:
+        assert encoder_cache is not None
+        connector._mm.copy(encoder_cache.encoder_outputs)
+
+
 @dataclass(slots=True)
 class _WorkerRequestState:
     aux_output_keys: list[str] = field(default_factory=list)
@@ -383,6 +640,8 @@ class PendingAuxOutput:
     # True when every request in this step lies strictly before its run's
     # `min_keep_start`, so GPU snapshots and PCIe D2H copies were skipped.
     capture_skipped: bool = False
+    # Multimodal encoder-output copies captured on the side stream this step.
+    mm_copies: list[_MmEmbedsStepCopy] = field(default_factory=list)
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -480,6 +739,8 @@ class AuxOutputWorkerConnector(ABC):
     _d2h_slot_cursor: int = 0
     _max_concurrent_batches: int = 1
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
+    # Multimodal encoder-output copier (active on TP0/PP0 when enabled).
+    _mm: _MmEmbeds | None = None
 
     def __init__(
         self,
@@ -670,6 +931,8 @@ class AuxOutputWorkerConnector(ABC):
             )
             self._pending_outputs.append(pending_output)
             self._track_output(pending_output)
+            if self._mm is not None:
+                pending_output.mm_copies = self._mm.take_copies()
         if needs_capture and pending_output.runs:
             # The next step overwrites the input buffer in stream order after
             # this copy.
@@ -970,6 +1233,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     _array_pool: _HostArrayPool | None = None
     _pending_recycle: list[np.ndarray] | None = None
     _copy_pool: ThreadPoolExecutor | None = None
+    _mm_writer: AuxObjectWriter | None = None
 
     def __init__(
         self,
@@ -979,6 +1243,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     ) -> None:
         super().__init__(vllm_config=vllm_config, model=model)
         self._writer: AuxObjectWriter | None = None
+        self._mm_writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
         self._array_pool = _HostArrayPool()
         self._pending_recycle = []
@@ -994,7 +1259,28 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         writer: AuxObjectWriter | None,
         objects: AuxObjects,
         recyclable: list[np.ndarray],
+        mm_copies: Sequence[_MmEmbedsStepCopy] = (),
     ) -> None:
+        if mm_copies:
+            pool = self._get_array_pool()
+            objects = list(objects)
+            recyclable = list(recyclable)
+            for step_copy in mm_copies:
+                if step_copy.preframed:
+                    if writer is not None:
+                        writer.put_preframed(
+                            step_copy.preframed,
+                            event=step_copy.event,
+                            on_done=step_copy.release_slot,
+                        )
+                    elif step_copy.release_slot is not None:
+                        step_copy.release_slot()
+                    step_copy.preframed = None
+                    step_copy.release_slot = None
+                    continue
+                mm_objs, mm_rec = step_copy.materialize(pool, self._run_pending_copies)
+                objects.extend(mm_objs)
+                recyclable.extend(mm_rec)
         if not objects or writer is None:
             return
         if recyclable:
@@ -1034,21 +1320,56 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
-        # Every TP rank participates in capture collectives, but only the
-        # executor output rank writes objects.
-        if not get_tp_group().is_first_rank or not get_pp_group().is_last_rank:
+        if not get_tp_group().is_first_rank:
             return
         config = self._vllm_config.aux_output_config
-        self._writer = AuxObjectWriter(
-            create_aux_object_store(
-                config.object_store, config.object_store_extra_config
-            ),
-            timeout_s=object_put_timeout_s(),
-        )
-        self._get_array_pool().bind_mr_store(self._writer._store)
+        pp_group = get_pp_group()
+        if pp_group.is_last_rank:
+            self._writer = AuxObjectWriter(
+                create_aux_object_store(
+                    config.object_store, config.object_store_extra_config
+                ),
+                timeout_s=object_put_timeout_s(),
+            )
+            self._get_array_pool().bind_mr_store(self._writer._store)
+        if getattr(config, "enable_return_mm_embeds", False) and getattr(
+            pp_group, "is_first_rank", False
+        ):
+            # On PP > 1, encoders run on PP0 while per-token outputs write on
+            # PP_last: open a dedicated writer on PP0 so vision embeddings go
+            # straight to the store without cross-PP NCCL transfers.
+            if self._writer is None:
+                self._mm_writer = AuxObjectWriter(
+                    create_aux_object_store(
+                        config.object_store, config.object_store_extra_config
+                    ),
+                    timeout_s=object_put_timeout_s(),
+                )
+            active_mm_writer = self._writer or self._mm_writer
+            self._mm = _MmEmbeds(
+                self._max_concurrent_batches,
+                mr_store=active_mm_writer._store
+                if active_mm_writer is not None
+                else None,
+            )
 
     def _owns_output(self) -> bool:
         return self._writer is not None
+
+    def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
+        if (
+            self._writer is None
+            and self._mm is not None
+            and self._mm_writer is not None
+            and metadata is not None
+        ):
+            # PP0_TP0 on PP > 1: only owns multimodal encoder-output writes.
+            with self._lock:
+                leftover = self._mm.begin_step(metadata.mm_embed_writes)
+            if leftover:
+                self._submit_to_writer(self._mm_writer, [], [], leftover)
+            return
+        super().begin_step(metadata)
 
     def _step_needs_capture(
         self,
@@ -1057,6 +1378,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         query_start_loc: np.ndarray,
     ) -> bool:
         if not request_ids:
+            return False
+        if self._capturer is None and not self._return_hidden_states:
             return False
         qsl = query_start_loc.tolist()
         starts = token_starts[: len(request_ids)].tolist()
@@ -1070,7 +1393,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def _track_output(self, pending: PendingAuxOutput) -> None:
         pending.runs = {
-            request_id: self._runs[request_id] for request_id in pending.request_ids
+            request_id: self._runs[request_id]
+            for request_id in pending.request_ids
+            if request_id in self._runs
         }
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
@@ -1091,7 +1416,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 )
                 if pending.capture_skipped:
                     for request_id, token_start, _, _, kept in pending.kept_slices():
-                        run = pending.runs[request_id]
+                        run = pending.runs.get(request_id)
+                        if run is None:
+                            continue
                         run.advance(
                             token_start,
                             kept.stop - kept.start,
@@ -1128,24 +1455,46 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 pending.routed_experts_gpu = None
                 pending.hidden_states_gpu = None
                 pending.input_ids_gpu = None
-        self._submit_to_writer(writer, objects, recyclable)
+        mm_copies, pending.mm_copies = pending.mm_copies, []
+        self._submit_to_writer(writer, objects, recyclable, mm_copies)
         return {}
 
     def take_dropped_objects(self) -> list[str] | None:
         """Keys of the objects the writer dropped since the last call."""
-        writer = self._writer
-        return (writer.take_dropped() or None) if writer is not None else None
+        dropped: list[str] = []
+        if self._writer is not None:
+            dropped.extend(self._writer.take_dropped())
+        if self._mm_writer is not None:
+            dropped.extend(self._mm_writer.take_dropped())
+        return dropped or None
 
     def _flush_deferred_put(
-        self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
+        self,
+        deferred: tuple[
+            AuxObjectWriter,
+            AuxObjects,
+            list[np.ndarray],
+            list[_MmEmbedsStepCopy],
+        ],
     ) -> None:
         self._submit_to_writer(*deferred)
 
     def _apply_metadata(
         self, metadata: AuxOutputConnectorMetadata
-    ) -> tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]] | None:
+    ) -> (
+        tuple[
+            AuxObjectWriter,
+            AuxObjects,
+            list[np.ndarray],
+            list[_MmEmbedsStepCopy],
+        ]
+        | None
+    ):
         objects: AuxObjects = []
         recyclable: list[np.ndarray] = []
+        mm_leftover: list[_MmEmbedsStepCopy] = []
+        if self._mm is not None:
+            mm_leftover = self._mm.begin_step(metadata.mm_embed_writes)
         for request_id, writes in (metadata.object_writes or {}).items():
             run = self._runs[request_id]
             run.writes.extend(writes)
@@ -1163,9 +1512,11 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         if self._pending_recycle is None:
             self._pending_recycle = []
         for request_id in metadata.finished_requests:
-            finished_run = self._runs.pop(request_id)
-            if finished_run.blocks and not any(
-                request_id in p.runs for p in self._pending_outputs
+            finished_run = self._runs.pop(request_id, None)
+            if (
+                finished_run is not None
+                and finished_run.blocks
+                and not any(request_id in p.runs for p in self._pending_outputs)
             ):
                 for blk in finished_run.blocks.values():
                     self._pending_recycle.extend(blk.values())
@@ -1181,12 +1532,15 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 min_keep_start=min_starts.get(request_id, 0),
                 array_pool=pool,
             )
-        if objects and self._writer is not None:
-            return (self._writer, objects, recyclable)
+        if (objects or mm_leftover) and self._writer is not None:
+            return (self._writer, objects, recyclable, mm_leftover)
         return None
 
     def _close_output_storage(self) -> Any:
         writer, self._writer = self._writer, None
+        mm_writer, self._mm_writer = self._mm_writer, None
+        if self._mm is not None:
+            self._mm.clear()
         copy_pool, self._copy_pool = self._copy_pool, None
         array_pool = self._array_pool
         if self._pending_recycle is not None:
@@ -1198,10 +1552,14 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                     if writer is not None:
                         writer.close()
                 finally:
-                    if copy_pool is not None:
-                        copy_pool.shutdown(wait=True)
-                    if array_pool is not None:
-                        array_pool.clear()
+                    try:
+                        if mm_writer is not None:
+                            mm_writer.close()
+                    finally:
+                        if copy_pool is not None:
+                            copy_pool.shutdown(wait=True)
+                        if array_pool is not None:
+                            array_pool.clear()
 
         return _Cleanup()
 

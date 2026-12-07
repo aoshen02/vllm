@@ -1838,6 +1838,168 @@ def _drop_marker(key: str) -> str:
     return f"{key}.dropped"
 
 
+_MM_EMBEDS_FIELD = "mm_embeds."
+_MM_RAW_DTYPES = {1: "uint8", 2: "int16", 4: "int32", 8: "int64"}
+
+
+def is_mm_embeds_key(key: str) -> bool:
+    """Whether `key`, from an `aux_objects` listing, names an encoder output
+    rather than per-token hidden-state or routed-experts rows."""
+    return key.rpartition("/")[2].startswith("mm-")
+
+
+def mm_embeds_fields(embeds: torch.Tensor) -> dict[str, np.ndarray]:
+    """The fields of an encoder-output object: the bits of `embeds` under
+    `mm_embeds.<torch dtype>`, as NumPy has no bfloat16."""
+    raw = getattr(torch, _MM_RAW_DTYPES[embeds.element_size()])
+    name = _MM_EMBEDS_FIELD + str(embeds.dtype).removeprefix("torch.")
+    return {name: embeds.contiguous().view(raw).numpy()}
+
+
+def _decode_mm_embeds(
+    key: str, raw: bytes | memoryview, *, copy: bool = False
+) -> torch.Tensor:
+    fields, metadata = _load(key, raw)  # type: ignore[arg-type]
+    mm_items = [
+        (name, bits)
+        for name, bits in fields.items()
+        if name.startswith(_MM_EMBEDS_FIELD)
+    ]
+    if len(mm_items) != 1:
+        raise AuxObjectCorrupted(
+            f"encoder-output object {key!r} has {len(mm_items)} mm_embeds fields"
+        )
+    name, bits = mm_items[0]
+    dtype = getattr(torch, name.removeprefix(_MM_EMBEDS_FIELD))
+    # Copy if read-only (avoids warning) or backed by a reusable MR slab.
+    writable = bits.copy() if (copy or not bits.flags.writeable) else bits
+    return torch.from_numpy(writable).view(dtype)
+
+
+def read_aux_mm_embeds(
+    store: AuxObjectStore, key: str, timeout_s: float = 600.0
+) -> torch.Tensor:
+    """Read one encoder-output object written under `key`."""
+    raw = _get(store, key, time.monotonic() + timeout_s, timeout_s)
+    return _decode_mm_embeds(key, raw)
+
+
+def read_aux_mm_embeds_batch(
+    store: AuxObjectStore,
+    keys: Sequence[str],
+    timeout_s: float = 600.0,
+) -> list[torch.Tensor]:
+    """Read multiple encoder-output objects using vectorized RDMA `batch_get_into`
+    (double-buffered 2-slab pipelined for large batches) and parallel zero-copy
+    safetensors decode + checksum verification."""
+    key_list = list(keys)
+    if not key_list:
+        return []
+    deadline = time.monotonic() + timeout_s
+    unique_order = list(dict.fromkeys(key_list))
+    chunk_fn = getattr(store, "read_pipe_chunk_size", None)
+    pipe_chunk = (
+        chunk_fn(unique_order)
+        if (getattr(store, "_supports_mr_get", False) and callable(chunk_fn))
+        else _READ_MR_PIPE_CHUNK
+    )
+    if getattr(store, "_supports_mr_get", False) and len(unique_order) > pipe_chunk:
+        chunks = [
+            unique_order[i : i + pipe_chunk]
+            for i in range(0, len(unique_order), pipe_chunk)
+        ]
+        ready_q: queue.Queue[
+            tuple[int, list[str], dict[str, bytes]] | BaseException | None
+        ] = queue.Queue()
+        stop_ev = threading.Event()
+        rent_fn = store.rent_read_mr_slot  # type: ignore[attr-defined]
+        ret_fn = store.return_read_mr_slot  # type: ignore[attr-defined]
+
+        def _mm_fetcher() -> None:
+            try:
+                for ck in chunks:
+                    if stop_ev.is_set():
+                        break
+                    sl = rent_fn()
+                    try:
+                        rm = _get_batch(store, ck, deadline, timeout_s, mr_slot=sl)
+                    except BaseException as exc:
+                        ret_fn(sl)
+                        ready_q.put(exc)
+                        return
+                    ready_q.put((sl, ck, rm))
+            except BaseException as exc:
+                ready_q.put(exc)
+                return
+            ready_q.put(None)
+
+        pool = _get_read_pool()
+        ft = threading.Thread(target=_mm_fetcher, daemon=True, name="vllm-aux-mm-rd")
+        ft.start()
+        decoded: dict[str, torch.Tensor] = {}
+        try:
+            while True:
+                item = ready_q.get()
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                sl, ck, rm = item
+                try:
+                    tens = list(
+                        pool.map(
+                            lambda k, rm=rm: _decode_mm_embeds(k, rm[k], copy=True), ck
+                        )
+                    )
+                    for k, t in zip(ck, tens, strict=True):
+                        decoded[k] = t
+                finally:
+                    ret_fn(sl)
+        except BaseException:
+            stop_ev.set()
+            while True:
+                rem = ready_q.get()
+                if rem is None or isinstance(rem, BaseException):
+                    break
+                ret_fn(rem[0])
+            raise
+        finally:
+            ft.join()
+        return [decoded[k] for k in key_list]
+
+    mr_slot: int | None = None
+    if getattr(store, "_supports_mr_get", False) and len(unique_order) >= 4:
+        mr_slot = store.rent_read_mr_slot()  # type: ignore[attr-defined]
+    try:
+        raw_by_key = _get_batch(
+            store, unique_order, deadline, timeout_s, mr_slot=mr_slot
+        )
+        unique_keys = list(raw_by_key.keys())
+        total_bytes = sum(len(v) for v in raw_by_key.values())
+        must_copy = mr_slot is not None
+        if (
+            len(unique_keys) >= _PARALLEL_OBJECT_MIN_COUNT
+            and total_bytes >= _PARALLEL_READ_MIN_BYTES
+        ):
+            pool = _get_read_pool()
+            decoded_list = list(
+                pool.map(
+                    lambda k: _decode_mm_embeds(k, raw_by_key[k], copy=must_copy),
+                    unique_keys,
+                )
+            )
+            decoded = dict(zip(unique_keys, decoded_list, strict=True))
+        else:
+            decoded = {
+                k: _decode_mm_embeds(k, raw_by_key[k], copy=must_copy)
+                for k in unique_keys
+            }
+        return [decoded[k] for k in key_list]
+    finally:
+        if mr_slot is not None:
+            store.return_read_mr_slot(mr_slot)  # type: ignore[attr-defined]
+
+
 def _is_private_tail_key(key: str) -> bool:
     """Whether `key` is a request-private `tail-<uuid>` object never indexed in
     the prefix cache (safe to delete as soon as its owner sample is released)."""
