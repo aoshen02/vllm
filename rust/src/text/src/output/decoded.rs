@@ -122,6 +122,8 @@ pub struct Finished {
     /// Routed-expert rows for the whole request, without the rows of tokens
     /// cut off by a stop string. Boxed like `kv_transfer_params`.
     pub routed_experts: Option<Box<WireNdArray>>,
+    /// Shared auxiliary-output object spans `(key, start, end)` written by the engine.
+    pub aux_objects: Option<Vec<(String, u64, u64)>>,
     pub timestamps: RequestTimestamps,
 }
 
@@ -233,6 +235,7 @@ pub async fn decoded_text_event_stream(
     // Rows received so far, checked against the token count at the end.
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
+    let mut aux_objects: Option<Vec<(String, u64, u64)>> = None;
     let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
 
     while let Some(next) = raw_stream.next().await {
@@ -277,6 +280,9 @@ pub async fn decoded_text_event_stream(
         let kv_transfer_params = output.kv_transfer_params;
         let ec_transfer_params = output.ec_transfer_params;
         let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
+        if output.aux_objects.is_some() {
+            aux_objects = output.aux_objects;
+        }
         let mut finish_reason = output.finish_reason;
         let mut stop_str_matched = false;
         // A backend that matched a stop string itself, such as a remote server
@@ -436,6 +442,7 @@ pub async fn decoded_text_event_stream(
                     spec_decode_metrics,
                     weight_versions,
                     routed_experts: routed_experts.map(Box::new),
+                    aux_objects,
                     timestamps: output.timestamps,
                 })),
             })
@@ -723,6 +730,7 @@ mod tests {
                             },
                             weight_versions: None,
                             routed_experts: None,
+                            aux_objects: None,
                         }),
                     ),
                 ],
@@ -759,6 +767,7 @@ mod tests {
                             spec_decode_metrics: None,
                             weight_versions: None,
                             routed_experts: None,
+                            aux_objects: None,
                             timestamps: Default::default(),
                         }),
                     ),

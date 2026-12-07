@@ -329,9 +329,9 @@ async fn generate_chunk_stream(
             None
         };
 
-        // Like Python, the spans and the routed-expert rows cover the whole
-        // request on the final chunk only.
-        let (finish_reason, weight_versions, routed_experts) = match finished {
+        // Like Python, the spans, routed-expert rows, and aux_objects cover
+        // the whole request on the final chunk only.
+        let (finish_reason, weight_versions, routed_experts, aux_objects) = match finished {
             Some(finished) => {
                 let Finished {
                     usage: final_usage,
@@ -339,13 +339,19 @@ async fn generate_chunk_stream(
                     spec_decode_metrics: metrics,
                     weight_versions,
                     routed_experts,
+                    aux_objects,
                     ..
                 } = *finished;
                 usage = Some(final_usage);
                 spec_decode_metrics = metrics.map(SpeculativeDecodingMetrics::from);
-                (Some(finish_reason), weight_versions, routed_experts)
+                (
+                    Some(finish_reason),
+                    weight_versions,
+                    routed_experts,
+                    aux_objects,
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         let stop_reason =
             finish_reason.as_ref().and_then(|reason| reason.as_stop_reason().cloned());
@@ -366,6 +372,7 @@ async fn generate_chunk_stream(
                 routed_experts: routed_experts.as_deref().map(npy_base64).transpose()?,
                 sampling_mask: sampling_mask.map(|mask| mask.rows),
                 weight_versions,
+                aux_objects,
             }],
             usage: include_continuous_usage.then(|| continuous_usage.to_usage()),
             mm_placeholders,
@@ -499,6 +506,7 @@ fn collect_generate(
             routed_experts: collected.routed_experts.as_ref().map(npy_base64).transpose()?,
             sampling_mask: collected.sampling_mask.map(|mask| mask.rows),
             weight_versions: collected.weight_versions,
+            aux_objects: collected.aux_objects,
         }],
         prompt_logprobs,
         prompt_token_id_logprobs: collected
@@ -901,6 +909,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions,
             routed_experts: Default::default(),
+            aux_objects: None,
             timestamps: Default::default(),
         }
     }
@@ -945,6 +954,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
         }
     }
 
@@ -1230,6 +1240,40 @@ mod tests {
             chunks[1].choices[0].routed_experts,
             Some(npy_base64(&all_rows).unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn generate_chunk_stream_returns_aux_objects_on_final_chunk() {
+        let first = stream_output(Some(&[11]), vec![33], None);
+        let mut terminal = stream_output(None, vec![44], Some(FinishReason::Length));
+        let listing = vec![
+            ("job/@none/mm-img0".to_string(), 0, 256),
+            ("job/@none/tail-1".to_string(), 256, 260),
+        ];
+        terminal.aux_objects = Some(listing.clone());
+
+        let chunks = collect_chunks(vec![first, terminal], false, None).await;
+        assert_eq!(chunks[0].choices[0].aux_objects, None);
+        assert_eq!(chunks[1].choices[0].aux_objects, Some(listing));
+    }
+
+    #[test]
+    fn collect_generate_returns_aux_objects() {
+        let mut output = collected(&[10], vec![30], FinishReason::stop_eos());
+        let listing = vec![("job/@none/mm-img0".to_string(), 0, 256)];
+        output.aux_objects = Some(listing.clone());
+
+        let response = collect_generate(
+            output,
+            "raw-aux-objects".to_string(),
+            "model".to_string(),
+            0,
+            ApiServerOptions::default(),
+            ResponseOptions::default(),
+            None,
+        )
+        .expect("response");
+        assert_eq!(response.choices[0].aux_objects, Some(listing));
     }
 
     #[test]
