@@ -2185,3 +2185,101 @@ def test_worker_retains_kv_cache_blocks_in_the_sending_generation():
     step.metadata.released_block_hashes = PackedBlockHashes(_HASHES[1], 32)
     _begin_step(worker, step)
     assert not store._references
+
+
+def test_connector_partial_hash_hits_retain_hit_and_evict():
+    """Under enable_partial_hash_hits (prefix_match_unit < kv_block_size),
+    AuxOutputSchedulerConnector must key by hash_block_size, retain fine-grained
+    chunks up to the partial tail, allow partial-tail max_cache_hit, and release
+    them once the covering GPU block is evicted.
+    """
+    cached: dict = {}
+    block_pool = SimpleNamespace(
+        get_cached_block=lambda block_hash, _: cached.get(block_hash),
+        hash_block_size=_BLOCK_SIZE,  # 4
+    )
+    manager = SimpleNamespace(
+        block_size=4 * _BLOCK_SIZE,  # physical KV block = 16
+        block_pool=block_pool,
+        enable_caching=True,
+    )
+    kv_mgr = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers=[manager],
+            scheduler_block_size=manager.block_size,
+            enable_partial_hash_hits=True,
+        ),
+        block_pool=block_pool,
+        kv_cache_config=SimpleNamespace(num_blocks=0),
+    )
+    connector = AuxOutputSchedulerConnector(kv_mgr, 0)
+
+    # Turn 1 finishes at 12 tokens (partial tail inside the 16-token KV block).
+    turn1 = _SchedulerRequest(
+        "turn1",
+        list(_HASHES[:3]),
+        num_tokens=13,
+        num_computed_tokens=12,
+        finished=True,
+    )
+    connector.build_connector_meta(
+        _step_output(["turn1"], [0], [12]),
+        {"turn1": turn1},  # type: ignore[dict-item]
+    )
+    connector.request_finished(turn1)
+    # GPU partial tail hash is published right after request_finished on free.
+    cached[_HASHES[2]] = [Mock()]
+
+    # Turn 2 must be able to hit all 12 tokens instead of being capped at 0.
+    turn2 = _SchedulerRequest(
+        "turn2", list(_HASHES[:4]), num_tokens=16, num_output_tokens=0
+    )
+    assert connector.max_cache_hit(turn2) == 12
+
+    # Evicting the covering GPU hash allows _release_unheld to drop all 3 chunks.
+    del cached[_HASHES[2]]
+    _finish_empty_request(connector)
+    assert connector.max_cache_hit(turn2) == 0
+
+
+def test_connector_partial_hash_hits_excludes_in_flight_tokens():
+    """request_finished must use processed tokens (excluding num_in_flight_tokens)
+    when retaining fine-grained R3 blocks under async scheduling.
+    """
+    cached = {_HASHES[2]: [Mock()], _HASHES[3]: [Mock()]}
+    block_pool = SimpleNamespace(
+        get_cached_block=lambda block_hash, _: cached.get(block_hash),
+        hash_block_size=_BLOCK_SIZE,
+    )
+    manager = SimpleNamespace(
+        block_size=4 * _BLOCK_SIZE,
+        block_pool=block_pool,
+        enable_caching=True,
+    )
+    kv_mgr = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers=[manager],
+            scheduler_block_size=manager.block_size,
+            enable_partial_hash_hits=True,
+        ),
+        block_pool=block_pool,
+        kv_cache_config=SimpleNamespace(num_blocks=0),
+    )
+    connector = AuxOutputSchedulerConnector(kv_mgr, 0)
+
+    # 16 computed tokens with 1 still in flight -> only 15 processed -> 12 aligned.
+    turn1 = _SchedulerRequest(
+        "turn1",
+        list(_HASHES[:4]),
+        num_tokens=16,
+        num_computed_tokens=16,
+        num_in_flight_tokens=1,
+        finished=True,
+    )
+    connector.request_finished(turn1)
+    cached.clear()
+    # Only the 3 processed chunks (0..12) were retained, not the 4th in-flight chunk.
+    turn2 = _SchedulerRequest(
+        "turn2", list(_HASHES[:4]), num_tokens=18, num_output_tokens=0
+    )
+    assert connector.max_cache_hit(turn2) == 12

@@ -96,11 +96,22 @@ class AuxOutputSchedulerConnector:
         self._group_id = getattr(coordinator, "full_attention_group_id", None) or 0
         self._block_pool = kv_cache_manager.block_pool
         self._manager = coordinator.single_type_managers[self._group_id]
-        self._block_size = self._manager.block_size
+        self._enable_partial_hash_hits = getattr(
+            coordinator, "enable_partial_hash_hits", False
+        )
         self._hash_block_size = self._block_pool.hash_block_size
+        self._kv_block_size = self._manager.block_size
+        self._block_size = (
+            self._hash_block_size
+            if self._enable_partial_hash_hits
+            else self._kv_block_size
+        )
         self._kv_cached: OrderedDict[ExternalBlockHash, Sequence[BlockHash]] = (
             OrderedDict()
         )
+        # Covering GPU block hash for each retained fine-grained entry (so LRU
+        # eviction knows whether the owning full/partial KV block is still live).
+        self._kv_cover: dict[ExternalBlockHash, BlockHash] = {}
         self._loading: dict[str, set[ExternalBlockHash]] = {}
         # KV blocks whose rows are not all here: loaded without rows, or
         # computed from mid-block on. Any other cached GPU block has rows.
@@ -204,7 +215,7 @@ class AuxOutputSchedulerConnector:
         )
         self._loading[request.request_id] = {block for block, _ in blocks}
 
-    def _release_unheld(self) -> None:
+    def _release_unheld(self, protect_cover_hash: BlockHash | None = None) -> None:
         loading = set().union(*self._loading.values())
         if len(self._rowless) > self._capacity:
             self._rowless = {
@@ -217,11 +228,17 @@ class AuxOutputSchedulerConnector:
             return
         victims = []
         for block, keys in self._kv_cached.items():
-            if block not in loading and not self._gpu_cached(keys[-1]):
+            cover_hash = self._kv_cover.get(block, keys[-1])
+            if (
+                block not in loading
+                and cover_hash != protect_cover_hash
+                and not self._gpu_cached(cover_hash)
+            ):
                 victims.append(block)
                 if len(victims) == excess:
                     break
         for block in victims:
+            self._kv_cover.pop(block, None)
             self._released_hashes.extend(self._kv_cached.pop(block))
 
     def _gpu_cached(self, block_hash: BlockHash) -> list[KVCacheBlock] | None:
@@ -288,19 +305,47 @@ class AuxOutputSchedulerConnector:
             )
             del self._sent_hash_counts[request_id]
         computed_from = self._computed_from.pop(request_id, request.num_tokens)
-        num_blocks = request.num_computed_tokens // self._block_size
+        processed_tokens = max(
+            0, request.num_computed_tokens - request.num_in_flight_tokens
+        )
+        num_blocks = min(
+            processed_tokens // self._block_size,
+            len(request.block_hashes) * self._hash_block_size // self._block_size,
+        )
+        tail_cover_hash = (
+            request.block_hashes[num_blocks - 1]
+            if self._enable_partial_hash_hits
+            and request.is_finished()
+            and getattr(self._manager, "enable_caching", True)
+            and num_blocks > 0
+            else None
+        )
+        kv_step = self._kv_block_size // self._hash_block_size
         blocks = islice(self._kv_blocks(request.block_hashes), num_blocks)
         for index, (block, keys) in enumerate(blocks):
             if index * self._block_size >= computed_from:
                 self._rowless.pop(block, None)
-            if (
-                block not in self._kv_cached
-                and block not in self._rowless
-                and self._gpu_cached(keys[-1])
-            ):
+            if block in self._kv_cached or block in self._rowless:
+                continue
+            if self._enable_partial_hash_hits:
+                full_end_idx = ((index // kv_step) + 1) * kv_step - 1
+                if full_end_idx < len(request.block_hashes) and self._gpu_cached(
+                    request.block_hashes[full_end_idx]
+                ):
+                    cover_hash = request.block_hashes[full_end_idx]
+                elif tail_cover_hash is not None:
+                    cover_hash = tail_cover_hash
+                elif self._gpu_cached(keys[-1]):
+                    cover_hash = keys[-1]
+                else:
+                    continue
+                self._kv_cached[block] = keys
+                self._kv_cover[block] = cover_hash
+                self._retained_hashes.extend(keys)
+            elif self._gpu_cached(keys[-1]):
                 self._kv_cached[block] = keys
                 self._retained_hashes.extend(keys)
-        self._release_unheld()
+        self._release_unheld(protect_cover_hash=tail_cover_hash)
 
     @staticmethod
     def _pack_hashes(hashes: Sequence[bytes]) -> PackedBlockHashes | None:
@@ -329,4 +374,5 @@ class AuxOutputSchedulerConnector:
         self._generation += 1
         self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
         self._kv_cached.clear()
+        self._kv_cover.clear()
         self._rowless.clear()
