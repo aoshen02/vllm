@@ -104,9 +104,14 @@ def create_aux_output_scheduler_connector(
 ) -> AuxOutputSchedulerConnector:
     """The scheduler connector of the instance's delivery: objects when
     `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
-    key_prefix = vllm_config.aux_output_config.object_key_prefix
+    aux_cfg = vllm_config.aux_output_config
+    key_prefix = aux_cfg.object_key_prefix
     if key_prefix is not None:
-        return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
+        return ObjectAuxOutputSchedulerConnector(
+            kv_cache_manager,
+            key_prefix,
+            object_block_size=aux_cfg.object_block_size,
+        )
     num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
     return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
 
@@ -518,7 +523,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     `<key_prefix>/<salt dir>/<block hash>` with the key directory of its client
     cache salt (`aux_salt_dir`), and list them in its final output."""
 
-    def __init__(self, kv_cache_manager: KVCacheManager, key_prefix: str) -> None:
+    def __init__(
+        self,
+        kv_cache_manager: KVCacheManager,
+        key_prefix: str,
+        *,
+        object_block_size: int | None = None,
+    ) -> None:
         super().__init__(kv_cache_manager)
         if not kv_cache_manager.enable_caching:
             raise ValueError("AuxOutputConfig.object_key_prefix needs prefix caching.")
@@ -531,18 +542,34 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 "replay: pass --no-swa-bounded-replay."
             )
         # Positions per object: every prefix-cache hit ends on an object
-        # boundary.
-        self._object_size = (
+        # boundary. Optional object_block_size decouples object granularity
+        # from the KV cache block size (must be a multiple of base_object_size).
+        base_object_size = (
             self._hash_block_size
             if kv_cache_manager.coordinator.enable_partial_hash_hits
             else self._block_size
         )
+        if object_block_size is not None:
+            if (
+                object_block_size < base_object_size
+                or object_block_size % base_object_size != 0
+            ):
+                raise ValueError(
+                    f"AuxOutputConfig.object_block_size ({object_block_size}) "
+                    f"must be a positive multiple of {base_object_size}."
+                )
+            self._object_size = object_block_size
+        else:
+            self._object_size = base_object_size
         self._key_prefix = key_prefix
         self._hash_lookahead = kv_cache_manager.block_pool.num_hash_lookahead_tokens
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
         self._writes: dict[str, list[AuxObject]] = {}
         self._dropped: set[bytes] = set()
+        # Spans intentionally skipped because they lie strictly before a
+        # request's `prompt_start` (cf. InlineAuxOutputSchedulerConnector._rowless).
+        self._rowless: set[bytes] = set()
         # By request: the remote prefill hit it was given in this schedule
         # (local hit, span boundary below the hit, end of the hit, prefiller's
         # tail key), the ones whose asynchronous load started, and the hash
@@ -635,25 +662,37 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
     def _write_blocks(self, state: _ObjectRequest, limit: int) -> None:
         """Write the full spans of the current run that end at `limit` or
-        before and are hashed, whatever any KV cache group keeps: every span
-        another request can hit was computed by a run that writes it."""
+        before and are hashed, skipping spans strictly before `prompt_start`.
+        Skipped spans are recorded in `_rowless` so any future request whose
+        `prompt_start` falls inside them recomputes and writes them, while
+        requests with the same or later `prompt_start` still hit KV cache."""
         request, size = state.request, self._object_size
         end = min(limit, len(request.block_hashes) * self._hash_block_size)
         first = round_up(state.written, size)
-        writes = [
-            (self._object_key(state, start), start, start + size)
-            for start in range(first, end - end % size, size)
-        ]
+        writes: list[AuxObject] = []
+        last_span_end = state.written
+        for start in range(first, end - end % size, size):
+            span_end = start + size
+            last_span_end = span_end
+            if span_end <= state.prompt_start:
+                block_hash = request.block_hashes[span_end // self._hash_block_size - 1]
+                self._rowless.add(block_hash)
+                continue
+            writes.append((self._object_key(state, start), start, span_end))
         if writes:
-            if state.written < first:
+            if state.written < first and first > state.prompt_start:
                 state.head = (self._tail_key(state), state.written, first)
                 self._writes.setdefault(request.request_id, []).append(state.head)
             self._writes.setdefault(request.request_id, []).extend(writes)
-            state.written = writes[-1][2]
+            written_hashes = [
+                bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes
+            ]
             if self._dropped:
-                self._dropped.difference_update(
-                    bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes
-                )
+                self._dropped.difference_update(written_hashes)
+            if self._rowless:
+                self._rowless.difference_update(written_hashes)
+        if last_span_end > state.written:
+            state.written = last_span_end
 
     def _end_run(
         self, state: _ObjectRequest, end: int, limit: int, tail: bool = True
@@ -710,8 +749,39 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         in_flight = request.num_in_flight_tokens - request.num_stale_output_tokens
         return request.num_computed_tokens - in_flight
 
+    def _gpu_cached(self, block_hash: BlockHash) -> bool:
+        return (
+            self._manager.block_pool.get_cached_block(block_hash, [self._group_id])
+            is not None
+        )
+
     def max_cache_hit(self, request: Request) -> int:
-        return min(self._before_dropped(request), request.num_tokens - 1)
+        self._mark_seams()
+        emit_start = self._emit_start(request)
+        # `_end_run` lists every full `object_size` span starting from
+        # `emit_block_start` onward. A local prefix hit may skip `_rowless`
+        # spans strictly before `emit_block_start`, but MUST NEVER end
+        # mid-object (e.g. on a smaller KV block boundary inside an uncached
+        # `object_size` span), otherwise `_start_run` rounds `state.start` up
+        # past that span and `_end_run` lists an object that was never written.
+        size = self._object_size
+        emit_block_start = emit_start - emit_start % size
+        step = size // self._hash_block_size
+        check_gpu = size > self._block_size
+        hit = 0
+        for end in range(step, len(request.block_hashes) + 1, step):
+            block_hash = request.block_hashes[end - 1]
+            if block_hash in self._dropped:
+                break
+            if hit >= emit_block_start and block_hash in self._rowless:
+                break
+            if check_gpu and not self._gpu_cached(block_hash):
+                break
+            hit += size
+        limit = min(hit, request.num_tokens - 1)
+        if check_gpu:
+            limit -= limit % size
+        return limit
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
@@ -920,4 +990,5 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.in_worker = False
         if clear_dropped:
             self._dropped.clear()
+            self._rowless.clear()
             self._seams.clear()

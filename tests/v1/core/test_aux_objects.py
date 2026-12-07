@@ -182,13 +182,20 @@ class _Engine:
     + ObjectAuxOutputWorkerConnector + FakeMooncake store."""
 
     def __init__(
-        self, scheduler: Scheduler | None = None, store: Any = None, **kwargs: Any
+        self,
+        scheduler: Scheduler | None = None,
+        store: Any = None,
+        *,
+        object_block_size: int | None = None,
+        **kwargs: Any,
     ) -> None:
         if scheduler is None:
             scheduler = create_scheduler(enable_prefix_caching=True, **kwargs)
         self.scheduler = scheduler
         manager = scheduler.kv_cache_manager
-        self.connector = ObjectAuxOutputSchedulerConnector(manager, _PREFIX)
+        self.connector = ObjectAuxOutputSchedulerConnector(
+            manager, _PREFIX, object_block_size=object_block_size
+        )
         scheduler.aux_output_connector = self.connector
         self.client, self.store = store or fake_store()
         self.worker = _worker(self.store)
@@ -324,7 +331,8 @@ def _check(engine: _Engine):
         assert objects is not None
         assert req.sampling_params is not None
         start = req.sampling_params.routed_experts_prompt_start
-        first, end = start - start % _BLOCK, num_tokens - 1
+        size = engine.connector._object_size
+        first, end = start - start % size, num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
         tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         cursor = first
@@ -1528,6 +1536,103 @@ def test_reset_during_a_remote_load_keeps_the_split_span_dropped():
     connector._start_run(req)
     req.append_output_token_ids([0] * 9)
     assert connector._before_dropped(req) == 32
+    engine.worker.close()
+
+
+def test_object_block_size_groups_kv_blocks_and_aligns_prefix_hits():
+    # KV block_size=16, object_block_size=32 -> 2 KV blocks per shared object.
+    engine = _Engine(object_block_size=32)
+    kv_mgr = engine.scheduler.kv_cache_manager
+    with pytest.raises(ValueError, match="positive multiple"):
+        ObjectAuxOutputSchedulerConnector(kv_mgr, _PREFIX, object_block_size=24)
+
+    assert engine.connector._object_size == 32
+
+    # Reproduce GLM-5.3 real-world case:
+    # prompt_len=50 (3 KV blocks [0..48) + 2 tokens), prompt_start=49.
+    # Span [0, 32) is strictly before prompt_start (skipped into _rowless).
+    # Span [32, 64) straddles prompt_start=49 and holds response tokens [50..63].
+    shared_prompt = list(range(10, 60))  # 50 tokens
+    s0_prompt = shared_prompt + list(range(1000, 1050))  # 100 tokens total
+    s1_prompt = shared_prompt + list(range(2000, 2050))  # different response
+    s2_prompt = shared_prompt + list(range(1000, 1020)) + list(range(3000, 3030))
+    # s2 shares [0..69] with s0 -> shares full object span [32, 64)!
+
+    r0 = _add(engine, "s0", 0, 1, prompt=s0_prompt, prompt_start=49, cache_salt="g0")
+    engine.run()
+    engine.pause()
+    assert r0.is_finished()
+    assert engine.listings["s0"][0][1:] == (32, 64)
+
+    # s1 shares KV blocks [0,16), [16,32), [32,48) (=48 tokens, mid-object!).
+    # max_cache_hit MUST cap at 32 (object_block_size boundary), NOT 48 or 49,
+    # so s1 computes [32, 64) and writes its own [32, 64) object to the store.
+    r1 = _add(engine, "s1", 0, 1, prompt=s1_prompt, prompt_start=49, cache_salt="g0")
+    assert engine.connector.max_cache_hit(r1) == 32
+    engine.run()
+    engine.pause()
+    assert r1.is_finished()
+    assert engine.hits["s1"] == 32
+    for key, _s, _e in engine.listings["s1"]:
+        assert engine.client.get(key) is not None, f"missing written object {key}"
+    rows1, tids1, pos1 = read_aux_spans(engine.client, engine.listings["s1"])
+    verify_aux_rows(
+        s1_prompt[32:100],
+        np.arange(32, 100),
+        tids1,
+        pos1,
+    )
+    assert len(rows1) == 100 - 32
+
+    # s2 shares full object span [32, 64) with s0 -> hits all the way to 64
+    # (skipping _rowless [0, 32) AND reusing s0's written [32, 64) object!).
+    r2 = _add(engine, "s2", 0, 1, prompt=s2_prompt, prompt_start=49, cache_salt="g0")
+    assert engine.connector.max_cache_hit(r2) == 64
+    engine.run()
+    engine.pause()
+    assert r2.is_finished()
+    assert engine.hits["s2"] == 64
+    assert engine.listings["s2"][0] == engine.listings["s0"][0]
+    rows2, tids2, pos2 = read_aux_spans(engine.client, engine.listings["s2"])
+    verify_aux_rows(s2_prompt[32:100], np.arange(32, 100), tids2, pos2)
+    assert len(rows2) == 100 - 32
+
+    # Exact multiple prompt length (64 tokens) with prompt_start=32 must align
+    # hit down to 32 (not 48) so [32, 64) is written cleanly as a full span.
+    r3 = _add(
+        engine, "s3", 0, 1, prompt=s0_prompt[:64], prompt_start=32, cache_salt="g0"
+    )
+    assert engine.connector.max_cache_hit(r3) == 32
+    engine.run()
+    engine.pause()
+    assert r3.is_finished()
+    rows3, tids3, pos3 = read_aux_spans(engine.client, engine.listings["s3"])
+    verify_aux_rows(s0_prompt[32:64], np.arange(32, 64), tids3, pos3)
+    assert len(rows3) == 32
+    engine.close()
+
+
+def test_prompt_start_skips_prefix_writes_and_keeps_prefix_cache_safe():
+    engine = _Engine()
+    connector = engine.connector
+    # Prompt of 48 tokens (3 blocks of 16), prompt_start=32 -> first 2 blocks
+    # [0, 16) and [16, 32) are strictly before prompt_start and must NOT be
+    # written to the object store, while being marked dropped for any future
+    # request that needs rows before position 32.
+    (req_late,) = _requests(["r_late"], 48, 4, prompt_start=32)
+    connector._start_run(req_late)
+    req_late.num_computed_tokens = 48
+    state = connector._requests["r_late"]
+    connector._write_blocks(state, 48)
+    written_spans = connector._writes.get("r_late", [])
+    assert [(s, e) for _, s, e in written_spans] == [(32, 48)]
+    # A second request with prompt_start=32 skips _rowless [0, 32) and can
+    # also hit the written [32, 48) span (up to num_tokens - 1 = 47).
+    (req_same,) = _requests(["r_same"], 48, 4, prompt_start=32)
+    assert connector.max_cache_hit(req_same) == 47
+    # A request with prompt_start=0 sees block 0 in _dropped and recomputes from 0.
+    (req_early,) = _requests(["r_early"], 48, 4, prompt_start=0)
+    assert connector.max_cache_hit(req_early) == 0
     engine.worker.close()
 
 
