@@ -1179,6 +1179,7 @@ fn decoded_completion_stream(
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }
@@ -1194,6 +1195,7 @@ fn decoded_completion_stream(
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             });
             events.push(DecodedTextEvent::TextDelta {
