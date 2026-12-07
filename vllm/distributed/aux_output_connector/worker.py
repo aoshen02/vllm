@@ -161,6 +161,11 @@ def add_pp_routes_buffer(
     max_num_tokens: int,
     device: torch.device,
 ) -> None:
+    aux_cfg = getattr(vllm_config, "aux_output_config", None)
+    if aux_cfg is not None and not getattr(
+        aux_cfg, "enable_return_routed_experts", True
+    ):
+        return
     num_layers, _, num_experts_per_tok = _get_routed_experts_shape(vllm_config)
     intermediate_tensors[PP_ROUTED_EXPERTS_KEY] = torch.zeros(
         (max_num_tokens, num_layers, num_experts_per_tok),
@@ -358,14 +363,16 @@ class AuxOutputWorkerConnector(ABC):
         self, intermediate_tensors: IntermediateTensors, num_tokens: int
     ) -> None:
         """Take the earlier stages' rows; this stage's forward writes its own."""
-        assert self._capturer is not None
+        if self._capturer is None:
+            return
         received = intermediate_tensors[PP_ROUTED_EXPERTS_KEY]
         self._capturer.device_buffer[:num_tokens] = received[:num_tokens]
 
     def send_pp_routes(
         self, output_intermediate_tensors: IntermediateTensors
     ) -> IntermediateTensors:
-        assert self._capturer is not None
+        if self._capturer is None:
+            return output_intermediate_tensors
         return IntermediateTensors(
             output_intermediate_tensors.tensors
             | {PP_ROUTED_EXPERTS_KEY: self._capturer.device_buffer}

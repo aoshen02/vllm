@@ -634,12 +634,15 @@ def test_object_run_and_worker_step_batching(rows_first):
     rows = np.arange(48 * 6, dtype=np.uint8).reshape(48, 3, 2)
     ids = np.arange(1000, 1048, dtype=np.int32)
     run = _ObjectRun(_BLOCK)
-    run.add(0, rows[:40], ids[:40])
+    run.add(0, {"routed_experts": rows[:40], "token_ids": ids[:40]})
     for pos in range(40, 47):
-        run.add(pos, rows[pos : pos + 1], ids[pos : pos + 1])
+        run.add(
+            pos,
+            {"routed_experts": rows[pos : pos + 1], "token_ids": ids[pos : pos + 1]},
+        )
     run.writes = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47)]
     objs = run.take_ready()
-    run.add(47, rows[47:], ids[47:])
+    run.add(47, {"routed_experts": rows[47:], "token_ids": ids[47:]})
     run.writes = [("b2", 32, 48)]
     objs += run.take_ready()
     spans = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47), ("b2", 32, 48)]
@@ -652,7 +655,13 @@ def test_object_run_and_worker_step_batching(rows_first):
         for k, s, e in spans
     ]
     saved_b2 = {name: a.copy() for name, a in objs[-1][1].items()}
-    run.add(16, np.full((24, 3, 2), 255, dtype=np.uint8), np.full(24, 7, np.int32))
+    run.add(
+        16,
+        {
+            "routed_experts": np.full((24, 3, 2), 255, dtype=np.uint8),
+            "token_ids": np.full(24, 7, np.int32),
+        },
+    )
     for name, array in saved_b2.items():
         np.testing.assert_array_equal(objs[-1][1][name], array)
 
