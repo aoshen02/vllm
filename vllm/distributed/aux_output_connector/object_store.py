@@ -443,23 +443,26 @@ def _drop_marker(key: str) -> str:
     return f"{key}.dropped"
 
 
+def _is_private_tail_key(key: str) -> bool:
+    """Whether `key` is a request-private `tail-<uuid>` object never indexed in
+    the prefix cache (safe to delete as soon as its owner sample is released)."""
+    return key.rpartition("/")[2].startswith("tail-")
+
+
 class AuxSampleReleaser:
     """Release the objects of a cache salt shared by `num_samples` samples one
-    sample at a time. The samples share the salt's KV, so the objects of the
-    positions below `num_shared_tokens`, the longest token prefix requests of
-    different samples can have in common, stay until the last sample is
-    released: a sample still running can list them at any time, also in a
-    retry after a partial listing.
+    sample at a time while preserving content-addressed prefix-cache safety.
 
-    `add` registers the `aux_objects` of a sample's response as it arrives,
-    every response of a multi-turn sample, and ignores a released sample;
-    `release` releases the sample, also one that was never added (dropped
-    before it returned), and removes its other objects that no unreleased
-    sample has registered. The last of `num_samples` distinct releases removes
-    the salt's prefix, the objects no response listed included; calling it
-    again after the store raised retries the removal. Send no request with the
-    salt after its first release other than the turns of its unreleased
-    samples, a retry keeping its sample.
+    Invariant:
+      - Request-private `tail-<uuid>` objects are never indexed in the prefix
+        cache and may be removed as soon as their owning sample is released.
+      - Content-addressed `<block_hash>` objects (at ANY position, including
+        `start >= num_shared_tokens` such as shared reasoning `<think>` blocks)
+        may be hit by any in-flight sibling until all `num_samples` producers
+        have registered; therefore `<block_hash>` objects are only eligible for
+        per-sample refcount removal once the producer set is closed
+        (`len(registered) >= num_samples`), or via `remove_prefix` on the final
+        release.
     """
 
     def __init__(
@@ -470,6 +473,11 @@ class AuxSampleReleaser:
         num_samples: int,
         num_shared_tokens: int,
     ) -> None:
+        if cache_salt is None:
+            raise ValueError(
+                "AuxSampleReleaser requires an explicit non-None cache_salt "
+                "to avoid removing the shared '@none' namespace."
+            )
         self._store = store
         self._prefix = aux_salt_prefix(key_prefix, cache_salt)
         self._num_samples = num_samples
@@ -477,28 +485,55 @@ class AuxSampleReleaser:
         self._lock = threading.Lock()
         self._keys: dict[Any, set[str]] = {}
         self._counts: dict[str, int] = {}
+        self._registered: set[Any] = set()
         self._released: set[Any] = set()
+        self._deferred: set[str] = set()
 
     def add(self, sample: Any, objects: Sequence[Sequence[Any]] | None) -> None:
         """Register the `[key, start, end]` entries of a response of `sample`."""
         with self._lock:
             if sample in self._released:
                 return
+            self._registered.add(sample)
             own = self._keys.setdefault(sample, set())
             for key, start, _ in objects or ():
-                if start >= self._num_shared_tokens and key not in own:
+                if (start >= self._num_shared_tokens or _is_private_tail_key(key)) and (
+                    key not in own
+                ):
                     own.add(key)
                     self._counts[key] = self._counts.get(key, 0) + 1
+                    self._deferred.discard(key)
+            if len(self._registered) >= self._num_samples and self._deferred:
+                to_remove = sorted(self._deferred)
+                self._store.remove(to_remove)
+                self._deferred.clear()
 
     def release(self, sample: Any) -> None:
-        """Release `sample` and remove its objects no other sample registered."""
+        """Release `sample` and remove its provably unreferenced objects."""
         with self._lock:
+            self._registered.add(sample)
             self._released.add(sample)
             keys = self._keys.get(sample, ())
+            producers_closed = len(self._registered) >= self._num_samples
             if len(self._released) >= self._num_samples:
                 self._store.remove_prefix(self._prefix)
-            elif unlisted := [key for key in keys if self._counts[key] == 1]:
-                self._store.remove(unlisted)
+                self._deferred.clear()
+            else:
+                removable: list[str] = []
+                deferred_now: list[str] = []
+                for key in keys:
+                    if self._counts[key] == 1:
+                        if producers_closed or _is_private_tail_key(key):
+                            removable.append(key)
+                        else:
+                            deferred_now.append(key)
+                if producers_closed and self._deferred:
+                    removable.extend(sorted(self._deferred))
+                if removable:
+                    self._store.remove(removable)
+                    if producers_closed:
+                        self._deferred.clear()
+                self._deferred.update(deferred_now)
             for key in self._keys.pop(sample, ()):
                 self._counts[key] -= 1
                 if not self._counts[key]:

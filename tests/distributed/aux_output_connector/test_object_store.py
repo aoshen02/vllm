@@ -277,6 +277,7 @@ _KEYS = [
             [
                 ("add", 0, [_A, _B, _S0]),
                 ("add", 1, [_A, _B, _S1]),
+                ("add", 2, [_A, _B, _S2]),
                 ("release", 0, None),
             ],
             ["p/g/s0"],
@@ -314,6 +315,7 @@ _KEYS = [
             [
                 ("add", 0, [_A, _S0]),
                 ("add", 1, [_A, _S0]),
+                ("add", 2, [_A, _S2]),
                 ("release", 0, None),
                 ("release", 1, None),
             ],
@@ -330,6 +332,7 @@ _KEYS = [
                 ("release", 0, None),
                 ("kept", None, "p/g/s2"),
                 ("add", 1, [_S2]),
+                ("add", 2, [_A]),
                 ("release", 1, None),
             ],
             ["p/g/s0", "p/g/s1", "p/g/s2"],
@@ -340,6 +343,8 @@ _KEYS = [
                 ("add", 0, None),
                 ("add", 0, [_A, _S0, ("p/g/gone", 48, 64)]),
                 ("release", 0, None),
+                ("add", 1, [_A]),
+                ("add", 2, [_A]),
             ],
             ["p/g/s0"],
         ),
@@ -400,6 +405,8 @@ def test_sample_releaser_encodes_the_salt_and_retries_a_failed_removal(
         store, "p", "g/1", num_samples=num_samples, num_shared_tokens=0
     )
     releaser.add(0, [(keys[0], 0, 16)])
+    if num_samples > 1:
+        releaser.add(1, [(keys[1], 16, 32)])
     remove = getattr(store, method)
     setattr(store, method, Mock(side_effect=RuntimeError("down")))
     with pytest.raises(RuntimeError):
@@ -407,6 +414,45 @@ def test_sample_releaser_encodes_the_salt_and_retries_a_failed_removal(
     setattr(store, method, remove)
     releaser.release(0)
     assert sorted(client.objects) == keys[num_removed:]
+
+
+def test_sample_releaser_producer_set_closure_and_rejects_none_salt():
+    store = DictObjectStore()
+    with pytest.raises(ValueError, match="non-None cache_salt"):
+        AuxSampleReleaser(store, "p", None, num_samples=2, num_shared_tokens=16)
+
+    # Producer-set closure: sample 0 releasing before sample 1 registers must
+    # NOT delete a content-addressed response block that sample 1 may also hit
+    # (e.g. shared `<think>\n` prefix), while private `tail-*` keys ARE removed
+    # early and deferred blocks are flushed as soon as all producers register.
+    shared_resp = ("p/g/resp0", 16, 32)
+    tail0 = ("p/g/tail-0000", 32, 40)
+    other_resp = ("p/g/resp1", 16, 32)
+    store.put_batch([shared_resp[0], tail0[0], other_resp[0]], [b"r", b"t", b"o"])
+
+    releaser = AuxSampleReleaser(store, "p", "g", num_samples=2, num_shared_tokens=16)
+    releaser.add(0, [shared_resp, tail0])
+    releaser.release(0)
+    assert tail0[0] not in store.objects
+    assert shared_resp[0] in store.objects
+
+    # Late producer 1 registers WITHOUT shared_resp -> deferred flush deletes it.
+    releaser.add(1, [other_resp])
+    assert shared_resp[0] not in store.objects
+    assert other_resp[0] in store.objects
+    releaser.release(1)
+    assert not store.objects
+
+    # Late producer 1 DOES list shared_resp -> rescued from deferred set.
+    store.put_batch([shared_resp[0]], [b"r"])
+    releaser2 = AuxSampleReleaser(store, "p", "g", num_samples=2, num_shared_tokens=16)
+    releaser2.add(0, [shared_resp])
+    releaser2.release(0)
+    assert shared_resp[0] in store.objects
+    releaser2.add(1, [shared_resp])
+    assert shared_resp[0] in store.objects
+    releaser2.release(1)
+    assert not store.objects
 
 
 def test_object_cache_salt_separates_scopes():
