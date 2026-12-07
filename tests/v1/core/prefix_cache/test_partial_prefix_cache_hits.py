@@ -2880,3 +2880,195 @@ def test_checkpoint_reservation_matches_worker(
         request.num_computed_tokens = end
         manager.new_step_starts()
         start = end
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    "num_decode_steps,expected_hit",
+    [
+        # P=22, 20 decode steps -> processed=42 -> rolling CoW at 32
+        (20, 32),
+        # P=22, 26 decode steps -> processed=48 -> exact boundary zero-copy on free
+        (26, 48),
+    ],
+)
+def test_hybrid_decode_partial_checkpoint_sync_and_async(
+    async_scheduling: bool,
+    num_decode_steps: int,
+    expected_hit: int,
+):
+    """Verify fine-grained decode-tail prefix caching for both sync and async
+    scheduling in a hybrid FullAttention + Mamba manager, including rolling CoW
+    checkpointing, exact-boundary zero-copy publish on free, and zero block leaks.
+    """
+    hash_block_size = 16
+    block_size = 64
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=64,
+    )
+
+    prompt_tokens = list(range(22))
+    request = make_request("turn1", prompt_tokens, hash_block_size, sha256)
+
+    # Prefill chunk 1 (0..16) -> caches prompt boundary 16
+    assert manager.allocate_slots(request, 16) is not None
+    request.num_computed_tokens = 16
+    manager.new_step_starts()
+
+    # Prefill chunk 2 (16..22) -> CoW-copies prompt boundary 16
+    assert manager.allocate_slots(request, 6) is not None
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert len(copies) == 1
+    manager.block_pool.free_blocks(retained)
+    request.num_computed_tokens = 22
+    manager.new_step_starts()
+
+    if async_scheduling:
+        # Step 0 prefill produced token 22 (in flight until next output arrives).
+        request.num_in_flight_tokens = 1
+        for step in range(num_decode_steps):
+            # Previous step's sampled token settles before scheduling step+1
+            # (for step 0, prefill's sampled token settles before step 1;
+            # on step 0 itself, num_tokens == num_computed_tokens == 22).
+            if step > 0:
+                request.append_output_token_ids(1000 + step - 1)
+                request.num_in_flight_tokens = 1
+            assert manager.allocate_slots(request, 1) is not None
+            _, retained = manager.take_kv_cache_block_copies()
+            if retained:
+                manager.block_pool.free_blocks(retained)
+            request.num_computed_tokens += 1
+            manager.new_step_starts()
+        # Final decode step settles cleanly before free.
+        request.append_output_token_ids(1000 + num_decode_steps - 1)
+        request.num_in_flight_tokens = 0
+        manager.cache_blocks(request, request.num_computed_tokens)
+    else:
+        for step in range(num_decode_steps):
+            request.append_output_token_ids(1000 + step)
+            assert manager.allocate_slots(request, 1) is not None
+            _, retained = manager.take_kv_cache_block_copies()
+            if retained:
+                manager.block_pool.free_blocks(retained)
+            request.num_computed_tokens += 1
+            manager.new_step_starts()
+
+    # Finish Turn 1 and free request blocks (publishes FullAttention tail +
+    # exact-boundary Mamba tail when applicable).
+    manager.free(request)
+
+    # Turn 2 extends Turn 1 with tool tokens and must hit the decode boundary.
+    turn2_tokens = list(request.all_token_ids) + [9001, 9002, 9003, 9004]
+    turn2 = make_request("turn2", turn2_tokens, hash_block_size, sha256)
+    _, num_hit, _ = manager.get_computed_blocks(turn2)
+    assert num_hit == expected_hit
+
+    # Zero block leaks: prefix cache reset must succeed cleanly.
+    assert manager.reset_prefix_cache()
+
+
+def test_hybrid_decode_partial_checkpoint_cross_block_boundary():
+    """Verify rolling decode partial checkpoints seamlessly cross a full
+    physical block boundary (64 -> 80) without leaking or corrupting hashes.
+    """
+    hash_block_size = 16
+    block_size = 64
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=64,
+    )
+
+    request = make_request("turn1_cross", list(range(50)), hash_block_size, sha256)
+    # Prefill 0..48, then 48..50
+    assert manager.allocate_slots(request, 48) is not None
+    request.num_computed_tokens = 48
+    manager.new_step_starts()
+    assert manager.allocate_slots(request, 2) is not None
+    _, retained = manager.take_kv_cache_block_copies()
+    if retained:
+        manager.block_pool.free_blocks(retained)
+    request.num_computed_tokens = 50
+    manager.new_step_starts()
+
+    # Decode 36 tokens -> total processed = 86 (crosses full block 64, then CoW at 80)
+    for step in range(36):
+        request.append_output_token_ids(2000 + step)
+        assert manager.allocate_slots(request, 1) is not None
+        _, retained = manager.take_kv_cache_block_copies()
+        if retained:
+            manager.block_pool.free_blocks(retained)
+        request.num_computed_tokens += 1
+        manager.new_step_starts()
+
+    manager.free(request)
+
+    turn2 = make_request(
+        "turn2_cross",
+        list(request.all_token_ids) + [9001, 9002, 9003, 9004],
+        hash_block_size,
+        sha256,
+    )
+    _, num_hit, _ = manager.get_computed_blocks(turn2)
+    assert num_hit == 80
+    assert manager.reset_prefix_cache()
+
+
+def test_hybrid_decode_partial_checkpoint_inflight_finish_preserves_cow():
+    """When async scheduling already scheduled step B->B+1 (mutating the active
+    state block while copying state B into cow_block), finishing with
+    num_in_flight_tokens > 0 must NOT overwrite the cached B entry with the
+    mutated active block.
+    """
+    hash_block_size = 16
+    block_size = 64
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=64,
+    )
+    mamba_mgr = manager.coordinator.single_type_managers[1]
+
+    request = make_request("turn1_eos", list(range(32)), hash_block_size, sha256)
+    assert manager.allocate_slots(request, 32) is not None
+    request.num_computed_tokens = 32
+    manager.new_step_starts()
+
+    # Decode 16 tokens to reach processed=48, then optimistically schedule step 48->49
+    for step in range(16):
+        request.append_output_token_ids(3000 + step)
+        assert manager.allocate_slots(request, 1) is not None
+        _, retained = manager.take_kv_cache_block_copies()
+        if retained:
+            manager.block_pool.free_blocks(retained)
+        request.num_computed_tokens += 1
+        manager.new_step_starts()
+
+    # Optimistic step 48->49 schedules CoW of state 48 into cow_block_48
+    assert manager.allocate_slots(request, 1) is not None
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert len(copies) == 1
+    cow_block_id = copies[0].dst_block_id
+    active_block_id = mamba_mgr.req_to_blocks[request.request_id][0].block_id
+    assert cow_block_id != active_block_id
+    request.num_computed_tokens = 49
+    request.num_in_flight_tokens = 1
+
+    # Step 47->48 returns EOS while step 48->49 is still in flight; free request
+    manager.free(request)
+    manager.block_pool.free_blocks(retained)
+
+    # Cached hash at 48 must point to cow_block_48 (exact state 48), NOT active_block
+    hash_48 = request.block_hashes[48 // hash_block_size - 1]
+    cached_48 = manager.block_pool.get_cached_block(hash_48, [1])
+    assert cached_48 is not None
+    assert cached_48[0].block_id == cow_block_id
+    assert manager.reset_prefix_cache()

@@ -1017,6 +1017,26 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             block_size=self.block_size,
         )
 
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Register the decode tail as a partial entry on free (zero copies)."""
+        hbs = self.block_pool.hash_block_size
+        if not self.enable_caching or self.block_size <= hbs:
+            return
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        boundary = min((processed // hbs) * hbs, len(request.block_hashes) * hbs)
+        if boundary <= 0 or boundary % self.block_size == 0:
+            return
+        blocks = self.req_to_blocks.get(request.request_id, [])
+        idx = boundary // self.block_size
+        if idx < len(blocks) and not blocks[idx].is_null:
+            self.block_pool.cache_partial_block(
+                request=request,
+                block=blocks[idx],
+                num_tokens=boundary,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_size=self.block_size,
+            )
+
 
 class RSWAManager(FullAttentionManager):
     """KV cache manager for Reference Sliding Window Attention (R-SWA).
@@ -1967,6 +1987,15 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            self._enable_decode_partial_cow = (
+                self.num_speculative_blocks == 0
+                and self.block_size > self.block_pool.hash_block_size
+                and self.block_pool.num_hash_lookahead_tokens == 0
+            )
+            # In-flight decode CoW: (src/cow block, boundary) within one step,
+            # and latest hot decode checkpoint per active request (<=1 block).
+            self._decode_cow: dict[str, tuple[KVCacheBlock, int]] = {}
+            self._decode_cow_prev: dict[str, KVCacheBlock] = {}
 
     def add_local_computed_blocks(
         self,
@@ -2275,7 +2304,18 @@ class MambaManager(SingleTypeKVCacheManager):
                 )
                 or request_id in self._partial_hit_reqs
             )
-            if has_partial_hit:
+            decode_cow = (
+                None
+                if has_partial_hit
+                else self._get_decode_cow_target(
+                    request_id,
+                    total_computed_tokens,
+                    num_tokens_main_model,
+                    prefill_end,
+                )
+            )
+            has_cow = has_partial_hit or decode_cow is not None
+            if has_cow:
                 num_new_blocks = max(num_new_blocks, 0) + 1
             # Keyed on the chunk end like the worker's
             # `compute_mamba_prefill_checkpoints`, which writes the state there.
@@ -2298,6 +2338,10 @@ class MambaManager(SingleTypeKVCacheManager):
             checkpoint_block = int(checkpoint_position > 0)
             if not apply_admission_cap:
                 self._req_chunk_ranges[request_id] = (total_computed_tokens, num_tokens)
+                if decode_cow is not None:
+                    self._decode_cow[request_id] = decode_cow
+                else:
+                    self._decode_cow.pop(request_id, None)
                 if checkpoint_position > 0:
                     checkpoint_idx = cdiv(num_tokens, self.block_size) - 2
                     self._checkpoints[request_id] = (
@@ -2308,7 +2352,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._checkpoints.pop(request_id, None)
             if num_new_blocks > 0:
                 blocks_allocated = request_id in self._allocated_block_reqs
-                physical_block_cap = 1 + int(has_partial_hit) + checkpoint_block
+                physical_block_cap = 1 + int(has_cow) + checkpoint_block
                 if not blocks_allocated:
                     physical_block_cap += self.num_speculative_blocks
                 num_new_blocks = min(num_new_blocks, physical_block_cap)
@@ -2345,11 +2389,15 @@ class MambaManager(SingleTypeKVCacheManager):
             checkpoint_block = int(request_id in self._checkpoints)
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
+            decode_cow = (
+                None if has_partial_hit else self._decode_cow.pop(request_id, None)
+            )
+            has_cow = has_partial_hit or decode_cow is not None
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
             # over-allocated at last round.
             if (
                 num_required_blocks <= len(req_blocks)
-                and not has_partial_hit
+                and not has_cow
                 and not checkpoint_block
             ):
                 self._allocated_block_reqs.add(request_id)
@@ -2393,9 +2441,9 @@ class MambaManager(SingleTypeKVCacheManager):
                         else:
                             break
                 num_new_blocks = max(num_required_blocks - len(req_blocks), 0)
-                if has_partial_hit:
+                if has_cow:
                     num_new_blocks = max(num_new_blocks, 0) + 1
-                max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
+                max_new_blocks = 1 + int(has_cow) + checkpoint_block
                 if not blocks_allocated:
                     max_new_blocks += self.num_speculative_blocks
                 assert num_new_blocks <= max_new_blocks
@@ -2439,6 +2487,16 @@ class MambaManager(SingleTypeKVCacheManager):
                     else:
                         self._apply_cow(request_id, block_idx, source_block, cow_block)
                         returned_blocks = [cow_block] + returned_blocks
+                elif decode_cow is not None:
+                    source_block, boundary = decode_cow
+                    cow_block = new_blocks.pop(0)
+                    assert (
+                        blocks_allocated
+                        and req_blocks[boundary // self.block_size] is source_block
+                    )
+                    self._pending_cow_copies.append((source_block, cow_block))
+                    source_block.ref_cnt += 1
+                    self._decode_cow[request_id] = (cow_block, boundary)
                 req_blocks.extend(new_blocks)
                 self._allocated_block_reqs.add(request_id)
                 self._partial_hit_reqs.pop(request_id, None)
@@ -2483,6 +2541,8 @@ class MambaManager(SingleTypeKVCacheManager):
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
+            self._decode_cow.pop(request_id, None)
+            self._decode_cow_prev.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2524,6 +2584,21 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
+            if self._enable_decode_partial_cow and (
+                pending := self._decode_cow.pop(request.request_id, None)
+            ):
+                cow_block, boundary = pending
+                if (
+                    len(request.block_hashes) * self.block_pool.hash_block_size
+                    >= boundary
+                    and (
+                        decode_hash := self._register_decode_partial(
+                            request, cow_block, boundary
+                        )
+                    )
+                    is not None
+                ):
+                    self.cached_blocks_this_step.add(decode_hash)
             partial_hash = self._cache_partial_tail_block(
                 request, num_tokens, retention_interval=retention_interval
             )
@@ -2542,6 +2617,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.cached_blocks_this_step.add(block.block_hash)
                 if self.prefix_caching:
                     self._record_tip(request.request_id, block)
+                    self._deprioritize_decode_cow(request.request_id)
                     assert block.block_hash_num_tokens is not None
                     # Offer every retained boundary with its exact block.
                     # The connector filters against its save window, which may
@@ -2596,8 +2672,78 @@ class MambaManager(SingleTypeKVCacheManager):
                     kv_cache_group_id=self.kv_cache_group_id,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+        if (
+            self.prefix_caching
+            and self._enable_decode_partial_cow
+            and request.num_in_flight_tokens == 0
+        ):
+            hbs = self.block_pool.hash_block_size
+            pos = request.num_computed_tokens
+            if (
+                pos >= request.num_prompt_tokens
+                and pos > 0
+                and pos % hbs == 0
+                and pos % self.block_size != 0
+                and len(request.block_hashes) * hbs >= pos
+            ):
+                blocks = self.req_to_blocks.get(request.request_id, [])
+                idx = pos // self.block_size
+                if (
+                    idx < len(blocks)
+                    and not blocks[idx].is_null
+                    and blocks[idx].block_hash is None
+                ):
+                    self._register_decode_partial(request, blocks[idx], pos)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
+
+    def _get_decode_cow_target(
+        self,
+        request_id: str,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        prefill_end: int,
+    ) -> tuple[KVCacheBlock, int] | None:
+        if (
+            not self._enable_decode_partial_cow
+            or request_id not in self._allocated_block_reqs
+            or request_id in self._partial_hit_reqs
+            or num_tokens_main_model != total_computed_tokens + 1
+            or total_computed_tokens <= 0
+            or total_computed_tokens < prefill_end
+            or total_computed_tokens % self.block_pool.hash_block_size != 0
+            or total_computed_tokens % self.block_size == 0
+        ):
+            return None
+        blocks = self.req_to_blocks.get(request_id)
+        idx = total_computed_tokens // self.block_size
+        if not blocks or idx >= len(blocks):
+            return None
+        src = blocks[idx]
+        if src.is_null or src.block_hash_num_tokens == total_computed_tokens:
+            return None
+        return src, total_computed_tokens
+
+    def _deprioritize_decode_cow(self, request_id: str) -> None:
+        prev = self._decode_cow_prev.pop(request_id, None)
+        if prev is not None and prev.ref_cnt == 0:
+            self.block_pool.deprioritize_blocks([prev])
+
+    def _register_decode_partial(
+        self, request: Request, block: KVCacheBlock, boundary: int
+    ) -> BlockHashWithGroupId | None:
+        partial_hash = self.block_pool.cache_partial_block(
+            request=request,
+            block=block,
+            num_tokens=boundary,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
+        )
+        if partial_hash is not None:
+            self._record_tip(request.request_id, block)
+            self._deprioritize_decode_cow(request.request_id)
+            self._decode_cow_prev[request.request_id] = block
+        return partial_hash
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
