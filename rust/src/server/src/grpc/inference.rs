@@ -260,6 +260,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             spec_decode_metrics: collected.spec_decode_metrics,
             weight_versions: collected.weight_versions,
             routed_experts: collected.routed_experts.map(Box::new),
+            aux_objects: collected.aux_objects,
             timestamps: collected.timestamps,
         };
 
@@ -474,6 +475,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
             timestamps: Default::default(),
         };
         let events = stream::iter([Ok(delta(1, None)), Ok(delta(2, Some(finished)))]);

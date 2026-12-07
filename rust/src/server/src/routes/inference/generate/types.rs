@@ -135,6 +135,9 @@ pub(super) struct GenerateResponseChoice {
     pub routed_experts: Option<String>,
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Shared auxiliary-output object spans `(key, start, end)` when
+    /// `AuxOutputConfig.object_key_prefix` is set.
+    pub aux_objects: Option<Vec<(String, u64, u64)>>,
 }
 
 /// Mirrors the Python vLLM `GenerateResponseStreamChoice` class.
@@ -154,6 +157,8 @@ pub(super) struct GenerateResponseStreamChoice {
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     /// Set on the final chunk only; covers the whole output.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Set on the final chunk only; shared auxiliary-output object spans `(key, start, end)`.
+    pub aux_objects: Option<Vec<(String, u64, u64)>>,
 }
 
 /// Mirrors the Python vLLM `GenerateStreamResponse` class.

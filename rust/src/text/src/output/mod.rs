@@ -51,6 +51,8 @@ pub struct CollectedTextOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Shared auxiliary-output object spans `(key, start, end)` written by the engine.
+    pub aux_objects: Option<Vec<(String, u64, u64)>>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -120,6 +122,7 @@ impl<T: TextOutputStream> T {
                                 spec_decode_metrics: None,
                                 weight_versions: None,
                                 routed_experts: None,
+                                aux_objects: None,
                             })
                         };
 
@@ -135,6 +138,7 @@ impl<T: TextOutputStream> T {
                             collected.spec_decode_metrics = finished.spec_decode_metrics;
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
+                            collected.aux_objects = finished.aux_objects;
                             return Ok(collected);
                         }
                     }
@@ -216,6 +220,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
@@ -348,6 +353,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
