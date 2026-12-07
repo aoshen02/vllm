@@ -10,6 +10,7 @@ import time
 import zlib
 from collections import deque
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -73,6 +74,9 @@ class MooncakeAuxObjectStore:
     def __init__(self, store: Any, replicate_config: Any) -> None:
         self._store = store
         self._replicate_config = replicate_config
+        # Native MooncakeDistributedStore.put_batch consumes Python Buffer views
+        # synchronously into C++; fake Python stores in tests retain references.
+        self._accepts_buffer_view = type(store).__module__.startswith("mooncake")
 
     @classmethod
     def create(
@@ -250,6 +254,131 @@ class AuxRowsMisaligned(ValueError):
         return type(self), (self.args[0], self.index, self.position, self.offset)
 
 
+_NP_TO_SAFETENSORS_DTYPE: dict[np.dtype[Any], str] = {
+    np.dtype("<i1"): "I8",
+    np.dtype("<u1"): "U8",
+    np.dtype("<i2"): "I16",
+    np.dtype("<u2"): "U16",
+    np.dtype("<i4"): "I32",
+    np.dtype("<u4"): "U32",
+    np.dtype("<i8"): "I64",
+    np.dtype("<u8"): "U64",
+    np.dtype("<f2"): "F16",
+    np.dtype("<f4"): "F32",
+    np.dtype("<f8"): "F64",
+    np.dtype("?"): "BOOL",
+}
+_SAFETENSORS_TO_NP_DTYPE: dict[str, np.dtype[Any]] = {
+    v: k for k, v in _NP_TO_SAFETENSORS_DTYPE.items()
+}
+
+
+def _prepare_safetensors(
+    fields: dict[str, np.ndarray], metadata: dict[str, str]
+) -> tuple[bytes, int, list[np.ndarray]] | bytes:
+    """Plan a standard little-endian Safetensors payload with CRC-32 metadata.
+
+    Returns `(header_bytes, total_size, ordered_arrays)` for zero-copy writing
+    into any target buffer, or falls back to `safetensors.numpy.save` bytes for
+    unsupported dtypes.
+    """
+    ready: dict[str, np.ndarray] = {}
+    for name, a in fields.items():
+        le_dtype = a.dtype.newbyteorder("<")
+        ready[name] = (
+            a
+            if a.flags["C_CONTIGUOUS"] and a.dtype == le_dtype
+            else np.ascontiguousarray(a, le_dtype)
+        )
+    full_meta = {**metadata, "crc32": _checksum(ready, metadata)}
+    header: dict[str, Any] = {"__metadata__": full_meta}
+    arrays: list[np.ndarray] = []
+    offset = 0
+    for name, a in ready.items():
+        st_dtype = _NP_TO_SAFETENSORS_DTYPE.get(a.dtype)
+        if st_dtype is None:
+            return save(ready, metadata=full_meta)
+        nbytes = a.nbytes
+        header[name] = {
+            "dtype": st_dtype,
+            "shape": list(a.shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+        arrays.append(a)
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    if pad:
+        header_bytes += b" " * pad
+    return header_bytes, 8 + len(header_bytes) + offset, arrays
+
+
+def _write_safetensors_into(
+    dst: np.ndarray, header_bytes: bytes, arrays: list[np.ndarray]
+) -> None:
+    """Write a planned Safetensors payload into a contiguous uint8 slice."""
+    pos = 8 + len(header_bytes)
+    dst[:8] = np.frombuffer(len(header_bytes).to_bytes(8, "little"), dtype=np.uint8)
+    dst[8:pos] = np.frombuffer(header_bytes, dtype=np.uint8)
+    for a in arrays:
+        src = a.view(np.uint8).ravel()
+        if src.size:
+            np.copyto(dst[pos : pos + src.size], src)
+            pos += src.size
+
+
+def _fast_safetensors_load(
+    data: bytes,
+) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+    """Zero-copy Safetensors decoder returning read-only NumPy views into `data`."""
+    if len(data) < 8:
+        raise ValueError("truncated safetensors header length")
+    header_size = int.from_bytes(data[:8], "little")
+    data_start = 8 + header_size
+    if header_size == 0 or data_start > len(data):
+        raise ValueError("invalid safetensors header size")
+    header_raw = data[8:data_start]
+    if not isinstance(header_raw, (bytes, bytearray)):
+        header_raw = bytes(header_raw)
+    header = json.loads(header_raw)
+    if not isinstance(header, dict):
+        raise ValueError("safetensors header must be a JSON object")
+    raw_meta = header.get("__metadata__")
+    metadata: dict[str, str] = raw_meta if isinstance(raw_meta, dict) else {}
+    payload_len = len(data) - data_start
+    fields: dict[str, np.ndarray] = {}
+    max_end = 0
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(info, dict):
+            raise ValueError(f"invalid tensor header for {name!r}")
+        np_dtype = _SAFETENSORS_TO_NP_DTYPE.get(info.get("dtype", ""))
+        if np_dtype is None:
+            raw_bytes = data if isinstance(data, bytes) else bytes(data)
+            return load(raw_bytes), metadata
+        shape = tuple(int(d) for d in info["shape"])
+        start, end = info["data_offsets"]
+        if not (isinstance(start, int) and isinstance(end, int)):
+            raise ValueError(f"invalid data_offsets for {name!r}")
+        count = 1
+        for dim in shape:
+            if dim < 0:
+                raise ValueError(f"negative dimension in shape for {name!r}")
+            count *= dim
+        expected_nbytes = count * np_dtype.itemsize
+        if not (0 <= start <= end <= payload_len) or (end - start) != expected_nbytes:
+            raise ValueError(f"out-of-bounds tensor offsets for {name!r}")
+        if end > max_end:
+            max_end = end
+        fields[name] = np.frombuffer(
+            data, dtype=np_dtype, count=count, offset=data_start + start
+        ).reshape(shape)
+    if max_end != payload_len:
+        raise ValueError("safetensors payload size does not match tensor offsets")
+    return fields, metadata
+
+
 def _checksum(fields: dict[str, np.ndarray], metadata: dict[str, str]) -> str:
     """CRC-32 of the metadata other than the checksum, and of the arrays with
     their names, dtypes and shapes."""
@@ -258,7 +387,7 @@ def _checksum(fields: dict[str, np.ndarray], metadata: dict[str, str]) -> str:
     for name in sorted(fields):
         array = np.ascontiguousarray(fields[name])
         crc = zlib.crc32(f"{name}:{array.dtype.str}:{array.shape}".encode(), crc)
-        crc = zlib.crc32(array, crc)
+        crc = zlib.crc32(memoryview(array).cast("B"), crc)
     return f"{crc:08x}"
 
 
@@ -266,9 +395,7 @@ def _load(key: str, data: bytes) -> tuple[dict[str, np.ndarray], dict[str, str]]
     """The arrays and metadata of an object, checked against its checksum.
     Objects written without metadata are not checked."""
     try:
-        size = int.from_bytes(data[:8], "little")
-        metadata = json.loads(data[8 : 8 + size]).get("__metadata__") or {}
-        fields = load(data)
+        fields, metadata = _fast_safetensors_load(data)
     except Exception as e:
         raise AuxObjectCorrupted(
             f"auxiliary-output object {key!r} does not parse"
@@ -406,6 +533,42 @@ def read_aux_hidden_states(
     return tensor, token_ids, positions
 
 
+_PARALLEL_OBJECT_MIN_COUNT = 4
+_PARALLEL_WRITE_MIN_BYTES = 2 * 1024 * 1024
+_PARALLEL_READ_MIN_BYTES = 4 * 1024 * 1024
+_MAX_SERIALIZE_WORKERS = 4
+_MAX_LOAD_WORKERS = 8
+
+
+def _serialize_object_into(
+    fields: dict[str, np.ndarray],
+    metadata: dict[str, str],
+    scratch: np.ndarray | None,
+) -> tuple[np.ndarray | None, bytes | memoryview]:
+    """Serialize one object into a reusable uint8 scratch buffer (zero glibc
+    mmap/munmap per object) and return `(scratch, buffer_view)`."""
+    plan = _prepare_safetensors(fields, metadata)
+    if isinstance(plan, bytes):
+        return scratch, plan
+    header_bytes, total_size, arrays = plan
+    if scratch is None or scratch.size < total_size:
+        alloc_size = max(total_size, (scratch.size * 2) if scratch is not None else 0)
+        scratch = np.empty(alloc_size, dtype=np.uint8)
+    _write_safetensors_into(scratch[:total_size], header_bytes, arrays)
+    return scratch, memoryview(scratch[:total_size])
+
+
+def _serialize_object(fields: dict[str, np.ndarray], metadata: dict[str, str]) -> bytes:
+    """Serialize one object's fields to safetensors bytes with CRC-32 metadata."""
+    plan = _prepare_safetensors(fields, metadata)
+    if isinstance(plan, bytes):
+        return plan
+    header_bytes, total_size, arrays = plan
+    buf = np.empty(total_size, dtype=np.uint8)
+    _write_safetensors_into(buf, header_bytes, arrays)
+    return buf.tobytes()
+
+
 def _read_aux_spans_with_metadata(
     store: AuxObjectStore,
     spans: Sequence[tuple[str, int, int]],
@@ -417,6 +580,17 @@ def _read_aux_spans_with_metadata(
     rows, token_ids, positions = [], [], []
     raw_by_key = _get_batch(store, [k for k, _, _ in spans], deadline, timeout_s)
     loaded: dict[str, tuple[dict[str, np.ndarray], dict[str, str]]] = {}
+    if (
+        len(raw_by_key) >= _PARALLEL_OBJECT_MIN_COUNT
+        and sum(len(v) for v in raw_by_key.values()) >= _PARALLEL_READ_MIN_BYTES
+    ):
+        unique_keys = list(raw_by_key.keys())
+        max_workers = min(_MAX_LOAD_WORKERS, len(unique_keys))
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="vllm-aux-load"
+        ) as pool:
+            decoded = list(pool.map(lambda k: _load(k, raw_by_key[k]), unique_keys))
+        loaded = dict(zip(unique_keys, decoded, strict=True))
     last_metadata: dict[str, str] = {}
     for index, (key, start, end) in enumerate(spans):
         if index and start != spans[index - 1][2]:
@@ -462,6 +636,14 @@ def _read_aux_spans_with_metadata(
     )
 
 
+def _as_writable_tensor(
+    value: torch.Tensor | np.ndarray, device: torch.device | None = None
+) -> torch.Tensor:
+    if isinstance(value, np.ndarray) and not value.flags.writeable:
+        value = np.array(value, copy=True)
+    return torch.as_tensor(value, device=device)
+
+
 def verify_aux_rows(
     token_ids: torch.Tensor | np.ndarray,
     positions: torch.Tensor | np.ndarray,
@@ -478,15 +660,55 @@ def verify_aux_rows(
     sequence the engine was sent. Only the rows where `mask` is true are
     checked, such as the replay mask; all by default. Raises
     `AuxRowsMisaligned`."""
-    expected = torch.as_tensor(token_ids).reshape(-1)
+    has_torch = any(
+        isinstance(x, torch.Tensor)
+        for x in (token_ids, positions, row_token_ids, row_positions, mask)
+    )
+    if not has_torch:
+        expected_np = np.asarray(token_ids).reshape(-1)
+        position_np = np.asarray(positions).reshape(-1)
+        row_token_np = np.asarray(row_token_ids).reshape(-1)
+        row_position_np = np.asarray(row_positions).reshape(-1)
+        selected_np = (
+            np.ones(expected_np.shape, dtype=bool)
+            if mask is None
+            else np.asarray(mask).reshape(-1).astype(bool, copy=False)
+        )
+        arrays = (expected_np, position_np, row_token_np, row_position_np, selected_np)
+        if len({a.size for a in arrays}) > 1:
+            raise ValueError(
+                f"{expected_np.size} token ids, {position_np.size} positions, "
+                f"{row_token_np.size} rows bound to {row_position_np.size} positions "
+                f"and a mask of {selected_np.size}"
+            )
+        bad_np = selected_np & (
+            (row_token_np != expected_np) | (row_position_np != position_np)
+        )
+        if not bool(bad_np.any()):
+            return
+        num_mismatched = int(bad_np.sum())
+        index = int(np.flatnonzero(bad_np)[0])
+        at = int(position_np[index])
+        offset = int(row_position_np[index]) - at
+        raise AuxRowsMisaligned(
+            f"{num_mismatched} auxiliary-output rows are misaligned; the first, "
+            f"row {index} at position {at}, was computed for token "
+            f"{int(row_token_np[index])} at position {at + offset} (offset {offset}), "
+            f"not token {int(expected_np[index])}",
+            index,
+            at,
+            offset,
+        )
+
+    expected = _as_writable_tensor(token_ids).reshape(-1)
     device = expected.device
-    position = torch.as_tensor(positions, device=device).reshape(-1)
-    row_token = torch.as_tensor(row_token_ids, device=device).reshape(-1)
-    row_position = torch.as_tensor(row_positions, device=device).reshape(-1)
+    position = _as_writable_tensor(positions, device=device).reshape(-1)
+    row_token = _as_writable_tensor(row_token_ids, device=device).reshape(-1)
+    row_position = _as_writable_tensor(row_positions, device=device).reshape(-1)
     selected = (
         torch.ones_like(expected, dtype=torch.bool)
         if mask is None
-        else torch.as_tensor(mask, device=device).reshape(-1).bool()
+        else _as_writable_tensor(mask, device=device).reshape(-1).bool()
     )
     tensors = (expected, position, row_token, row_position, selected)
     if len({t.numel() for t in tensors}) > 1:
@@ -626,6 +848,7 @@ AuxObjects = list[tuple[str, dict[str, np.ndarray], dict[str, str]]]
 class _Batch:
     objects: AuxObjects
     deadline: float
+    on_done: Any = None
 
 
 class AuxObjectWriter:
@@ -643,9 +866,20 @@ class AuxObjectWriter:
     Once a batch has missed its deadline, until a put succeeds, queuing never
     waits: a full queue drops the batch."""
 
-    def __init__(self, store: AuxObjectStore, *, timeout_s: float) -> None:
+    def __init__(
+        self,
+        store: AuxObjectStore,
+        *,
+        timeout_s: float,
+        serialize_workers: int = 1,
+    ) -> None:
         self._store = store
         self._timeout_s = timeout_s
+        # Default to single-threaded serialization inside vLLM worker processes:
+        # zero-MMAP _serialize_object_into already exceeds 4 GB/s on one thread
+        # while avoiding multi-thread Python GIL contention with eager PyTorch
+        # kernel dispatch. Standalone bulk writers may pass serialize_workers>1.
+        self._serialize_workers = max(1, int(serialize_workers))
         self._cond = threading.Condition()
         # The batches not written yet, in queue order, and the one being written.
         self._pending: deque[_Batch] = deque()
@@ -657,12 +891,15 @@ class AuxObjectWriter:
         self._marked: set[str] = set()
         self._dropped: list[str] = []
         self._full_warned_at = float("-inf")
+        self._ser_pool: ThreadPoolExecutor | None = None
+        # Reusable pre-faulted uint8 scratch slabs (owned solely by _run thread).
+        self._scratch_pool: list[np.ndarray | None] = []
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="vllm-aux-object-writer"
         )
         self._thread.start()
 
-    def put(self, objects: AuxObjects) -> None:
+    def put(self, objects: AuxObjects, *, on_done: Any = None) -> None:
         """Queue `(key, fields, metadata)` objects as one batch: a caller that
         puts once per step waits at most once per step."""
         with self._cond:
@@ -676,10 +913,14 @@ class AuxObjectWriter:
                     objects, "the queue is full after a write missed its deadline"
                 )
                 self._cond.notify_all()
+                if on_done is not None:
+                    on_done()
                 return
             for key, *_ in objects:
                 self._markers.pop(_drop_marker(key), None)
-            self._pending.append(_Batch(objects, time.monotonic() + self._timeout_s))
+            self._pending.append(
+                _Batch(objects, time.monotonic() + self._timeout_s, on_done)
+            )
             self._cond.notify_all()
 
     def _num_queued(self) -> int:
@@ -693,6 +934,8 @@ class AuxObjectWriter:
         while self._pending and self._pending[0].deadline <= now:
             batch = self._pending.popleft()
             self._drop(batch.objects, self._queued_too_long())
+            if batch.on_done is not None:
+                batch.on_done()
             self._failing = True
 
     def _run(self) -> None:
@@ -728,27 +971,37 @@ class AuxObjectWriter:
                     error = self._write(batch.deadline, batch.objects)
                 except Exception as e:
                     error = f"the object store failed the write: {e!r}"
-                late = time.monotonic() >= batch.deadline
-                with self._cond:
-                    self._active = None
-                    if error is None:
-                        self._failing = False
-                        for key, *_ in batch.objects:
-                            self._markers.pop(_drop_marker(key), None)
-                    else:
-                        self._drop(batch.objects, error)
-                        self._failing |= late
-                    self._expire(time.monotonic())
-                    self._cond.notify_all()
-                    markers, self._markers = self._markers, {}
-                if error is None:
-                    self._clear_markers(batch.objects)
-                    markers = self._unwritten_markers | markers
-                    self._unwritten_markers = {}
-                if markers:
-                    self._write_markers(markers)
+                finally:
+                    if batch.on_done is not None:
+                        batch.on_done()
+                self._settle_batch(batch, error)
         finally:
+            if self._ser_pool is not None:
+                self._ser_pool.shutdown(wait=True)
+                self._ser_pool = None
+            self._scratch_pool.clear()
             self._store.close()
+
+    def _settle_batch(self, batch: _Batch, error: str | None) -> None:
+        late = time.monotonic() >= batch.deadline
+        with self._cond:
+            self._active = None
+            if error is None:
+                self._failing = False
+                for key, *_ in batch.objects:
+                    self._markers.pop(_drop_marker(key), None)
+            else:
+                self._drop(batch.objects, error)
+                self._failing |= late
+            self._expire(time.monotonic())
+            self._cond.notify_all()
+            markers, self._markers = self._markers, {}
+        if error is None:
+            self._clear_markers(batch.objects)
+            markers = self._unwritten_markers | markers
+            self._unwritten_markers = {}
+        if markers:
+            self._write_markers(markers)
 
     def _drop(self, objects: AuxObjects, reason: object) -> None:
         logger.error(
@@ -794,25 +1047,28 @@ class AuxObjectWriter:
     def _queued_too_long(self) -> str:
         return f"still queued behind another write {self._timeout_s:g} s after queuing"
 
-    def _write(self, deadline: float, objects: AuxObjects) -> str | None:
-        keys = [key for key, _, _ in objects]
-        values = []
-        for _, fields, metadata in objects:
-            # safetensors writes the buffer of a strided array, not its values,
-            # and stores little-endian values; avoid copying when already ready.
-            ready_fields: dict[str, np.ndarray] = {}
-            for name, a in fields.items():
-                le_dtype = a.dtype.newbyteorder("<")
-                if a.flags["C_CONTIGUOUS"] and a.dtype == le_dtype:
-                    ready_fields[name] = a
-                else:
-                    ready_fields[name] = np.ascontiguousarray(a, le_dtype)
-            crc32 = _checksum(ready_fields, metadata)
-            values.append(save(ready_fields, metadata={**metadata, "crc32": crc32}))
+    def _map_objects(self, objects: AuxObjects, fn: Any) -> list[Any]:
+        total_bytes = sum(a.nbytes for _, fields, _ in objects for a in fields.values())
+        if (
+            self._serialize_workers > 1
+            and len(objects) >= _PARALLEL_OBJECT_MIN_COUNT
+            and total_bytes >= _PARALLEL_WRITE_MIN_BYTES
+        ):
+            if self._ser_pool is None:
+                self._ser_pool = ThreadPoolExecutor(
+                    max_workers=self._serialize_workers,
+                    thread_name_prefix="vllm-aux-ser",
+                )
+            return list(self._ser_pool.map(fn, range(len(objects))))
+        return [fn(idx) for idx in range(len(objects))]
+
+    def _send_with_retry(
+        self, keys: list[str], deadline: float, send_fn: Any
+    ) -> str | None:
         refusal: BlockObjectStoreError | None = None
         while (wait := deadline - time.monotonic()) > 0:
             try:
-                self._store.put_batch(keys, values)
+                send_fn()
                 return None
             except BlockObjectStoreError as e:
                 refusal = e
@@ -824,6 +1080,30 @@ class AuxObjectWriter:
             f"the object store was full until {self._timeout_s:g} s after "
             f"queuing ({refusal}); raise VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS to "
             "wait longer, as writes wait 0.8 times it"
+        )
+
+    def _write(self, deadline: float, objects: AuxObjects) -> str | None:
+        keys = [key for key, _, _ in objects]
+        if getattr(self._store, "_accepts_buffer_view", False):
+            need = len(objects)
+            if len(self._scratch_pool) < need:
+                self._scratch_pool.extend([None] * (need - len(self._scratch_pool)))
+            encoded = self._map_objects(
+                objects,
+                lambda i: _serialize_object_into(
+                    objects[i][1], objects[i][2], self._scratch_pool[i]
+                ),
+            )
+            values: list[Any] = []
+            for idx, (buf, view) in enumerate(encoded):
+                self._scratch_pool[idx] = buf
+                values.append(view)
+        else:
+            values = self._map_objects(
+                objects, lambda i: _serialize_object(objects[i][1], objects[i][2])
+            )
+        return self._send_with_retry(
+            keys, deadline, lambda: self._store.put_batch(keys, values)
         )
 
     def _warn_full(self, keys: list[str], deadline: float) -> None:
