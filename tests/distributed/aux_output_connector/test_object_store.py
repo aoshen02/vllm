@@ -1147,3 +1147,382 @@ def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
     assert rows.shape == (32, 32)
     np.testing.assert_array_equal(tids, np.arange(32, dtype=np.int32))
     np.testing.assert_array_equal(pos, np.arange(32, dtype=np.int64))
+
+
+def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
+    import ctypes
+
+    class _FakeBufferHandle:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.size = len(data)
+
+        def __buffer__(self, flags: int) -> memoryview:
+            return memoryview(self._data)
+
+    class _FakeNativeMooncake:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.registered: dict[int, int] = {}
+            self.unregistered: list[int] = []
+            self.mr_put_calls = 0
+            self.buf_get_calls = 0
+            self.closed = False
+
+        def register_buffer(self, ptr: int, size: int) -> int:
+            self.registered[ptr] = size
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            self.unregistered.append(ptr)
+            self.registered.pop(ptr, None)
+            return 0
+
+        def batch_put_from(
+            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+        ) -> list[int]:
+            self.mr_put_calls += 1
+            for k, ptr, sz in zip(keys, ptrs, sizes, strict=True):
+                self.objects[k] = ctypes.string_at(ptr, sz)
+            return [0] * len(keys)
+
+        def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
+            for k, v in zip(keys, values, strict=True):
+                self.objects[k] = bytes(v)
+            return 0
+
+        def batch_get_buffer(self, keys: list[str]) -> list[_FakeBufferHandle | None]:
+            self.buf_get_calls += 1
+            return [
+                _FakeBufferHandle(self.objects[k]) if k in self.objects else None
+                for k in keys
+            ]
+
+        def get(self, key: str) -> bytes:
+            return self.objects.get(key, b"")
+
+        def remove(self, key: str, _sync: bool = True) -> int:
+            self.objects.pop(key, None)
+            return 0
+
+        def close(self) -> None:
+            self.closed = True
+
+    native = _FakeNativeMooncake()
+    store = MooncakeAuxObjectStore(native, replicate_config=object())
+    # Force native-like flags for fake object outside mooncake module.
+    store._accepts_buffer_view = True
+    store._supports_mr_put = True
+
+    writer = AuxObjectWriter(store, timeout_s=5.0, serialize_workers=4)
+    done_count = 0
+
+    def _done() -> None:
+        nonlocal done_count
+        done_count += 1
+
+    rng = np.random.default_rng(77)
+    expected: dict[int, np.ndarray] = {}
+    for step in range(4):
+        batch = []
+        for i in range(4):
+            idx = step * 4 + i
+            hs = rng.integers(-500, 500, (8, 32), dtype=np.int16)
+            expected[idx] = hs
+            tids = np.arange(idx * 8, (idx + 1) * 8, dtype=np.int32)
+            batch.append(
+                (
+                    f"job/g/mr-{idx}",
+                    {"token_ids": tids, "hidden_states": hs},
+                    {"start": str(idx * 8), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+        writer.put(batch, on_done=_done)
+    wait_for_writer(writer)
+    assert done_count == 4
+    # Queued bursts may be coalesced into fewer MR batch_put_from calls (1..4).
+    assert 1 <= native.mr_put_calls <= 4
+
+    spans = [(f"job/g/mr-{i}", i * 8, (i + 1) * 8) for i in range(16)]
+    rows, tids, pos = read_aux_spans(store, spans, "hidden_states")
+    assert native.buf_get_calls >= 1
+    assert rows.shape == (128, 32)
+    np.testing.assert_array_equal(
+        rows, np.concatenate([expected[i] for i in range(16)])
+    )
+    np.testing.assert_array_equal(tids, np.arange(128, dtype=np.int32))
+    np.testing.assert_array_equal(pos, np.arange(128, dtype=np.int64))
+
+    writer.close()
+    assert native.closed
+    assert not native.registered
+    assert len(native.unregistered) >= 1
+
+
+def test_mr_pipeline_falls_back_when_register_buffer_fails():
+    class _FailingRegNative:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.put_batch_calls = 0
+
+        def register_buffer(self, _ptr: int, _size: int) -> int:
+            return -1
+
+        def batch_put_from(self, *_args) -> list[int]:
+            raise AssertionError("batch_put_from must not run when register fails")
+
+        def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
+            self.put_batch_calls += 1
+            for k, v in zip(keys, values, strict=True):
+                self.objects[k] = bytes(v)
+            return 0
+
+        def get(self, key: str) -> bytes:
+            return self.objects.get(key, b"")
+
+        def close(self) -> None:
+            pass
+
+    native = _FailingRegNative()
+    store = MooncakeAuxObjectStore(native, replicate_config=object())
+    store._accepts_buffer_view = True
+    store._supports_mr_put = True
+
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    tids = np.arange(8, dtype=np.int32)
+    hs = np.ones((8, 16), dtype=np.int16) * 7
+    writer.put(
+        [("job/g/fb-0", {"token_ids": tids, "hidden_states": hs}, {"start": "0"})]
+    )
+    wait_for_writer(writer)
+    assert native.put_batch_calls == 1
+    assert store._supports_mr_put is False
+    rows, out_tids, _ = read_aux_spans(store, [("job/g/fb-0", 0, 8)], "hidden_states")
+    np.testing.assert_array_equal(rows, hs)
+    np.testing.assert_array_equal(out_tids, tids)
+    writer.close()
+
+
+@pytest.mark.parametrize("algo", ["crc32", "crc32c", "xxh3_64", "none"])
+def test_checksum_algorithms_roundtrip_and_corruption_detection(algo):
+    from vllm.distributed.aux_output_connector.object_store import (
+        _google_crc32c,
+        _load,
+        _serialize_object,
+        _xxhash,
+    )
+
+    if algo == "xxh3_64" and _xxhash is None:
+        pytest.skip("xxhash not installed")
+    if algo == "crc32c" and _google_crc32c is None:
+        pytest.skip("google_crc32c not installed")
+
+    tids = np.arange(16, dtype=np.int32)
+    hs = np.arange(16 * 32, dtype=np.int16).reshape(16, 32)
+    raw = _serialize_object(
+        {"token_ids": tids, "hidden_states": hs},
+        {"start": "0"},
+        checksum_algo=algo,
+    )
+    fields, meta = _load("job/g/chk", raw)
+    if algo == "none":
+        assert meta.get("checksum") == "none"
+    else:
+        assert algo in meta
+    np.testing.assert_array_equal(fields["hidden_states"], hs)
+    np.testing.assert_array_equal(fields["token_ids"], tids)
+
+    # Flip one byte in the tensor payload -> must raise AuxObjectCorrupted when hashed.
+    if algo != "none":
+        corrupted = bytearray(raw)
+        corrupted[-1] ^= 0xFF
+        with pytest.raises(AuxObjectCorrupted, match="does not match its checksum"):
+            _load("job/g/chk", bytes(corrupted))
+
+
+def test_preframed_mr_zero_copy_put_and_release_after_send():
+    import ctypes
+
+    from vllm.distributed.aux_output_connector.object_store import (
+        _PREFRAMED_HEADER_RESERVE,
+        PreframedAuxObject,
+    )
+
+    events: list[str] = []
+
+    class _FakeMRNative:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.registered: dict[int, int] = {}
+
+        def register_buffer(self, ptr: int, size: int) -> int:
+            self.registered[ptr] = size
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            self.registered.pop(ptr, None)
+            return 0
+
+        def batch_put_from(
+            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+        ) -> list[int]:
+            events.append("mr_put")
+            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+                self.objects[k] = ctypes.string_at(p, sz)
+            return [0] * len(keys)
+
+        def get(self, key: str) -> bytes:
+            return self.objects.get(key, b"")
+
+        def close(self) -> None:
+            pass
+
+    native = _FakeMRNative()
+    store = MooncakeAuxObjectStore(native, replicate_config=object())
+    store._accepts_buffer_view = True
+    store._supports_mr_put = True
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+
+    slab_pair = store.acquire_mr_slab(100, 1024 * 1024)
+    assert slab_pair is not None
+    slab_arr, slab_ptr = slab_pair
+
+    expected = np.arange(8 * 32, dtype=np.int16).reshape(8, 32)
+    payload_off = _PREFRAMED_HEADER_RESERVE
+    src_u8 = expected.view(np.uint8).ravel()
+    slab_arr[payload_off : payload_off + src_u8.size] = src_u8
+
+    class _FakeEvent:
+        def synchronize(self) -> None:
+            events.append("event_sync")
+
+    item = PreframedAuxObject(
+        key="job/g/mm-preframed",
+        field_name="mm_embeds.bfloat16",
+        slab_arr=slab_arr,
+        slab_ptr=slab_ptr,
+        payload_offset=payload_off,
+        shape=expected.shape,
+        dtype=expected.dtype,
+        metadata={},
+    )
+    writer.put_preframed(
+        [item], event=_FakeEvent(), on_done=lambda: events.append("slot_released")
+    )
+    wait_for_writer(writer)
+    # Event sync precedes MR put, and slab slot is released only after MR put.
+    assert events == ["event_sync", "mr_put", "slot_released"]
+    rows = read_aux_rows(store, ["job/g/mm-preframed"], "mm_embeds.bfloat16")
+    np.testing.assert_array_equal(rows, expected)
+    del slab_arr, item
+    writer.close()
+    assert not native.registered
+
+
+def test_read_aux_hidden_states_batch_pipelined_mr_get_into_and_oversized_fallback():
+    import ctypes
+
+    from vllm.distributed.aux_output_connector.object_store import (
+        _MC_BUFFER_TOO_SMALL,
+        _MC_KEY_NOT_FOUND,
+        read_aux_hidden_states_batch,
+    )
+
+    class _FakeMRGetNative:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.registered: dict[int, int] = {}
+            self.get_into_calls = 0
+
+        def register_buffer(self, ptr: int, size: int) -> int:
+            self.registered[ptr] = size
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            self.registered.pop(ptr, None)
+            return 0
+
+        def batch_put_from(
+            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+        ) -> list[int]:
+            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+                self.objects[k] = ctypes.string_at(p, sz)
+            return [0] * len(keys)
+
+        def get_size(self, key: str) -> int:
+            val = self.objects.get(key)
+            return len(val) if val is not None else -1
+
+        def batch_get_into(
+            self, keys: list[str], ptrs: list[int], sizes: list[int]
+        ) -> list[int]:
+            self.get_into_calls += 1
+            rcs: list[int] = []
+            for k, p, cap in zip(keys, ptrs, sizes, strict=True):
+                val = self.objects.get(k)
+                if val is None:
+                    rcs.append(_MC_KEY_NOT_FOUND)
+                elif len(val) > cap:
+                    rcs.append(_MC_BUFFER_TOO_SMALL)
+                else:
+                    ctypes.memmove(p, val, len(val))
+                    rcs.append(len(val))
+            return rcs
+
+        def get_batch(self, keys: list[str]) -> list[bytes]:
+            return [self.objects.get(k, b"") for k in keys]
+
+        def get(self, key: str) -> bytes:
+            return self.objects.get(key, b"")
+
+        def close(self) -> None:
+            pass
+
+    native = _FakeMRGetNative()
+    store = MooncakeAuxObjectStore(native, replicate_config=object())
+    store._accepts_buffer_view = True
+    store._supports_mr_put = True
+    store._supports_mr_get = True
+
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    rng = np.random.default_rng(7)
+    n_seqs, blocks_per_seq, rows_per_block, hidden = 4, 5, 4, 16
+    expected = rng.integers(
+        -500,
+        500,
+        size=(n_seqs, blocks_per_seq * rows_per_block, hidden),
+        dtype=np.int16,
+    )
+    tids = np.arange(blocks_per_seq * rows_per_block, dtype=np.int32)
+    spans_list: list[list[tuple[str, int, int]]] = []
+    for s in range(n_seqs):
+        batch = []
+        spans = []
+        for b in range(blocks_per_seq):
+            st, en = b * rows_per_block, (b + 1) * rows_per_block
+            k = f"job/g/s{s}/b{b}"
+            batch.append(
+                (
+                    k,
+                    {"hidden_states": expected[s, st:en], "token_ids": tids[st:en]},
+                    {"start": str(st), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+            spans.append((k, st, en))
+        writer.put(batch)
+        spans_list.append(spans)
+    wait_for_writer(writer)
+
+    # Trigger -600 oversized fallback on first read by setting a tiny slot cap
+    store._read_slot_cap = 32
+    prealloc = np.empty_like(expected)
+    res = read_aux_hidden_states_batch(store, spans_list, timeout_s=5.0, out=prealloc)
+    assert native.get_into_calls >= 1
+    assert len(res) == n_seqs
+    for s, (hs_t, r_tids, r_pos) in enumerate(res):
+        np.testing.assert_array_equal(hs_t.view(torch.int16).numpy(), expected[s])
+        np.testing.assert_array_equal(r_tids, tids)
+        np.testing.assert_array_equal(r_pos, np.arange(len(tids), dtype=np.int64))
+    assert store._read_slot_cap > 32
+    writer.close()
+    assert not native.registered
