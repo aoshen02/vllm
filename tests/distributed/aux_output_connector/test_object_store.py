@@ -1692,3 +1692,137 @@ def test_writer_dedup_existing_skips_content_keys_and_keeps_tail_keys():
 
     mc_store = MooncakeAuxObjectStore(_RawNegativeExist(), replicate_config=object())
     assert mc_store.batch_is_exist(["a", "b", "c", "d"]) == [True, False, False, False]
+
+
+def test_mr_arena_scatter_gather_write_and_prealloc_read():
+    import ctypes
+
+    from vllm.distributed.aux_output_connector.object_store import (
+        _MC_KEY_NOT_FOUND,
+        read_aux_hidden_states_batch,
+    )
+    from vllm.distributed.aux_output_connector.worker import _HostArrayPool
+
+    class _FakeMultiPutNative:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.registered: dict[int, int] = {}
+            self.multi_put_calls = 0
+            self.get_into_calls = 0
+
+        def register_buffer(self, ptr: int, size: int) -> int:
+            self.registered[ptr] = size
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            self.registered.pop(ptr, None)
+            return 0
+
+        def batch_put_from(
+            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+        ) -> list[int]:
+            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+                self.objects[k] = ctypes.string_at(p, sz)
+            return [0] * len(keys)
+
+        def batch_put_from_multi_buffers(
+            self,
+            keys: list[str],
+            all_ptrs: list[list[int]],
+            all_sizes: list[list[int]],
+            _cfg,
+        ) -> list[int]:
+            self.multi_put_calls += 1
+            for k, plist, slist in zip(keys, all_ptrs, all_sizes, strict=True):
+                chunks = [
+                    ctypes.string_at(p, sz) for p, sz in zip(plist, slist, strict=True)
+                ]
+                self.objects[k] = b"".join(chunks)
+            return [0] * len(keys)
+
+        def get_size(self, key: str) -> int:
+            val = self.objects.get(key)
+            return len(val) if val is not None else -1
+
+        def batch_get_into(
+            self, keys: list[str], ptrs: list[int], sizes: list[int]
+        ) -> list[int]:
+            self.get_into_calls += 1
+            rcs: list[int] = []
+            for k, p, _cap in zip(keys, ptrs, sizes, strict=True):
+                val = self.objects.get(k)
+                if val is None:
+                    rcs.append(_MC_KEY_NOT_FOUND)
+                else:
+                    ctypes.memmove(p, val, len(val))
+                    rcs.append(len(val))
+            return rcs
+
+        def get_batch(self, keys: list[str]) -> list[bytes]:
+            return [self.objects.get(k, b"") for k in keys]
+
+        def get(self, key: str) -> bytes:
+            return self.objects.get(key, b"")
+
+        def close(self) -> None:
+            pass
+
+    native = _FakeMultiPutNative()
+    store = MooncakeAuxObjectStore(
+        native, replicate_config=object(), checksum_algo="none"
+    )
+    store._accepts_buffer_view = True
+    store._supports_mr_put = True
+    store._supports_mr_multi_put = True
+    store._supports_mr_get = True
+
+    pool = _HostArrayPool()
+    pool.bind_mr_store(store)
+    writer = AuxObjectWriter(store, timeout_s=5.0, checksum_algo="none")
+
+    rng = np.random.default_rng(314)
+    n_blocks, rows_per_blk, hidden = 4, 8, 16
+    full_hs = rng.integers(
+        -500, 500, size=(n_blocks * rows_per_blk, hidden), dtype=np.int16
+    )
+    full_tids = np.arange(n_blocks * rows_per_blk, dtype=np.int32)
+    recyclable: list[np.ndarray] = []
+    batch = []
+    spans = []
+    for bi in range(n_blocks):
+        st, en = bi * rows_per_blk, (bi + 1) * rows_per_blk
+        hs_mr = pool.acquire((rows_per_blk, hidden), np.dtype(np.int16))
+        tid_mr = pool.acquire((rows_per_blk,), np.dtype(np.int32))
+        assert store.is_mr_registered(hs_mr)
+        assert store.is_mr_registered(tid_mr)
+        np.copyto(hs_mr, full_hs[st:en])
+        np.copyto(tid_mr, full_tids[st:en])
+        recyclable.extend([hs_mr, tid_mr])
+        k = f"job/g/sg-b{bi}"
+        batch.append(
+            (
+                k,
+                {"hidden_states": hs_mr, "token_ids": tid_mr},
+                {"start": str(st), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((k, st, en))
+    writer.put(batch, on_done=lambda arrs=recyclable: pool.release(arrs))
+    wait_for_writer(writer)
+    assert native.multi_put_calls == 1
+
+    # Read back into pre-allocated MR output via batch_get_into pipelined path.
+    out_mr = store.alloc_mr_array((1, n_blocks * rows_per_blk, hidden), np.int16)
+    res = read_aux_hidden_states_batch(store, [spans], out=out_mr)
+    assert native.get_into_calls >= 1
+    got_hs, got_tids, got_pos = res[0]
+    np.testing.assert_array_equal(got_hs.view(torch.int16).numpy(), full_hs)
+    np.testing.assert_array_equal(got_tids, full_tids)
+    np.testing.assert_array_equal(
+        got_pos, np.arange(n_blocks * rows_per_blk, dtype=np.int64)
+    )
+    verify_aux_rows(full_tids, np.arange(len(full_tids)), got_tids, got_pos)
+
+    pool.clear()
+    writer.close()
+    assert not native.registered
