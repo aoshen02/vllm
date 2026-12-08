@@ -79,6 +79,7 @@ _MR_ALIGN = 4096
 _READ_MR_SLOTS = (200, 201)
 _READ_MR_MIN_SLOT_CAP = 256 * 1024
 _READ_MR_PIPE_CHUNK = 64
+_READ_MR_TARGET_SLAB_BYTES = 256 * 1024 * 1024
 
 
 class _MRSlab:
@@ -294,6 +295,30 @@ class MooncakeAuxObjectStore:
         )
         return tensor, slab.arr, slab.ptr
 
+    def read_pipe_chunk_size(self, sample_keys: Sequence[str]) -> int:
+        """Choose a pipeline chunk count bounded by `_READ_MR_TARGET_SLAB_BYTES`
+        so large objects (e.g. 16-32 MiB) do not allocate multi-GiB Read MR
+        slabs and still overlap RDMA transfer with CPU decode."""
+        cap = self._read_slot_cap
+        if cap <= 0:
+            get_size = getattr(self._store, "get_size", None)
+            if callable(get_size):
+                for k in sample_keys[:4]:
+                    try:
+                        sz = int(get_size(k))
+                    except Exception:
+                        sz = 0
+                    if sz > 0:
+                        cap = max(
+                            _READ_MR_MIN_SLOT_CAP,
+                            ((int(sz * 1.25) + 65535) & ~65535),
+                        )
+                        self._read_slot_cap = cap
+                        break
+        if cap <= 0:
+            return _READ_MR_PIPE_CHUNK
+        return max(4, min(_READ_MR_PIPE_CHUNK, _READ_MR_TARGET_SLAB_BYTES // cap))
+
     def rent_read_mr_slot(self) -> int:
         return self._read_mr_slots.get()
 
@@ -379,6 +404,18 @@ class MooncakeAuxObjectStore:
                 f"Mooncake failed to MR-write {len(keys)} auxiliary-output "
                 f"objects from {keys[0]!r}: {bad[0]}"
             )
+
+    def batch_is_exist(self, keys: Sequence[str]) -> list[bool]:
+        """Return whether each key already exists in Mooncake."""
+        key_list = list(keys)
+        if not key_list:
+            return []
+        exist_fn = getattr(self._store, "batch_is_exist", None)
+        if callable(exist_fn):
+            raw = exist_fn(key_list)
+            if isinstance(raw, list) and len(raw) == len(key_list):
+                return [v == 1 for v in raw]
+        return [False] * len(key_list)
 
     def get(self, key: str) -> bytes | None:
         """Return the object, or `None` if it does not exist."""
@@ -870,20 +907,100 @@ def read_aux_rows(
     return np.concatenate(parts) if parts else np.empty(0)
 
 
+def cp_token_ranges(
+    seq_len: int,
+    cp_rank: int,
+    cp_size: int,
+    *,
+    zigzag: bool = True,
+) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping `[start, end)` token ranges owned by
+    `cp_rank` out of `cp_size` Context Parallel ranks.
+
+    With `zigzag=True` (Megatron load-balanced CP), partitions `[0, seq_len)`
+    into `2 * cp_size` equal chunks and assigns `(cp_rank, 2*cp_size-1-cp_rank)`.
+    With `zigzag=False`, partitions into `cp_size` contiguous chunks."""
+    if cp_size < 1 or not (0 <= cp_rank < cp_size):
+        raise ValueError(f"Invalid CP rank/size: cp_rank={cp_rank}, cp_size={cp_size}")
+    if seq_len <= 0:
+        return []
+    if cp_size == 1:
+        return [(0, seq_len)]
+    if not zigzag:
+        if seq_len % cp_size != 0:
+            raise ValueError(
+                f"seq_len ({seq_len}) must be divisible by cp_size ({cp_size})"
+            )
+        chunk = seq_len // cp_size
+        start = cp_rank * chunk
+        return [(start, start + chunk)]
+    num_chunks = 2 * cp_size
+    if seq_len % num_chunks != 0:
+        raise ValueError(
+            f"seq_len ({seq_len}) must be divisible by 2 * cp_size ({num_chunks})"
+        )
+    chunk = seq_len // num_chunks
+    first_idx = cp_rank
+    second_idx = num_chunks - 1 - cp_rank
+    return [
+        (first_idx * chunk, (first_idx + 1) * chunk),
+        (second_idx * chunk, (second_idx + 1) * chunk),
+    ]
+
+
+def slice_aux_spans(
+    spans: Sequence[tuple[str, int, int]],
+    token_ranges: Sequence[tuple[int, int]],
+) -> list[tuple[str, int, int]]:
+    """Intersect `aux_objects` `(key, start, end)` spans against sorted,
+    non-overlapping `[r_start, r_end)` token ranges, pruning every object
+    that does not overlap a requested range so only needed RDMA objects are
+    fetched."""
+    if not spans or not token_ranges:
+        return []
+    ranges = sorted((int(a), int(b)) for a, b in token_ranges if int(b) > int(a))
+    if not ranges:
+        return []
+    for i in range(1, len(ranges)):
+        if ranges[i][0] < ranges[i - 1][1]:
+            raise ValueError(
+                f"token_ranges must be non-overlapping, got "
+                f"{ranges[i - 1]} and {ranges[i]}"
+            )
+    sliced: list[tuple[str, int, int]] = []
+    r_idx = 0
+    n_ranges = len(ranges)
+    for key, start, end in spans:
+        while r_idx < n_ranges and ranges[r_idx][1] <= start:
+            r_idx += 1
+        j = r_idx
+        while j < n_ranges and ranges[j][0] < end:
+            lo = max(start, ranges[j][0])
+            hi = min(end, ranges[j][1])
+            if hi > lo:
+                sliced.append((key, lo, hi))
+            j += 1
+    return sliced
+
+
 def read_aux_spans(
     store: AuxObjectStore,
     spans: Sequence[tuple[str, int, int]],
     field: str = "routed_experts",
     timeout_s: float = 600.0,
+    *,
+    token_ranges: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Read positions `[start, end)` of object `key` for each `(key, start,
     end)`, in order: an `aux_objects` listing as returned, or as spliced onto
-    a trajectory. The spans must abut: a gap masks the sample. Return the rows
-    of `field`, the token ids they were computed for, and their positions, for
+    a trajectory. The spans must abut: a gap masks the sample. When
+    `token_ranges` is provided (e.g., from `cp_token_ranges`), only objects
+    overlapping those ranges are fetched from the store. Return the rows of
+    `field`, the token ids they were computed for, and their positions, for
     `verify_aux_rows`. Waits up to `timeout_s` in total for objects that are
     still being written."""
     rows, token_ids, positions, _ = _read_aux_spans_with_metadata(
-        store, spans, field=field, timeout_s=timeout_s
+        store, spans, field=field, timeout_s=timeout_s, token_ranges=token_ranges
     )
     return rows, token_ids, positions
 
@@ -908,13 +1025,21 @@ def read_aux_hidden_states(
     timeout_s: float = 600.0,
     *,
     out: np.ndarray | None = None,
+    token_ranges: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
     """Read `"hidden_states"` spans as a CPU `torch.Tensor` with its original
     dtype restored (`bfloat16` rows travel as `int16` bit patterns), plus the
     bound `token_ids` and `positions` for `verify_aux_rows`. Passing a
-    pre-allocated `out` NumPy buffer avoids per-call mmap page faults."""
+    pre-allocated `out` NumPy buffer avoids per-call mmap page faults. Passing
+    `token_ranges` (e.g., from `cp_token_ranges`) fetches only the objects
+    overlapping those ranges."""
     rows, token_ids, positions, metadata = _read_aux_spans_with_metadata(
-        store, spans, field="hidden_states", timeout_s=timeout_s, out=out
+        store,
+        spans,
+        field="hidden_states",
+        timeout_s=timeout_s,
+        out=out,
+        token_ranges=token_ranges,
     )
     return _rows_to_hidden_tensor(rows, metadata), token_ids, positions
 
@@ -925,39 +1050,66 @@ def read_aux_hidden_states_batch(
     timeout_s: float = 600.0,
     *,
     out: Sequence[np.ndarray] | np.ndarray | None = None,
+    token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
 ) -> list[tuple[torch.Tensor, np.ndarray, np.ndarray]]:
     """Batch-read `"hidden_states"` for multiple sequences using 2-slab
     double-buffered RDMA `batch_get_into` pipelined with parallel checksum
-    verification and scatter-copy into the per-sequence outputs."""
+    verification and scatter-copy into the per-sequence outputs.
+
+    When `token_ranges_list` is supplied (one optional range list per sequence,
+    e.g., from `cp_token_ranges`), non-overlapping objects are pruned before
+    RDMA `batch_get_into` so each Context Parallel rank transfers only its own
+    slice."""
     if not spans_list:
         return []
-    # Deduplicate keys across all sequences in deterministic order.
+    if token_ranges_list is not None and len(token_ranges_list) != len(spans_list):
+        raise ValueError(
+            f"token_ranges_list length ({len(token_ranges_list)}) must match "
+            f"spans_list length ({len(spans_list)})"
+        )
+    # Validate original abutting spans before slicing, then deduplicate keys.
+    effective_spans_list: list[Sequence[tuple[str, int, int]]] = []
     all_keys: list[str] = []
     seen_keys: set[str] = set()
-    for spans in spans_list:
+    for seq_idx, spans in enumerate(spans_list):
         for index, (key, start, _end) in enumerate(spans):
             if index and start != spans[index - 1][2]:
                 raise ValueError(
                     f"auxiliary-output span {key!r} starts at {start}, not at the "
                     f"end of the span before it, {spans[index - 1][2]}"
                 )
+        seq_ranges = (
+            token_ranges_list[seq_idx] if token_ranges_list is not None else None
+        )
+        eff = slice_aux_spans(spans, seq_ranges) if seq_ranges is not None else spans
+        effective_spans_list.append(eff)
+        for key, _start, _end in eff:
             if key not in seen_keys:
                 seen_keys.add(key)
                 all_keys.append(key)
 
-    if not getattr(store, "_supports_mr_get", False) or len(all_keys) < 16:
+    if not getattr(store, "_supports_mr_get", False) or len(all_keys) < 4:
         results: list[tuple[torch.Tensor, np.ndarray, np.ndarray]] = []
         for idx, spans in enumerate(spans_list):
             seq_out = out[idx] if out is not None else None
+            seq_ranges = (
+                token_ranges_list[idx] if token_ranges_list is not None else None
+            )
             results.append(
-                read_aux_hidden_states(store, spans, timeout_s=timeout_s, out=seq_out)
+                read_aux_hidden_states(
+                    store,
+                    spans,
+                    timeout_s=timeout_s,
+                    out=seq_out,
+                    token_ranges=seq_ranges,
+                )
             )
         return results
 
     # Map every key to its list of (seq_idx, dst_row_offset, start, end) targets.
     key_targets: dict[str, list[tuple[int, int, int, int]]] = {}
     seq_total_rows: list[int] = []
-    for seq_idx, spans in enumerate(spans_list):
+    for seq_idx, spans in enumerate(effective_spans_list):
         cur = 0
         for key, start, end in spans:
             key_targets.setdefault(key, []).append((seq_idx, cur, start, end))
@@ -965,10 +1117,9 @@ def read_aux_hidden_states_batch(
         seq_total_rows.append(cur)
 
     deadline = time.monotonic() + timeout_s
-    chunks = [
-        all_keys[i : i + _READ_MR_PIPE_CHUNK]
-        for i in range(0, len(all_keys), _READ_MR_PIPE_CHUNK)
-    ]
+    chunk_fn = getattr(store, "read_pipe_chunk_size", None)
+    pipe_chunk = chunk_fn(all_keys) if callable(chunk_fn) else _READ_MR_PIPE_CHUNK
+    chunks = [all_keys[i : i + pipe_chunk] for i in range(0, len(all_keys), pipe_chunk)]
 
     seq_rows: list[np.ndarray | None] = [
         out[i] if out is not None else None for i in range(len(spans_list))
@@ -1210,10 +1361,22 @@ def _read_aux_spans_with_metadata(
     field: str,
     timeout_s: float,
     out: np.ndarray | None = None,
+    token_ranges: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
+    for index, (key, start, _end) in enumerate(spans):
+        if index and start != spans[index - 1][2]:
+            raise ValueError(
+                f"auxiliary-output span {key!r} starts at {start}, not at the "
+                f"end of the span before it, {spans[index - 1][2]}"
+            )
+    effective_spans = (
+        slice_aux_spans(spans, token_ranges) if token_ranges is not None else spans
+    )
+    if not effective_spans:
+        return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
     deadline = time.monotonic() + timeout_s
     mr_slot: int | None = None
-    keys = [k for k, _, _ in spans]
+    keys = [k for k, _, _ in effective_spans]
     if getattr(store, "_supports_mr_get", False) and len(keys) >= 4:
         mr_slot = store.rent_read_mr_slot()  # type: ignore[attr-defined]
     try:
@@ -1233,12 +1396,7 @@ def _read_aux_spans_with_metadata(
         tid_slices: list[np.ndarray] = []
         pos_ranges: list[tuple[int, int]] = []
         last_metadata: dict[str, str] = {}
-        for index, (key, start, end) in enumerate(spans):
-            if index and start != spans[index - 1][2]:
-                raise ValueError(
-                    f"auxiliary-output span {key!r} starts at {start}, not at the "
-                    f"end of the span before it, {spans[index - 1][2]}"
-                )
+        for key, start, end in effective_spans:
             if (cached := loaded.get(key)) is None:
                 cached = _load(key, raw_by_key[key])
                 loaded[key] = cached
@@ -1633,6 +1791,7 @@ class AuxObjectWriter:
         timeout_s: float,
         serialize_workers: int = 1,
         checksum_algo: str | None = None,
+        dedup_existing: bool | None = None,
     ) -> None:
         self._store = store
         self._timeout_s = timeout_s
@@ -1645,6 +1804,13 @@ class AuxObjectWriter:
             checksum_algo
             if checksum_algo is not None
             else getattr(store, "_checksum_algo", None)
+        )
+        if dedup_existing is None:
+            dedup_existing = os.environ.get(
+                "VLLM_AUX_OUTPUT_DEDUP_EXISTING", "1"
+            ).lower() in ("1", "true", "yes")
+        self._dedup_existing = bool(dedup_existing) and callable(
+            getattr(store, "batch_is_exist", None)
         )
         self._cond = threading.Condition()
         # The batches not written yet, in queue order, and those in flight.
@@ -1769,13 +1935,39 @@ class AuxObjectWriter:
                 batch.on_done()
             self._failing = True
 
+    def _existing_content_keys(self, keys: Sequence[str]) -> set[str]:
+        """Query the backing store for already-present immutable content-addressed
+        keys (skipping request-private `tail-*` keys which are always unique)."""
+        if not self._dedup_existing:
+            return set()
+        check_keys = [k for k in keys if not _is_private_tail_key(k)]
+        if not check_keys:
+            return set()
+        try:
+            flags = self._store.batch_is_exist(check_keys)  # type: ignore[attr-defined]
+        except Exception:
+            return set()
+        return {k for k, exists in zip(check_keys, flags, strict=True) if exists}
+
     def _prepare_batch(self, batch: _Batch, slot: int | None) -> _PreparedBatch:
         algo = self._checksum_algo
         if batch.preframed is not None:
+            items = batch.preframed
+            # On preframed GPU-DMA slabs with checksum='none', there is no host
+            # copy and no software hash left to skip, and Mooncake batch_put_from
+            # already short-circuits duplicates natively.
+            if algo != "none" and (
+                existing := self._existing_content_keys([it.key for it in items])
+            ):
+                items = [it for it in items if it.key not in existing]
+            if not items:
+                if batch.event is not None:
+                    batch.event.synchronize()
+                    batch.event = None
+                return _PreparedBatch(batch, None, [], ptrs=[], sizes=[])
             if batch.event is not None:
                 batch.event.synchronize()
                 batch.event = None
-            items = batch.preframed
             keys = [item.key for item in items]
             framed = self._map_items(
                 len(items),
@@ -1803,6 +1995,12 @@ class AuxObjectWriter:
             ]
             return _PreparedBatch(batch, None, keys, values=values)
         objects = batch.objects
+        if existing := self._existing_content_keys([k for k, _, _ in objects]):
+            objects = [obj for obj in objects if obj[0] not in existing]
+        if not objects:
+            if slot is not None and self._free_mr_slots is not None:
+                self._free_mr_slots.put(slot)
+            return _PreparedBatch(batch, None, [], ptrs=[], sizes=[])
         keys = [key for key, _, _ in objects]
         if slot is not None:
             offsets: list[int] = []
@@ -1867,7 +2065,9 @@ class AuxObjectWriter:
         self._clear_markers(batch.objects)
         error: str | None = None
         try:
-            if prepared.ptrs is not None and prepared.sizes is not None:
+            if not prepared.keys:
+                error = None
+            elif prepared.ptrs is not None and prepared.sizes is not None:
                 ptrs, sizes = prepared.ptrs, prepared.sizes
                 error = self._send_with_retry(
                     prepared.keys,
