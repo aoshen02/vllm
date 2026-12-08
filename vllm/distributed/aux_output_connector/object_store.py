@@ -79,7 +79,7 @@ _MR_ALIGN = 4096
 _READ_MR_SLOTS = (200, 201)
 _READ_MR_MIN_SLOT_CAP = 256 * 1024
 _READ_MR_PIPE_CHUNK = 64
-_READ_MR_TARGET_SLAB_BYTES = 256 * 1024 * 1024
+_READ_MR_TARGET_SLAB_BYTES = 96 * 1024 * 1024
 
 
 class _MRSlab:
@@ -158,12 +158,18 @@ class MooncakeAuxObjectStore:
             and callable(getattr(store, "register_buffer", None))
             and callable(getattr(store, "batch_put_from", None))
         )
+        self._supports_mr_multi_put = self._supports_mr_put and callable(
+            getattr(store, "batch_put_from_multi_buffers", None)
+        )
         self._supports_mr_get = (
             self._accepts_buffer_view
             and callable(getattr(store, "register_buffer", None))
             and callable(getattr(store, "batch_get_into", None))
         )
         self._mr_slabs: dict[int, _MRSlab] = {}
+        self._arena_slabs: list[_MRSlab] = []
+        self._external_mrs: dict[int, int] = {}
+        self._registered_ranges: tuple[tuple[int, int], ...] = ()
         self._mr_lock = threading.Lock()
         self._read_mr_slots: queue.Queue[int] = queue.Queue()
         for slot in _READ_MR_SLOTS:
@@ -227,6 +233,104 @@ class MooncakeAuxObjectStore:
                 f"objects from {keys[0]!r}: {code}"
             )
 
+    def _rebuild_registered_ranges_locked(self) -> None:
+        ranges: list[tuple[int, int]] = []
+        for s in self._mr_slabs.values():
+            if s.ptr and s.nbytes:
+                ranges.append((s.ptr, s.ptr + s.nbytes))
+        for s in self._arena_slabs:
+            if s.ptr and s.nbytes:
+                ranges.append((s.ptr, s.ptr + s.nbytes))
+        for ptr, sz in self._external_mrs.items():
+            if ptr and sz:
+                ranges.append((ptr, ptr + sz))
+        self._registered_ranges = tuple(ranges)
+
+    def is_mr_registered(self, arr: np.ndarray) -> bool:
+        """Return True iff `arr` is C-contiguous and fully backed by a memory
+        region already registered with Mooncake RDMA."""
+        if not arr.flags["C_CONTIGUOUS"]:
+            return False
+        nbytes = arr.nbytes
+        if nbytes == 0:
+            return True
+        ptr = int(arr.ctypes.data)
+        end = ptr + nbytes
+        return any(lo <= ptr and end <= hi for lo, hi in self._registered_ranges)
+
+    def register_mr_slab(
+        self, nbytes: int, *, pin_cuda: bool = False
+    ) -> tuple[np.ndarray, int] | None:
+        """Allocate and register a persistent RDMA MR arena slab owned by this
+        store (unregistered automatically in `close`)."""
+        if not (self._supports_mr_put or self._supports_mr_get):
+            return None
+        with self._mr_lock:
+            try:
+                slab = _MRSlab(nbytes, pin_cuda=pin_cuda)
+                rc = self._store.register_buffer(slab.ptr, slab.nbytes)
+                if rc != 0:
+                    slab.close()
+                    return None
+                self._arena_slabs.append(slab)
+                self._rebuild_registered_ranges_locked()
+                assert slab.arr is not None
+                return slab.arr, slab.ptr
+            except Exception as e:
+                logger.warning("Mooncake MR arena registration failed (%s).", e)
+                return None
+
+    def alloc_mr_array(
+        self,
+        shape: tuple[int, ...],
+        dtype: Any,
+        *,
+        pin_cuda: bool = False,
+    ) -> np.ndarray:
+        """Allocate a C-contiguous NumPy array backed by a registered RDMA MR
+        slab (transparently falling back to `np.empty` on non-MR stores)."""
+        dt = np.dtype(dtype)
+        count = math.prod(shape)
+        nbytes = count * dt.itemsize
+        slab_pair = self.register_mr_slab(max(nbytes, 64), pin_cuda=pin_cuda)
+        if slab_pair is None:
+            return np.empty(shape, dtype=dt)
+        return np.frombuffer(slab_pair[0], dtype=dt, count=count).reshape(shape)
+
+    def register_external_buffer(self, arr: np.ndarray) -> bool:
+        """Register a caller-owned C-contiguous NumPy array with Mooncake RDMA
+        for zero-copy direct `get_into_ranges` or scatter-gather writes."""
+        if not (self._supports_mr_put or self._supports_mr_get):
+            return False
+        if not arr.flags["C_CONTIGUOUS"] or arr.nbytes == 0:
+            return False
+        ptr = int(arr.ctypes.data)
+        nbytes = arr.nbytes
+        with self._mr_lock:
+            if ptr in self._external_mrs and self._external_mrs[ptr] >= nbytes:
+                return True
+            try:
+                rc = self._store.register_buffer(ptr, nbytes)
+                if rc != 0:
+                    return False
+                self._external_mrs[ptr] = nbytes
+                self._rebuild_registered_ranges_locked()
+                return True
+            except Exception:
+                return False
+
+    def unregister_external_buffer(self, arr: np.ndarray) -> None:
+        ptr = int(arr.ctypes.data)
+        with self._mr_lock:
+            if ptr not in self._external_mrs:
+                return
+            del self._external_mrs[ptr]
+            unreg = getattr(self._store, "unregister_buffer", None)
+            if callable(unreg):
+                with contextlib.suppress(Exception):
+                    unreg(ptr)
+            self._rebuild_registered_ranges_locked()
+
     def _acquire_mr_slab_obj(
         self, slot: int, min_bytes: int, *, pin_cuda: bool = False
     ) -> _MRSlab | None:
@@ -261,6 +365,7 @@ class MooncakeAuxObjectStore:
                     self._supports_mr_get = False
                     return None
                 self._mr_slabs[slot] = new_slab
+                self._rebuild_registered_ranges_locked()
                 return new_slab
             except Exception as e:
                 logger.warning(
@@ -386,6 +491,32 @@ class MooncakeAuxObjectStore:
                 self._read_slot_cap = (int(max_seen * 1.25) + 65535) & ~65535
         return views
 
+    def put_batch_from_mr_multi(
+        self,
+        keys: Sequence[str],
+        ptr_lists: Sequence[Sequence[int]],
+        size_lists: Sequence[Sequence[int]],
+    ) -> None:
+        """Zero-copy scatter-gather RDMA write from multiple pre-registered MR
+        buffers per key via `batch_put_from_multi_buffers`."""
+        codes = self._store.batch_put_from_multi_buffers(
+            list(keys),
+            [list(ps) for ps in ptr_lists],
+            [list(ss) for ss in size_lists],
+            self._replicate_config,
+        )
+        bad = [c for c in codes if c]
+        if bad:
+            error = (
+                BlockObjectStoreError
+                if any(c == _NO_AVAILABLE_HANDLE for c in bad)
+                else RuntimeError
+            )
+            raise error(
+                f"Mooncake failed to scatter-gather MR-write {len(keys)} "
+                f"auxiliary-output objects from {keys[0]!r}: {bad[0]}"
+            )
+
     def put_batch_from_mr(
         self, keys: Sequence[str], ptrs: Sequence[int], sizes: Sequence[int]
     ) -> None:
@@ -476,6 +607,15 @@ class MooncakeAuxObjectStore:
             for slab in self._mr_slabs.values():
                 slab.close(unreg)
             self._mr_slabs.clear()
+            for slab in self._arena_slabs:
+                slab.close(unreg)
+            self._arena_slabs.clear()
+            if callable(unreg):
+                for ptr in list(self._external_mrs):
+                    with contextlib.suppress(Exception):
+                        unreg(ptr)
+            self._external_mrs.clear()
+            self._registered_ranges = ()
         self._store.close()
 
 
@@ -1732,6 +1872,8 @@ class _PreparedBatch:
     keys: list[str]
     ptrs: list[int] | None = None
     sizes: list[int] | None = None
+    multi_ptrs: list[list[int]] | None = None
+    multi_sizes: list[list[int]] | None = None
     values: list[Any] | None = None
 
 
@@ -1830,6 +1972,7 @@ class AuxObjectWriter:
         # When the store supports pre-registered RDMA MR puts, overlap Stage 1
         # (serialization into Ping-Pong MR slots) with Stage 2 (RDMA send).
         self._use_mr_pipeline = bool(getattr(store, "_supports_mr_put", False))
+        self._use_mr_multi_put = bool(getattr(store, "_supports_mr_multi_put", False))
         self._free_mr_slots: queue.Queue[int] | None = None
         self._send_queue: (
             queue.Queue[_PreparedBatch | dict[str, bytes] | None] | None
@@ -2003,6 +2146,67 @@ class AuxObjectWriter:
             return _PreparedBatch(batch, None, [], ptrs=[], sizes=[])
         keys = [key for key, _, _ in objects]
         if slot is not None:
+            # Zero-Host-Memcpy Hardware Scatter-Gather path: when all arrays
+            # already reside in registered RDMA MR memory (e.g., MR-backed
+            # _HostArrayPool Arena or store.alloc_mr_array), only write tiny
+            # Safetensors JSON headers into `slot` and scatter-gather payloads
+            # straight from their MR addresses via batch_put_from_multi_buffers.
+            is_reg = (
+                getattr(self._store, "is_mr_registered", None)
+                if self._use_mr_multi_put
+                else None
+            )
+            if callable(is_reg) and all(
+                a.dtype == a.dtype.newbyteorder("<") and is_reg(a)
+                for _, fields, _ in objects
+                for a in fields.values()
+            ):
+                plans = self._map_objects(
+                    objects,
+                    lambda i: _prepare_safetensors(
+                        objects[i][1], objects[i][2], checksum_algo=algo
+                    ),
+                )
+                if all(not isinstance(p, bytes) for p in plans):
+                    hdr_offsets: list[int] = []
+                    hdr_cursor = 0
+                    for p in plans:
+                        assert not isinstance(p, bytes)
+                        hdr_offsets.append(hdr_cursor)
+                        hdr_cursor = (hdr_cursor + 8 + len(p[0]) + 7) & ~7
+                    hdr_slab = self._store.acquire_mr_slab(  # type: ignore[attr-defined]
+                        slot, max(hdr_cursor, 64)
+                    )
+                    if hdr_slab is not None:
+                        slab_arr, slab_ptr = hdr_slab
+                        multi_ptrs: list[list[int]] = []
+                        multi_sizes: list[list[int]] = []
+                        for p, off in zip(plans, hdr_offsets, strict=True):
+                            assert not isinstance(p, bytes)
+                            hdr_bytes, _tot, arrs = p
+                            plen = 8 + len(hdr_bytes)
+                            slab_arr[off : off + 8] = np.frombuffer(
+                                len(hdr_bytes).to_bytes(8, "little"), dtype=np.uint8
+                            )
+                            slab_arr[off + 8 : off + plen] = np.frombuffer(
+                                hdr_bytes, dtype=np.uint8
+                            )
+                            p_list = [slab_ptr + off]
+                            s_list = [plen]
+                            for a in arrs:
+                                if a.nbytes:
+                                    p_list.append(int(a.ctypes.data))
+                                    s_list.append(a.nbytes)
+                            multi_ptrs.append(p_list)
+                            multi_sizes.append(s_list)
+                        batch.release_after_send = True
+                        return _PreparedBatch(
+                            batch,
+                            slot,
+                            keys,
+                            multi_ptrs=multi_ptrs,
+                            multi_sizes=multi_sizes,
+                        )
             offsets: list[int] = []
             caps: list[int] = []
             cursor = 0
@@ -2067,6 +2271,15 @@ class AuxObjectWriter:
         try:
             if not prepared.keys:
                 error = None
+            elif prepared.multi_ptrs is not None and prepared.multi_sizes is not None:
+                mptrs, msizes = prepared.multi_ptrs, prepared.multi_sizes
+                error = self._send_with_retry(
+                    prepared.keys,
+                    batch.deadline,
+                    lambda: self._store.put_batch_from_mr_multi(  # type: ignore[attr-defined]
+                        prepared.keys, mptrs, msizes
+                    ),
+                )
             elif prepared.ptrs is not None and prepared.sizes is not None:
                 ptrs, sizes = prepared.ptrs, prepared.sizes
                 error = self._send_with_retry(
