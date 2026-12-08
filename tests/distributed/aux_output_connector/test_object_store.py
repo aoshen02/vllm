@@ -1826,3 +1826,120 @@ def test_mr_arena_scatter_gather_write_and_prealloc_read():
     pool.clear()
     writer.close()
     assert not native.registered
+
+
+def test_aux_output_metrics_counters():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        get_aux_output_metrics,
+        read_aux_hidden_states,
+        reset_aux_output_metrics,
+    )
+
+    reset_aux_output_metrics()
+    init = get_aux_output_metrics()
+    assert init == {
+        "aux_write_bytes": 0,
+        "aux_dedup_hit_ratio": 0.0,
+        "aux_mr_slab_bytes": 0,
+        "aux_cp_read_amp": 1.0,
+        "aux_dropped_count": 0,
+    }
+
+    class _DedupAndDropStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_writes = False
+
+        def batch_is_exist(self, keys):
+            return [k in self.objects for k in keys]
+
+        def put_batch(self, keys, values):
+            if self.fail_writes and not all(k.endswith(".dropped") for k in keys):
+                raise RuntimeError("disk full")
+            super().put_batch(keys, values)
+
+    store = _DedupAndDropStore()
+    writer = AuxObjectWriter(store, timeout_s=2.0, dedup_existing=True)
+    hs = np.arange(16 * 4, dtype=np.int16).reshape(16, 4)
+    tids = np.arange(16, dtype=np.int32)
+    objs = [
+        (
+            f"job/g/b{i}",
+            {
+                "hidden_states": hs[i * 4 : (i + 1) * 4],
+                "token_ids": tids[i * 4 : (i + 1) * 4],
+            },
+            {"start": str(i * 4), "hidden_states_dtype": "bfloat16"},
+        )
+        for i in range(4)
+    ]
+    writer.put(objs)
+    wait_for_writer(writer)
+    m1 = get_aux_output_metrics()
+    assert m1["aux_write_bytes"] > 0
+    assert m1["aux_dedup_hit_ratio"] == 0.0
+
+    # Re-putting 2 existing + 2 new keys -> dedup checked=8, hits=2 -> ratio=0.25
+    objs2 = objs[:2] + [
+        (
+            f"job/g/b{i}",
+            {"hidden_states": hs[:4], "token_ids": tids[:4]},
+            {"start": "0", "hidden_states_dtype": "bfloat16"},
+        )
+        for i in (4, 5)
+    ]
+    writer.put(objs2)
+    wait_for_writer(writer)
+    m2 = get_aux_output_metrics()
+    assert m2["aux_dedup_hit_ratio"] == pytest.approx(0.25)
+
+    # Trigger drop counter
+    store.fail_writes = True
+    writer.put(
+        [
+            (
+                "job/g/drop0",
+                {"hidden_states": hs[:4], "token_ids": tids[:4]},
+                {"start": "0", "hidden_states_dtype": "bfloat16"},
+            )
+        ]
+    )
+    wait_for_writer(writer)
+    assert get_aux_output_metrics()["aux_dropped_count"] == 1
+
+    # CP read amp: aligned CP=2 slice fetches 8 tokens for 8 requested (1.0),
+    # while unaligned slice [2, 6) fetches 8 tokens for 4 requested (2.0).
+    spans = [(f"job/g/b{i}", i * 4, (i + 1) * 4) for i in range(4)]
+    read_aux_hidden_states(
+        store, spans, token_ranges=cp_token_ranges(16, 0, 2, zigzag=True)
+    )
+    assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(1.0)
+    reset_aux_output_metrics()
+    read_aux_hidden_states(store, spans, token_ranges=[(2, 6)])
+    assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(2.0)
+
+    # MR slab bytes tracks live allocation and returns to 0 on close().
+    class _StubMRNative:
+        def register_buffer(self, ptr: int, size: int) -> int:
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            return 0
+
+        def batch_put_from(self, keys, ptrs, sizes, cfg):
+            return 0
+
+        def close(self) -> None:
+            pass
+
+    reset_aux_output_metrics()
+    mr_store = MooncakeAuxObjectStore(_StubMRNative(), replicate_config=object())
+    mr_store._accepts_buffer_view = True
+    mr_store._supports_mr_put = True
+    slab = mr_store.register_mr_slab(1024 * 1024)
+    assert slab is not None
+    assert get_aux_output_metrics()["aux_mr_slab_bytes"] >= 64 * 1024 * 1024
+    mr_store.close()
+    assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
+    writer.close()

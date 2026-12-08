@@ -487,9 +487,9 @@ class AuxOutputWorkerConnector(ABC):
         vllm_config: VllmConfig,
         model: torch.nn.Module,
     ) -> None:
-        aux_cfg = vllm_config.aux_output_config
+        aux_cfg = getattr(vllm_config, "aux_output_config", None)
         capturer: RoutedExpertsCapturer | None = None
-        if getattr(aux_cfg, "enable_return_routed_experts", True):
+        if aux_cfg is None or getattr(aux_cfg, "enable_return_routed_experts", True):
             max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             capturer = RoutedExpertsCapturer(
                 max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config

@@ -33,6 +33,101 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 logger = init_logger(__name__)
 
 
+class AuxOutputMetrics:
+    """Lightweight, thread-safe observability counters for AuxOutput I/O.
+
+    Tracks:
+      - `aux_write_bytes`: cumulative payload bytes successfully written.
+      - `aux_dedup_hit_ratio`: cross-replica `batch_is_exist` hit rate.
+      - `aux_mr_slab_bytes`: live registered RDMA Memory Region bytes.
+      - `aux_cp_read_amp`: fetched-tokens / requested-tokens read amplification.
+      - `aux_dropped_count`: cumulative objects marked `.dropped`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.write_bytes: int = 0
+        self.dedup_checked: int = 0
+        self.dedup_hits: int = 0
+        self.mr_slab_bytes: int = 0
+        self.cp_fetched_tokens: int = 0
+        self.cp_requested_tokens: int = 0
+        self.dropped_count: int = 0
+
+    def record_write(self, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        with self._lock:
+            self.write_bytes += nbytes
+
+    def record_dedup(self, checked: int, hits: int) -> None:
+        if checked <= 0:
+            return
+        with self._lock:
+            self.dedup_checked += checked
+            self.dedup_hits += hits
+
+    def record_mr_slab_delta(self, delta_bytes: int) -> None:
+        if delta_bytes == 0:
+            return
+        with self._lock:
+            self.mr_slab_bytes = max(0, self.mr_slab_bytes + delta_bytes)
+
+    def record_cp_read(self, fetched_tokens: int, requested_tokens: int) -> None:
+        if requested_tokens <= 0:
+            return
+        with self._lock:
+            self.cp_fetched_tokens += fetched_tokens
+            self.cp_requested_tokens += requested_tokens
+
+    def record_dropped(self, count: int) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.dropped_count += count
+
+    def snapshot(self) -> dict[str, int | float]:
+        with self._lock:
+            dedup_ratio = (
+                self.dedup_hits / self.dedup_checked if self.dedup_checked else 0.0
+            )
+            cp_amp = (
+                self.cp_fetched_tokens / self.cp_requested_tokens
+                if self.cp_requested_tokens
+                else 1.0
+            )
+            return {
+                "aux_write_bytes": self.write_bytes,
+                "aux_dedup_hit_ratio": dedup_ratio,
+                "aux_mr_slab_bytes": self.mr_slab_bytes,
+                "aux_cp_read_amp": cp_amp,
+                "aux_dropped_count": self.dropped_count,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self.write_bytes = 0
+            self.dedup_checked = 0
+            self.dedup_hits = 0
+            self.mr_slab_bytes = 0
+            self.cp_fetched_tokens = 0
+            self.cp_requested_tokens = 0
+            self.dropped_count = 0
+
+
+_AUX_METRICS = AuxOutputMetrics()
+
+
+def get_aux_output_metrics() -> dict[str, int | float]:
+    """Return a snapshot of process-wide AuxOutput observability counters."""
+    return _AUX_METRICS.snapshot()
+
+
+def reset_aux_output_metrics() -> None:
+    """Reset process-wide AuxOutput observability counters (for tests/steps)."""
+    _AUX_METRICS.reset()
+
+
 class AuxObjectStore(Protocol):
     """A store of immutable objects that outlive the processes writing and
     reading them. Keys are opaque strings. Writing a key that exists succeeds
@@ -170,6 +265,7 @@ class MooncakeAuxObjectStore:
         self._arena_slabs: list[_MRSlab] = []
         self._external_mrs: dict[int, int] = {}
         self._registered_ranges: tuple[tuple[int, int], ...] = ()
+        self._tracked_mr_bytes: int = 0
         self._mr_lock = threading.Lock()
         self._read_mr_slots: queue.Queue[int] = queue.Queue()
         for slot in _READ_MR_SLOTS:
@@ -245,6 +341,10 @@ class MooncakeAuxObjectStore:
             if ptr and sz:
                 ranges.append((ptr, ptr + sz))
         self._registered_ranges = tuple(ranges)
+        total_bytes = sum(hi - lo for lo, hi in ranges)
+        if total_bytes != self._tracked_mr_bytes:
+            _AUX_METRICS.record_mr_slab_delta(total_bytes - self._tracked_mr_bytes)
+            self._tracked_mr_bytes = total_bytes
 
     def is_mr_registered(self, arr: np.ndarray) -> bool:
         """Return True iff `arr` is C-contiguous and fully backed by a memory
@@ -615,7 +715,7 @@ class MooncakeAuxObjectStore:
                     with contextlib.suppress(Exception):
                         unreg(ptr)
             self._external_mrs.clear()
-            self._registered_ranges = ()
+            self._rebuild_registered_ranges_locked()
         self._store.close()
 
 
@@ -1322,6 +1422,7 @@ def read_aux_hidden_states_batch(
         ready_q.put(None)
 
     pool = _get_read_pool()
+    fetched_tokens_by_key: dict[str, int] = {}
     ft = threading.Thread(target=_fetcher, daemon=True, name="vllm-aux-mr-reader")
     ft.start()
     try:
@@ -1354,6 +1455,7 @@ def read_aux_hidden_states_batch(
                             f"auxiliary-output object {k!r} holds {len(hs_arr)} rows "
                             f"of 'hidden_states' for {len(tid_arr)} token ids"
                         )
+                    fetched_tokens_by_key[k] = len(tid_arr)
                     first = int(metadata["start"])
                     last = first + len(tid_arr)
                     for seq_idx, dst_off, start, end in key_targets[k]:
@@ -1394,6 +1496,9 @@ def read_aux_hidden_states_batch(
         raise
     finally:
         ft.join()
+    _AUX_METRICS.record_cp_read(
+        sum(fetched_tokens_by_key.values()), sum(seq_total_rows)
+    )
 
     out_list: list[tuple[torch.Tensor, np.ndarray, np.ndarray]] = []
     for i in range(len(spans_list)):
@@ -1565,6 +1670,9 @@ def _read_aux_spans_with_metadata(
             row_slices.append(fields[field][start - first : end - first])
             tid_slices.append(fields["token_ids"][start - first : end - first])
             pos_ranges.append((start, end))
+        fetched_tokens = sum(len(f["token_ids"]) for f, _ in loaded.values())
+        requested_tokens = sum(e - s for s, e in pos_ranges)
+        _AUX_METRICS.record_cp_read(fetched_tokens, requested_tokens)
         if not row_slices:
             return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
         if len(row_slices) == 1:
@@ -2090,7 +2198,9 @@ class AuxObjectWriter:
             flags = self._store.batch_is_exist(check_keys)  # type: ignore[attr-defined]
         except Exception:
             return set()
-        return {k for k, exists in zip(check_keys, flags, strict=True) if exists}
+        hits = {k for k, exists in zip(check_keys, flags, strict=True) if exists}
+        _AUX_METRICS.record_dedup(len(check_keys), len(hits))
+        return hits
 
     def _prepare_batch(self, batch: _Batch, slot: int | None) -> _PreparedBatch:
         algo = self._checksum_algo
@@ -2268,6 +2378,7 @@ class AuxObjectWriter:
         batch = prepared.batch
         self._clear_markers(batch.objects)
         error: str | None = None
+        written_bytes = 0
         try:
             if not prepared.keys:
                 error = None
@@ -2280,6 +2391,8 @@ class AuxObjectWriter:
                         prepared.keys, mptrs, msizes
                     ),
                 )
+                if error is None:
+                    written_bytes = sum(sum(sl) for sl in msizes)
             elif prepared.ptrs is not None and prepared.sizes is not None:
                 ptrs, sizes = prepared.ptrs, prepared.sizes
                 error = self._send_with_retry(
@@ -2289,6 +2402,8 @@ class AuxObjectWriter:
                         prepared.keys, ptrs, sizes
                     ),
                 )
+                if error is None:
+                    written_bytes = sum(sizes)
             else:
                 assert prepared.values is not None
                 vals = prepared.values
@@ -2297,9 +2412,13 @@ class AuxObjectWriter:
                     batch.deadline,
                     lambda: self._store.put_batch(prepared.keys, vals),
                 )
+                if error is None:
+                    written_bytes = sum(len(v) for v in vals)
         except Exception as e:
             error = f"the object store failed the write: {e!r}"
         finally:
+            if written_bytes:
+                _AUX_METRICS.record_write(written_bytes)
             if prepared.slot is not None and self._free_mr_slots is not None:
                 self._free_mr_slots.put(prepared.slot)
             if batch.release_after_send and batch.on_done is not None:
@@ -2465,6 +2584,7 @@ class AuxObjectWriter:
         for key, *_ in objects:
             self._markers.setdefault(_drop_marker(key), text)
             self._dropped.append(key)
+        _AUX_METRICS.record_dropped(len(objects))
 
     def take_dropped(self) -> list[str]:
         """The keys of the objects dropped since the last call."""
