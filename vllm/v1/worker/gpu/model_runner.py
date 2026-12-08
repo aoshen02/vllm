@@ -44,6 +44,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
+    add_pp_routes_buffer,
     get_aux_output_connector,
 )
 from vllm.distributed.parallel_state import (
@@ -596,6 +597,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.max_num_tokens,
                 self.model_config.mrope_num_dims,
             )
+            if self.vllm_config.aux_output_config.enable_return_routed_experts:
+                add_pp_routes_buffer(
+                    self.intermediate_tensors,
+                    self.vllm_config,
+                    self.max_num_tokens,
+                    self.device,
+                )
 
         get_offloader().post_init()
 
@@ -2159,6 +2167,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch,
                 )
             )
+            if not dummy_run and self.aux_output_connector is not None:
+                self.aux_output_connector.receive_pp_routes(
+                    intermediate_tensors, input_batch.num_tokens
+                )
             del intermediate_tensors
 
         # Update the EPLB meta.
@@ -2275,6 +2287,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
+            if self.aux_output_connector is not None:
+                output_intermediate_tensors = self.aux_output_connector.send_pp_routes(
+                    output_intermediate_tensors
+                )
             return self.pp_handler.send_positions(
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]

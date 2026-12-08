@@ -102,7 +102,6 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
             {"adaptive_verification": True},
             "adaptive speculative verification",
         ),
-        ({"pp": 2}, "pipeline parallelism"),
         ({"pcp": 2}, "prefill context parallelism"),
         ({"dcp": 2, "pcp": 2}, "prefill context parallelism"),
     ],
@@ -119,9 +118,10 @@ def test_aux_output_config_allows_decode_context_parallelism(dcp):
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"sliding_window": 4096}, {"attention_chunk_size": 4096}],
+    [{"sliding_window": 4096}, {"attention_chunk_size": 4096}, {"pp": 2}],
+    ids=["sliding-window", "chunked-attention", "pipeline-parallel"],
 )
-def test_aux_output_config_defers_attention_layout_to_kv_config(kwargs):
+def test_aux_output_config_accepts(kwargs):
     VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
 
 

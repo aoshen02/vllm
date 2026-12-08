@@ -119,19 +119,21 @@ class NcclTransport(PPTransport):
         self,
         pp_group: "GroupCoordinator",
         recv_specs: dict[str, IntermediateTensorSpec],
+        extra_no_all_gather: frozenset[str] = frozenset(),
     ):
         # Every stage's intermediate tensors, as its model declares them.
         specs: list[dict[str, IntermediateTensorSpec]] = [{}] * pp_group.world_size
         torch.distributed.all_gather_object(specs, recv_specs, group=pp_group.cpu_group)
         rank = pp_group.rank_in_group
         self.send_specs = {} if pp_group.is_last_rank else specs[rank + 1]
+        self.extra_no_all_gather = extra_no_all_gather
         # Sequence-parallel tensors go between matching TP ranks whole.
         self.send_all_gather = {
             k: False for k, s in self.send_specs.items() if s.sequence_parallel
-        }
+        } | {k: False for k in extra_no_all_gather}
         self.recv_all_gather = {
             k: False for k, s in specs[rank].items() if s.sequence_parallel
-        }
+        } | {k: False for k in extra_no_all_gather}
         # Device handles of the last send; the GroupCoordinator reaps its
         # metadata handle.
         self.send_work: list[Handle] = []
@@ -144,7 +146,12 @@ class NcclTransport(PPTransport):
     def send(self, tensors: dict, pp_group: "GroupCoordinator") -> None:
         from vllm.distributed.parallel_state import get_tp_group
 
-        check_intermediate_tensors(tensors, self.send_specs)
+        checked = (
+            {k: v for k, v in tensors.items() if k not in self.extra_no_all_gather}
+            if self.extra_no_all_gather
+            else tensors
+        )
+        check_intermediate_tensors(checked, self.send_specs)
         handles = pp_group.isend_tensor_dict(
             tensors,
             all_gather_group=get_tp_group(),
@@ -236,6 +243,14 @@ def create_pp_transport(
     specs = intermediate_tensor_specs(
         persistent, getattr(pp_handler, "sequence_parallel", frozenset())
     )
+    extra_no_all_gather: frozenset[str] = frozenset()
+    if vllm_config.aux_output_config.enable_return_routed_experts:
+        from vllm.distributed.aux_output_connector.worker import (
+            PP_ROUTED_EXPERTS_KEY,
+        )
+
+        extra_no_all_gather = frozenset({PP_ROUTED_EXPERTS_KEY})
+        return NcclTransport(pp_group, specs, extra_no_all_gather=extra_no_all_gather)
     mode = envs.VLLM_PP_TRANSPORT
     if mode == "nccl":
         return NcclTransport(pp_group, specs)

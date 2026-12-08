@@ -1345,11 +1345,6 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "adaptive speculative verification."
             )
-        if self.parallel_config.pipeline_parallel_size > 1:
-            raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "pipeline parallelism (PP > 1)."
-            )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
         # PCP shards the tokens themselves, which the capturer cannot restore.
