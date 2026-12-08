@@ -1526,3 +1526,169 @@ def test_read_aux_hidden_states_batch_pipelined_mr_get_into_and_oversized_fallba
     assert store._read_slot_cap > 32
     writer.close()
     assert not native.registered
+
+
+def test_cp_token_ranges_and_slice_aux_spans():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        slice_aux_spans,
+    )
+
+    assert cp_token_ranges(32, 0, 1, zigzag=True) == [(0, 32)]
+    assert cp_token_ranges(32, 0, 4, zigzag=True) == [(0, 4), (28, 32)]
+    assert cp_token_ranges(32, 1, 4, zigzag=True) == [(4, 8), (24, 28)]
+    assert cp_token_ranges(32, 3, 4, zigzag=True) == [(12, 16), (16, 20)]
+    assert cp_token_ranges(32, 2, 4, zigzag=False) == [(16, 24)]
+
+    with pytest.raises(ValueError, match="Invalid CP"):
+        cp_token_ranges(32, 4, 4)
+    with pytest.raises(ValueError, match="divisible"):
+        cp_token_ranges(30, 0, 4, zigzag=True)
+
+    spans = [(f"k{i}", i * 8, (i + 1) * 8) for i in range(4)]
+    # Zigzag CP=4 rank 0: [0, 4) and [28, 32) -> only k0 and k3 fetched!
+    sliced = slice_aux_spans(spans, [(0, 4), (28, 32)])
+    assert sliced == [("k0", 0, 4), ("k3", 28, 32)]
+    # Boundary-straddling range [6, 18) -> k0[6,8), k1[8,16), k2[16,18)
+    assert slice_aux_spans(spans, [(6, 18)]) == [
+        ("k0", 6, 8),
+        ("k1", 8, 16),
+        ("k2", 16, 18),
+    ]
+    with pytest.raises(ValueError, match="non-overlapping"):
+        slice_aux_spans(spans, [(0, 10), (8, 16)])
+
+
+def test_read_aux_hidden_states_cp_on_demand_fetches_only_needed_keys():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        read_aux_hidden_states,
+        read_aux_hidden_states_batch,
+    )
+
+    class _TrackingStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fetched_keys: list[str] = []
+
+        def get(self, key: str) -> bytes | None:
+            self.fetched_keys.append(key)
+            return super().get(key)
+
+        def get_batch(self, keys):
+            self.fetched_keys.extend(keys)
+            return [super(self.__class__, self).get(k) for k in keys]
+
+    store = _TrackingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    seq_len, obs, hidden = 32, 4, 8
+    rng = np.random.default_rng(123)
+    hs = rng.integers(-1000, 1000, size=(seq_len, hidden), dtype=np.int16)
+    tids = np.arange(seq_len, dtype=np.int32)
+    spans = []
+    batch = []
+    for i in range(seq_len // obs):
+        st, en = i * obs, (i + 1) * obs
+        k = f"job/g/b{i}"
+        batch.append(
+            (
+                k,
+                {"hidden_states": hs[st:en], "token_ids": tids[st:en]},
+                {"start": str(st), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((k, st, en))
+    writer.put(batch)
+    wait_for_writer(writer)
+    writer.close()
+
+    # CP=4 Zigzag rank 0 needs [0, 4) and [28, 32) -> strictly 2/8 objects fetched!
+    ranges = cp_token_ranges(seq_len, 0, 4, zigzag=True)
+    got_hs, got_tids, got_pos = read_aux_hidden_states(
+        store, spans, token_ranges=ranges
+    )
+    assert set(store.fetched_keys) == {"job/g/b0", "job/g/b7"}
+    exp_hs = np.concatenate([hs[0:4], hs[28:32]], axis=0)
+    exp_tids = np.concatenate([tids[0:4], tids[28:32]])
+    exp_pos = np.array([0, 1, 2, 3, 28, 29, 30, 31], dtype=np.int64)
+    np.testing.assert_array_equal(got_hs.view(torch.int16).numpy(), exp_hs)
+    np.testing.assert_array_equal(got_tids, exp_tids)
+    np.testing.assert_array_equal(got_pos, exp_pos)
+    verify_aux_rows(exp_tids, exp_pos, got_tids, got_pos)
+
+    # Batch API with token_ranges_list
+    store.fetched_keys.clear()
+    batch_res = read_aux_hidden_states_batch(store, [spans], token_ranges_list=[ranges])
+    assert set(store.fetched_keys) == {"job/g/b0", "job/g/b7"}
+    np.testing.assert_array_equal(batch_res[0][0].view(torch.int16).numpy(), exp_hs)
+
+    # Original span gap validation is still enforced even when token_ranges is passed
+    with pytest.raises(ValueError, match="starts at 8, not at"):
+        read_aux_hidden_states(store, [spans[0], spans[2]], token_ranges=[(0, 4)])
+
+
+def test_writer_dedup_existing_skips_content_keys_and_keeps_tail_keys():
+    class _ExistAwareStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exist_calls: list[list[str]] = []
+            self.put_keys: list[str] = []
+            self.inject_error_code = False
+
+        def batch_is_exist(self, keys):
+            self.exist_calls.append(list(keys))
+            if self.inject_error_code:
+                # Negative error code must NOT be misread as True!
+                return [False for _ in keys]
+            return [k in self.objects for k in keys]
+
+        def put_batch(self, keys, values):
+            self.put_keys.extend(keys)
+            super().put_batch(keys, values)
+
+    store = _ExistAwareStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0, dedup_existing=True)
+    arr = np.arange(8, dtype=np.int32)
+    # First write: k1 and tail-1 are fresh -> both written, tail-1 not queried in exist
+    writer.put(
+        [
+            ("job/g/blk-1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/tail-abc", {"token_ids": arr}, {"start": "8"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert store.exist_calls == [["job/g/blk-1"]]
+    assert store.put_keys == ["job/g/blk-1", "job/g/tail-abc"]
+
+    # Second write: blk-1 & mm-1 (if pre-existing) skipped; blk-2 written
+    store.objects["job/g/mm-hash1"] = store.objects["job/g/blk-1"]
+    store.put_keys.clear()
+    writer.put(
+        [
+            ("job/g/blk-1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/mm-hash1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/blk-2", {"token_ids": arr}, {"start": "8"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert store.put_keys == ["job/g/blk-2"]
+
+    # All-existing batch: 0 put_batch calls, on_done still fires
+    store.put_keys.clear()
+    done_flag = []
+    writer.put(
+        [("job/g/blk-1", {"token_ids": arr}, {"start": "0"})],
+        on_done=lambda: done_flag.append(True),
+    )
+    wait_for_writer(writer)
+    assert store.put_keys == []
+    assert done_flag == [True]
+    writer.close()
+
+    # MooncakeAuxObjectStore.batch_is_exist treats negative error codes as False
+    class _RawNegativeExist:
+        def batch_is_exist(self, keys):
+            return [1, 0, -1, -200]
+
+    mc_store = MooncakeAuxObjectStore(_RawNegativeExist(), replicate_config=object())
+    assert mc_store.batch_is_exist(["a", "b", "c", "d"]) == [True, False, False, False]
