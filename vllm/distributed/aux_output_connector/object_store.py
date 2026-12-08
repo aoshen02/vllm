@@ -301,15 +301,59 @@ def read_aux_spans(
     of `field`, the token ids they were computed for, and their positions, for
     `verify_aux_rows`. Waits up to `timeout_s` in total for objects that are
     still being written."""
+    rows, token_ids, positions, _ = _read_aux_spans_with_metadata(
+        store, spans, field=field, timeout_s=timeout_s
+    )
+    return rows, token_ids, positions
+
+
+def read_aux_hidden_states(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    timeout_s: float = 600.0,
+) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
+    """Read `"hidden_states"` spans as a CPU `torch.Tensor` with its original
+    dtype restored (`bfloat16` rows travel as `int16` bit patterns), plus the
+    bound `token_ids` and `positions` for `verify_aux_rows`."""
+    import torch
+
+    rows, token_ids, positions, metadata = _read_aux_spans_with_metadata(
+        store, spans, field="hidden_states", timeout_s=timeout_s
+    )
+    if rows.size == 0:
+        return torch.empty(0), token_ids, positions
+    tensor = torch.from_numpy(np.ascontiguousarray(rows))
+    dtype_name = metadata.get("hidden_states_dtype")
+    if dtype_name == "bfloat16" or (dtype_name is None and rows.dtype == np.int16):
+        tensor = tensor.view(torch.bfloat16)
+    elif dtype_name is not None:
+        target = getattr(torch, dtype_name, None)
+        if isinstance(target, torch.dtype) and tensor.dtype != target:
+            tensor = tensor.view(target)
+    return tensor, token_ids, positions
+
+
+def _read_aux_spans_with_metadata(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    *,
+    field: str,
+    timeout_s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
     deadline = time.monotonic() + timeout_s
     rows, token_ids, positions = [], [], []
+    loaded: dict[str, tuple[dict[str, np.ndarray], dict[str, str]]] = {}
+    last_metadata: dict[str, str] = {}
     for index, (key, start, end) in enumerate(spans):
         if index and start != spans[index - 1][2]:
             raise ValueError(
                 f"auxiliary-output span {key!r} starts at {start}, not at the "
                 f"end of the span before it, {spans[index - 1][2]}"
             )
-        fields, metadata = _load(key, _get(store, key, deadline, timeout_s))
+        if (cached := loaded.get(key)) is None:
+            cached = _load(key, _get(store, key, deadline, timeout_s))
+            loaded[key] = cached
+        fields, metadata = cached
         if (
             "crc32" not in metadata
             or "start" not in metadata
@@ -330,12 +374,18 @@ def read_aux_spans(
                 f"positions [{start}, {end}) are not in auxiliary-output object "
                 f"{key!r}, which holds [{first}, {last})"
             )
+        last_metadata = metadata
         rows.append(fields[field][start - first : end - first])
         token_ids.append(fields["token_ids"][start - first : end - first])
         positions.append(np.arange(start, end, dtype=np.int64))
     if not rows:
-        return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64)
-    return np.concatenate(rows), np.concatenate(token_ids), np.concatenate(positions)
+        return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
+    return (
+        np.concatenate(rows),
+        np.concatenate(token_ids),
+        np.concatenate(positions),
+        last_metadata,
+    )
 
 
 def verify_aux_rows(
