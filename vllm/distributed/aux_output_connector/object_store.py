@@ -880,6 +880,88 @@ def _drop_marker(key: str) -> str:
     return f"{key}.dropped"
 
 
+_MM_EMBEDS_FIELD = "mm_embeds."
+_MM_RAW_DTYPES = {1: "uint8", 2: "int16", 4: "int32", 8: "int64"}
+
+
+def is_mm_embeds_key(key: str) -> bool:
+    """Whether `key`, from an `aux_objects` listing, names an encoder output
+    rather than per-token hidden-state or routed-experts rows."""
+    return key.rpartition("/")[2].startswith("mm-")
+
+
+def mm_embeds_fields(embeds: torch.Tensor) -> dict[str, np.ndarray]:
+    """The fields of an encoder-output object: the bits of `embeds` under
+    `mm_embeds.<torch dtype>`, as NumPy has no bfloat16."""
+    raw = getattr(torch, _MM_RAW_DTYPES[embeds.element_size()])
+    name = _MM_EMBEDS_FIELD + str(embeds.dtype).removeprefix("torch.")
+    return {name: embeds.contiguous().view(raw).numpy()}
+
+
+def _decode_mm_embeds(
+    key: str, raw: bytes | memoryview, *, copy: bool = False
+) -> torch.Tensor:
+    fields, metadata = _load(key, raw)  # type: ignore[arg-type]
+    mm_items = [
+        (name, bits)
+        for name, bits in fields.items()
+        if name.startswith(_MM_EMBEDS_FIELD)
+    ]
+    if len(mm_items) != 1:
+        raise AuxObjectCorrupted(
+            f"encoder-output object {key!r} has {len(mm_items)} mm_embeds fields"
+        )
+    name, bits = mm_items[0]
+    dtype = getattr(torch, name.removeprefix(_MM_EMBEDS_FIELD))
+    # Copy if read-only (avoids warning) or backed by a reusable MR slab.
+    writable = bits.copy() if (copy or not bits.flags.writeable) else bits
+    return torch.from_numpy(writable).view(dtype)
+
+
+def read_aux_mm_embeds(
+    store: AuxObjectStore, key: str, timeout_s: float = 600.0
+) -> torch.Tensor:
+    """Read one encoder-output object written under `key`."""
+    raw = _get(store, key, time.monotonic() + timeout_s, timeout_s)
+    return _decode_mm_embeds(key, raw)
+
+
+def read_aux_mm_embeds_batch(
+    store: AuxObjectStore,
+    keys: Sequence[str],
+    timeout_s: float = 600.0,
+) -> list[torch.Tensor]:
+    """Read multiple encoder-output objects using double-buffered RDMA
+    `batch_get_into` and parallel safetensors decode + checksum verification."""
+    key_list = list(keys)
+    if not key_list:
+        return []
+    deadline = time.monotonic() + timeout_s
+    unique = list(dict.fromkeys(key_list))
+    use_mr = bool(getattr(store, "_supports_mr_get", False)) and len(unique) >= 4
+    chunks = (
+        _iter_mr_chunks(store, unique, deadline, timeout_s)
+        if use_mr
+        else iter(((unique, _get_batch(store, unique, deadline, timeout_s)),))
+    )
+    decoded: dict[str, torch.Tensor] = {}
+    for ck, rm in chunks:
+        if use_mr or (
+            len(ck) >= _PARALLEL_OBJECT_MIN_COUNT
+            and sum(len(rm[k]) for k in ck) >= _PARALLEL_READ_MIN_BYTES
+        ):
+            tens = list(
+                _get_read_pool().map(
+                    lambda k, rm=rm: _decode_mm_embeds(k, rm[k], copy=use_mr), ck
+                )
+            )
+            decoded.update(zip(ck, tens, strict=True))
+        else:
+            for k in ck:
+                decoded[k] = _decode_mm_embeds(k, rm[k], copy=use_mr)
+    return [decoded[k] for k in key_list]
+
+
 def _is_private_tail_key(key: str) -> bool:
     """Whether `key` is a request-private `tail-<uuid>` object never indexed in
     the prefix cache (safe to delete as soon as its owner sample is released)."""
