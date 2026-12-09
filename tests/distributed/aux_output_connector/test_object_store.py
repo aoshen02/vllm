@@ -1147,3 +1147,671 @@ def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
     assert rows.shape == (32, 32)
     np.testing.assert_array_equal(tids, np.arange(32, dtype=np.int32))
     np.testing.assert_array_equal(pos, np.arange(32, dtype=np.int64))
+
+
+class _FakeBufferHandle:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.size = len(data)
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(self._data)
+
+
+class _FakeMooncakeNative:
+    """Reusable fake native Mooncake client covering MR put/multi-put/get_into."""
+
+    def __init__(
+        self,
+        *,
+        fail_register: bool = False,
+        events: list[str] | None = None,
+    ) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.registered: dict[int, int] = {}
+        self.unregistered: list[int] = []
+        self.fail_register = fail_register
+        self.events = events
+        self.mr_put_calls = self.multi_put_calls = self.put_batch_calls = 0
+        self.buf_get_calls = self.get_into_calls = 0
+        self.closed = False
+
+    def register_buffer(self, ptr: int, size: int) -> int:
+        if self.fail_register:
+            return -1
+        self.registered[ptr] = size
+        return 0
+
+    def unregister_buffer(self, ptr: int) -> int:
+        self.unregistered.append(ptr)
+        self.registered.pop(ptr, None)
+        return 0
+
+    def batch_put_from(
+        self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+    ) -> list[int]:
+        import ctypes
+
+        if self.fail_register:
+            raise AssertionError("batch_put_from must not run when register fails")
+        self.mr_put_calls += 1
+        if self.events is not None:
+            self.events.append("mr_put")
+        for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+            self.objects[k] = ctypes.string_at(p, sz)
+        return [0] * len(keys)
+
+    def batch_put_from_multi_buffers(
+        self,
+        keys: list[str],
+        all_ptrs: list[list[int]],
+        all_sizes: list[list[int]],
+        _cfg,
+    ) -> list[int]:
+        import ctypes
+
+        self.multi_put_calls += 1
+        for k, plist, slist in zip(keys, all_ptrs, all_sizes, strict=True):
+            self.objects[k] = b"".join(
+                ctypes.string_at(p, sz) for p, sz in zip(plist, slist, strict=True)
+            )
+        return [0] * len(keys)
+
+    def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
+        self.put_batch_calls += 1
+        for k, v in zip(keys, values, strict=True):
+            self.objects[k] = bytes(v)
+        return 0
+
+    def get_size(self, key: str) -> int:
+        val = self.objects.get(key)
+        return len(val) if val is not None else -1
+
+    def batch_get_into(
+        self, keys: list[str], ptrs: list[int], sizes: list[int]
+    ) -> list[int]:
+        import ctypes
+
+        from vllm.distributed.aux_output_connector.object_store import (
+            _MC_BUFFER_TOO_SMALL,
+            _MC_KEY_NOT_FOUND,
+        )
+
+        self.get_into_calls += 1
+        rcs: list[int] = []
+        for k, p, cap in zip(keys, ptrs, sizes, strict=True):
+            val = self.objects.get(k)
+            if val is None:
+                rcs.append(_MC_KEY_NOT_FOUND)
+            elif len(val) > cap:
+                rcs.append(_MC_BUFFER_TOO_SMALL)
+            else:
+                ctypes.memmove(p, val, len(val))
+                rcs.append(len(val))
+        return rcs
+
+    def batch_get_buffer(self, keys: list[str]) -> list[_FakeBufferHandle | None]:
+        self.buf_get_calls += 1
+        return [
+            _FakeBufferHandle(self.objects[k]) if k in self.objects else None
+            for k in keys
+        ]
+
+    def get_batch(self, keys: list[str]) -> list[bytes]:
+        return [self.objects.get(k, b"") for k in keys]
+
+    def get(self, key: str) -> bytes:
+        return self.objects.get(key, b"")
+
+    def remove(self, key: str, _sync: bool = True) -> int:
+        self.objects.pop(key, None)
+        return 0
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_fake_mr_store(
+    *,
+    mr_put: bool = True,
+    mr_multi_put: bool = False,
+    mr_get: bool = False,
+    fail_register: bool = False,
+    events: list[str] | None = None,
+    checksum_algo: str | None = None,
+) -> tuple[_FakeMooncakeNative, MooncakeAuxObjectStore]:
+    native = _FakeMooncakeNative(fail_register=fail_register, events=events)
+    store = MooncakeAuxObjectStore(
+        native, replicate_config=object(), checksum_algo=checksum_algo
+    )
+    store._accepts_buffer_view = True
+    store._supports_mr_put = mr_put
+    store._supports_mr_multi_put = mr_multi_put
+    store._supports_mr_get = mr_get
+    return native, store
+
+
+def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
+    native, store = _make_fake_mr_store(mr_put=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0, serialize_workers=4)
+    done_count = 0
+
+    def _done() -> None:
+        nonlocal done_count
+        done_count += 1
+
+    rng = np.random.default_rng(77)
+    expected: dict[int, np.ndarray] = {}
+    for step in range(4):
+        batch = []
+        for i in range(4):
+            idx = step * 4 + i
+            hs = rng.integers(-500, 500, (8, 32), dtype=np.int16)
+            expected[idx] = hs
+            tids = np.arange(idx * 8, (idx + 1) * 8, dtype=np.int32)
+            batch.append(
+                (
+                    f"job/g/mr-{idx}",
+                    {"token_ids": tids, "hidden_states": hs},
+                    {"start": str(idx * 8), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+        writer.put(batch, on_done=_done)
+    wait_for_writer(writer)
+    assert done_count == 4
+    # Queued bursts may be coalesced into fewer MR batch_put_from calls (1..4).
+    assert 1 <= native.mr_put_calls <= 4
+
+    spans = [(f"job/g/mr-{i}", i * 8, (i + 1) * 8) for i in range(16)]
+    rows, tids, pos = read_aux_spans(store, spans, "hidden_states")
+    assert native.buf_get_calls >= 1
+    assert rows.shape == (128, 32)
+    np.testing.assert_array_equal(
+        rows, np.concatenate([expected[i] for i in range(16)])
+    )
+    np.testing.assert_array_equal(tids, np.arange(128, dtype=np.int32))
+    np.testing.assert_array_equal(pos, np.arange(128, dtype=np.int64))
+
+    writer.close()
+    assert native.closed
+    assert not native.registered
+    assert len(native.unregistered) >= 1
+
+
+def test_mr_pipeline_falls_back_when_register_buffer_fails():
+    native, store = _make_fake_mr_store(mr_put=True, fail_register=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    tids = np.arange(8, dtype=np.int32)
+    hs = np.ones((8, 16), dtype=np.int16) * 7
+    writer.put(
+        [("job/g/fb-0", {"token_ids": tids, "hidden_states": hs}, {"start": "0"})]
+    )
+    wait_for_writer(writer)
+    assert native.put_batch_calls == 1
+    assert store._supports_mr_put is False
+    rows, out_tids, _ = read_aux_spans(store, [("job/g/fb-0", 0, 8)], "hidden_states")
+    np.testing.assert_array_equal(rows, hs)
+    np.testing.assert_array_equal(out_tids, tids)
+    writer.close()
+
+
+@pytest.mark.parametrize("algo", ["crc32", "crc32c", "xxh3_64", "none"])
+def test_checksum_algorithms_roundtrip_and_corruption_detection(algo):
+    from vllm.distributed.aux_output_connector.object_store import (
+        _google_crc32c,
+        _load,
+        _serialize_object,
+        _xxhash,
+    )
+
+    if algo == "xxh3_64" and _xxhash is None:
+        pytest.skip("xxhash not installed")
+    if algo == "crc32c" and _google_crc32c is None:
+        pytest.skip("google_crc32c not installed")
+
+    tids = np.arange(16, dtype=np.int32)
+    hs = np.arange(16 * 32, dtype=np.int16).reshape(16, 32)
+    raw = _serialize_object(
+        {"token_ids": tids, "hidden_states": hs},
+        {"start": "0"},
+        checksum_algo=algo,
+    )
+    fields, meta = _load("job/g/chk", raw)
+    if algo == "none":
+        assert meta.get("checksum") == "none"
+    else:
+        assert algo in meta
+    np.testing.assert_array_equal(fields["hidden_states"], hs)
+    np.testing.assert_array_equal(fields["token_ids"], tids)
+
+    # Flip one byte in the tensor payload -> must raise AuxObjectCorrupted when hashed.
+    if algo != "none":
+        corrupted = bytearray(raw)
+        corrupted[-1] ^= 0xFF
+        with pytest.raises(AuxObjectCorrupted, match="does not match its checksum"):
+            _load("job/g/chk", bytes(corrupted))
+
+
+def test_preframed_mr_zero_copy_put_and_release_after_send():
+    from vllm.distributed.aux_output_connector.object_store import (
+        _PREFRAMED_HEADER_RESERVE,
+        PreframedAuxObject,
+    )
+
+    events: list[str] = []
+    native, store = _make_fake_mr_store(mr_put=True, events=events)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+
+    slab_pair = store.acquire_mr_slab(100, 1024 * 1024)
+    assert slab_pair is not None
+    slab_arr, slab_ptr = slab_pair
+
+    expected = np.arange(8 * 32, dtype=np.int16).reshape(8, 32)
+    payload_off = _PREFRAMED_HEADER_RESERVE
+    src_u8 = expected.view(np.uint8).ravel()
+    slab_arr[payload_off : payload_off + src_u8.size] = src_u8
+
+    class _FakeEvent:
+        def synchronize(self) -> None:
+            events.append("event_sync")
+
+    item = PreframedAuxObject(
+        key="job/g/mm-preframed",
+        field_name="mm_embeds.bfloat16",
+        slab_arr=slab_arr,
+        slab_ptr=slab_ptr,
+        payload_offset=payload_off,
+        shape=expected.shape,
+        dtype=expected.dtype,
+        metadata={},
+    )
+    writer.put_preframed(
+        [item], event=_FakeEvent(), on_done=lambda: events.append("slot_released")
+    )
+    wait_for_writer(writer)
+    # Event sync precedes MR put, and slab slot is released only after MR put.
+    assert events == ["event_sync", "mr_put", "slot_released"]
+    rows = read_aux_rows(store, ["job/g/mm-preframed"], "mm_embeds.bfloat16")
+    np.testing.assert_array_equal(rows, expected)
+    del slab_arr, item
+    writer.close()
+    assert not native.registered
+
+
+def test_read_aux_hidden_states_batch_pipelined_mr_get_into_and_oversized_fallback():
+    from vllm.distributed.aux_output_connector.object_store import (
+        read_aux_hidden_states_batch,
+    )
+
+    native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    rng = np.random.default_rng(7)
+    n_seqs, blocks_per_seq, rows_per_block, hidden = 4, 5, 4, 16
+    expected = rng.integers(
+        -500,
+        500,
+        size=(n_seqs, blocks_per_seq * rows_per_block, hidden),
+        dtype=np.int16,
+    )
+    tids = np.arange(blocks_per_seq * rows_per_block, dtype=np.int32)
+    spans_list: list[list[tuple[str, int, int]]] = []
+    for s in range(n_seqs):
+        batch = []
+        spans = []
+        for b in range(blocks_per_seq):
+            st, en = b * rows_per_block, (b + 1) * rows_per_block
+            k = f"job/g/s{s}/b{b}"
+            batch.append(
+                (
+                    k,
+                    {"hidden_states": expected[s, st:en], "token_ids": tids[st:en]},
+                    {"start": str(st), "hidden_states_dtype": "bfloat16"},
+                )
+            )
+            spans.append((k, st, en))
+        writer.put(batch)
+        spans_list.append(spans)
+    wait_for_writer(writer)
+
+    # Trigger -600 oversized fallback on first read by setting a tiny slot cap
+    store._read_slot_cap = 32
+    prealloc = np.empty_like(expected)
+    res = read_aux_hidden_states_batch(store, spans_list, timeout_s=5.0, out=prealloc)
+    assert native.get_into_calls >= 1
+    assert len(res) == n_seqs
+    for s, (hs_t, r_tids, r_pos) in enumerate(res):
+        np.testing.assert_array_equal(hs_t.view(torch.int16).numpy(), expected[s])
+        np.testing.assert_array_equal(r_tids, tids)
+        np.testing.assert_array_equal(r_pos, np.arange(len(tids), dtype=np.int64))
+    assert store._read_slot_cap > 32
+    writer.close()
+    assert not native.registered
+
+
+def test_cp_token_ranges_and_slice_aux_spans():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        slice_aux_spans,
+    )
+
+    assert cp_token_ranges(32, 0, 1, zigzag=True) == [(0, 32)]
+    assert cp_token_ranges(32, 0, 4, zigzag=True) == [(0, 4), (28, 32)]
+    assert cp_token_ranges(32, 1, 4, zigzag=True) == [(4, 8), (24, 28)]
+    assert cp_token_ranges(32, 3, 4, zigzag=True) == [(12, 16), (16, 20)]
+    assert cp_token_ranges(32, 2, 4, zigzag=False) == [(16, 24)]
+
+    with pytest.raises(ValueError, match="Invalid CP"):
+        cp_token_ranges(32, 4, 4)
+    with pytest.raises(ValueError, match="divisible"):
+        cp_token_ranges(30, 0, 4, zigzag=True)
+
+    spans = [(f"k{i}", i * 8, (i + 1) * 8) for i in range(4)]
+    # Zigzag CP=4 rank 0: [0, 4) and [28, 32) -> only k0 and k3 fetched!
+    sliced = slice_aux_spans(spans, [(0, 4), (28, 32)])
+    assert sliced == [("k0", 0, 4), ("k3", 28, 32)]
+    # Boundary-straddling range [6, 18) -> k0[6,8), k1[8,16), k2[16,18)
+    assert slice_aux_spans(spans, [(6, 18)]) == [
+        ("k0", 6, 8),
+        ("k1", 8, 16),
+        ("k2", 16, 18),
+    ]
+    with pytest.raises(ValueError, match="non-overlapping"):
+        slice_aux_spans(spans, [(0, 10), (8, 16)])
+
+
+def test_read_aux_hidden_states_cp_on_demand_fetches_only_needed_keys():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        read_aux_hidden_states,
+        read_aux_hidden_states_batch,
+    )
+
+    class _TrackingStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fetched_keys: list[str] = []
+
+        def get(self, key: str) -> bytes | None:
+            self.fetched_keys.append(key)
+            return super().get(key)
+
+        def get_batch(self, keys):
+            self.fetched_keys.extend(keys)
+            return [super(self.__class__, self).get(k) for k in keys]
+
+    store = _TrackingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    seq_len, obs, hidden = 32, 4, 8
+    rng = np.random.default_rng(123)
+    hs = rng.integers(-1000, 1000, size=(seq_len, hidden), dtype=np.int16)
+    tids = np.arange(seq_len, dtype=np.int32)
+    spans = []
+    batch = []
+    for i in range(seq_len // obs):
+        st, en = i * obs, (i + 1) * obs
+        k = f"job/g/b{i}"
+        batch.append(
+            (
+                k,
+                {"hidden_states": hs[st:en], "token_ids": tids[st:en]},
+                {"start": str(st), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((k, st, en))
+    writer.put(batch)
+    wait_for_writer(writer)
+    writer.close()
+
+    # CP=4 Zigzag rank 0 needs [0, 4) and [28, 32) -> strictly 2/8 objects fetched!
+    ranges = cp_token_ranges(seq_len, 0, 4, zigzag=True)
+    got_hs, got_tids, got_pos = read_aux_hidden_states(
+        store, spans, token_ranges=ranges
+    )
+    assert set(store.fetched_keys) == {"job/g/b0", "job/g/b7"}
+    exp_hs = np.concatenate([hs[0:4], hs[28:32]], axis=0)
+    exp_tids = np.concatenate([tids[0:4], tids[28:32]])
+    exp_pos = np.array([0, 1, 2, 3, 28, 29, 30, 31], dtype=np.int64)
+    np.testing.assert_array_equal(got_hs.view(torch.int16).numpy(), exp_hs)
+    np.testing.assert_array_equal(got_tids, exp_tids)
+    np.testing.assert_array_equal(got_pos, exp_pos)
+    verify_aux_rows(exp_tids, exp_pos, got_tids, got_pos)
+
+    # Batch API with token_ranges_list
+    store.fetched_keys.clear()
+    batch_res = read_aux_hidden_states_batch(store, [spans], token_ranges_list=[ranges])
+    assert set(store.fetched_keys) == {"job/g/b0", "job/g/b7"}
+    np.testing.assert_array_equal(batch_res[0][0].view(torch.int16).numpy(), exp_hs)
+
+    # Original span gap validation is still enforced even when token_ranges is passed
+    with pytest.raises(ValueError, match="starts at 8, not at"):
+        read_aux_hidden_states(store, [spans[0], spans[2]], token_ranges=[(0, 4)])
+
+
+def test_writer_dedup_existing_skips_content_keys_and_keeps_tail_keys():
+    class _ExistAwareStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exist_calls: list[list[str]] = []
+            self.put_keys: list[str] = []
+            self.inject_error_code = False
+
+        def batch_is_exist(self, keys):
+            self.exist_calls.append(list(keys))
+            if self.inject_error_code:
+                # Negative error code must NOT be misread as True!
+                return [False for _ in keys]
+            return [k in self.objects for k in keys]
+
+        def put_batch(self, keys, values):
+            self.put_keys.extend(keys)
+            super().put_batch(keys, values)
+
+    store = _ExistAwareStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0, dedup_existing=True)
+    arr = np.arange(8, dtype=np.int32)
+    # First write: k1 and tail-1 are fresh -> both written, tail-1 not queried in exist
+    writer.put(
+        [
+            ("job/g/blk-1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/tail-abc", {"token_ids": arr}, {"start": "8"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert store.exist_calls == [["job/g/blk-1"]]
+    assert store.put_keys == ["job/g/blk-1", "job/g/tail-abc"]
+
+    # Second write: blk-1 & mm-1 (if pre-existing) skipped; blk-2 written
+    store.objects["job/g/mm-hash1"] = store.objects["job/g/blk-1"]
+    store.put_keys.clear()
+    writer.put(
+        [
+            ("job/g/blk-1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/mm-hash1", {"token_ids": arr}, {"start": "0"}),
+            ("job/g/blk-2", {"token_ids": arr}, {"start": "8"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert store.put_keys == ["job/g/blk-2"]
+
+    # All-existing batch: 0 put_batch calls, on_done still fires
+    store.put_keys.clear()
+    done_flag = []
+    writer.put(
+        [("job/g/blk-1", {"token_ids": arr}, {"start": "0"})],
+        on_done=lambda: done_flag.append(True),
+    )
+    wait_for_writer(writer)
+    assert store.put_keys == []
+    assert done_flag == [True]
+    writer.close()
+
+    # MooncakeAuxObjectStore.batch_is_exist treats negative error codes as False
+    class _RawNegativeExist:
+        def batch_is_exist(self, keys):
+            return [1, 0, -1, -200]
+
+    mc_store = MooncakeAuxObjectStore(_RawNegativeExist(), replicate_config=object())
+    assert mc_store.batch_is_exist(["a", "b", "c", "d"]) == [True, False, False, False]
+
+
+def test_mr_arena_scatter_gather_write_and_prealloc_read():
+    from vllm.distributed.aux_output_connector.object_store import (
+        read_aux_hidden_states_batch,
+    )
+    from vllm.distributed.aux_output_connector.worker import _HostArrayPool
+
+    native, store = _make_fake_mr_store(
+        mr_put=True, mr_multi_put=True, mr_get=True, checksum_algo="none"
+    )
+    pool = _HostArrayPool()
+    pool.bind_mr_store(store)
+    writer = AuxObjectWriter(store, timeout_s=5.0, checksum_algo="none")
+
+    rng = np.random.default_rng(314)
+    n_blocks, rows_per_blk, hidden = 4, 8, 16
+    full_hs = rng.integers(
+        -500, 500, size=(n_blocks * rows_per_blk, hidden), dtype=np.int16
+    )
+    full_tids = np.arange(n_blocks * rows_per_blk, dtype=np.int32)
+    recyclable: list[np.ndarray] = []
+    batch = []
+    spans = []
+    for bi in range(n_blocks):
+        st, en = bi * rows_per_blk, (bi + 1) * rows_per_blk
+        hs_mr = pool.acquire((rows_per_blk, hidden), np.dtype(np.int16))
+        tid_mr = pool.acquire((rows_per_blk,), np.dtype(np.int32))
+        assert store.is_mr_registered(hs_mr)
+        assert store.is_mr_registered(tid_mr)
+        np.copyto(hs_mr, full_hs[st:en])
+        np.copyto(tid_mr, full_tids[st:en])
+        recyclable.extend([hs_mr, tid_mr])
+        k = f"job/g/sg-b{bi}"
+        batch.append(
+            (
+                k,
+                {"hidden_states": hs_mr, "token_ids": tid_mr},
+                {"start": str(st), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((k, st, en))
+    writer.put(batch, on_done=lambda arrs=recyclable: pool.release(arrs))
+    wait_for_writer(writer)
+    assert native.multi_put_calls == 1
+
+    # Read back into pre-allocated MR output via batch_get_into pipelined path.
+    out_mr = store.alloc_mr_array((1, n_blocks * rows_per_blk, hidden), np.int16)
+    res = read_aux_hidden_states_batch(store, [spans], out=out_mr)
+    assert native.get_into_calls >= 1
+    got_hs, got_tids, got_pos = res[0]
+    np.testing.assert_array_equal(got_hs.view(torch.int16).numpy(), full_hs)
+    np.testing.assert_array_equal(got_tids, full_tids)
+    np.testing.assert_array_equal(
+        got_pos, np.arange(n_blocks * rows_per_blk, dtype=np.int64)
+    )
+    verify_aux_rows(full_tids, np.arange(len(full_tids)), got_tids, got_pos)
+
+    pool.clear()
+    writer.close()
+    assert not native.registered
+
+
+def test_aux_output_metrics_counters():
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        get_aux_output_metrics,
+        read_aux_hidden_states,
+        reset_aux_output_metrics,
+    )
+
+    reset_aux_output_metrics()
+    init = get_aux_output_metrics()
+    assert init == {
+        "aux_write_bytes": 0,
+        "aux_dedup_hit_ratio": 0.0,
+        "aux_mr_slab_bytes": 0,
+        "aux_cp_read_amp": 1.0,
+        "aux_dropped_count": 0,
+    }
+
+    class _DedupAndDropStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_writes = False
+
+        def batch_is_exist(self, keys):
+            return [k in self.objects for k in keys]
+
+        def put_batch(self, keys, values):
+            if self.fail_writes and not all(k.endswith(".dropped") for k in keys):
+                raise RuntimeError("disk full")
+            super().put_batch(keys, values)
+
+    store = _DedupAndDropStore()
+    writer = AuxObjectWriter(store, timeout_s=2.0, dedup_existing=True)
+    hs = np.arange(16 * 4, dtype=np.int16).reshape(16, 4)
+    tids = np.arange(16, dtype=np.int32)
+    objs = [
+        (
+            f"job/g/b{i}",
+            {
+                "hidden_states": hs[i * 4 : (i + 1) * 4],
+                "token_ids": tids[i * 4 : (i + 1) * 4],
+            },
+            {"start": str(i * 4), "hidden_states_dtype": "bfloat16"},
+        )
+        for i in range(4)
+    ]
+    writer.put(objs)
+    wait_for_writer(writer)
+    m1 = get_aux_output_metrics()
+    assert m1["aux_write_bytes"] > 0
+    assert m1["aux_dedup_hit_ratio"] == 0.0
+
+    # Re-putting 2 existing + 2 new keys -> dedup checked=8, hits=2 -> ratio=0.25
+    objs2 = objs[:2] + [
+        (
+            f"job/g/b{i}",
+            {"hidden_states": hs[:4], "token_ids": tids[:4]},
+            {"start": "0", "hidden_states_dtype": "bfloat16"},
+        )
+        for i in (4, 5)
+    ]
+    writer.put(objs2)
+    wait_for_writer(writer)
+    m2 = get_aux_output_metrics()
+    assert m2["aux_dedup_hit_ratio"] == pytest.approx(0.25)
+
+    # Trigger drop counter
+    store.fail_writes = True
+    writer.put(
+        [
+            (
+                "job/g/drop0",
+                {"hidden_states": hs[:4], "token_ids": tids[:4]},
+                {"start": "0", "hidden_states_dtype": "bfloat16"},
+            )
+        ]
+    )
+    wait_for_writer(writer)
+    assert get_aux_output_metrics()["aux_dropped_count"] == 1
+
+    # CP read amp: aligned CP=2 slice fetches 8 tokens for 8 requested (1.0),
+    # while unaligned slice [2, 6) fetches 8 tokens for 4 requested (2.0).
+    spans = [(f"job/g/b{i}", i * 4, (i + 1) * 4) for i in range(4)]
+    read_aux_hidden_states(
+        store, spans, token_ranges=cp_token_ranges(16, 0, 2, zigzag=True)
+    )
+    assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(1.0)
+    reset_aux_output_metrics()
+    read_aux_hidden_states(store, spans, token_ranges=[(2, 6)])
+    assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(2.0)
+
+    # MR slab bytes tracks live allocation and returns to 0 on close().
+    reset_aux_output_metrics()
+    _, mr_store = _make_fake_mr_store(mr_put=True)
+    slab = mr_store.register_mr_slab(1024 * 1024)
+    assert slab is not None
+    assert get_aux_output_metrics()["aux_mr_slab_bytes"] >= 64 * 1024 * 1024
+    mr_store.close()
+    assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
+    writer.close()
