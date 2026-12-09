@@ -8,12 +8,10 @@ import atexit
 import contextlib
 import json
 import math
-import mmap
 import os
 import queue
 import threading
 import time
-import zlib
 from collections import deque
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -22,10 +20,51 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 import numpy as np
-import regex as re
 import torch
-from safetensors.numpy import load, save
 
+from vllm.distributed.aux_output_connector._codec import (
+    AuxObjectCorrupted as AuxObjectCorrupted,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _checksum as _checksum,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _fast_safetensors_load as _fast_safetensors_load,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _google_crc32c as _google_crc32c,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _load as _load,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _metadata_checksum_algo,
+    _prepare_safetensors,
+    _resolve_checksum_algo,
+    _serialize_object_into,
+    _serialize_object_to_slice,
+    _write_st_header,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _serialize_object as _serialize_object,
+)
+from vllm.distributed.aux_output_connector._codec import (
+    _xxhash as _xxhash,
+)
+from vllm.distributed.aux_output_connector._mooncake import (
+    _MC_BUFFER_TOO_SMALL as _MC_BUFFER_TOO_SMALL,
+)
+from vllm.distributed.aux_output_connector._mooncake import (
+    _MC_KEY_NOT_FOUND as _MC_KEY_NOT_FOUND,
+)
+from vllm.distributed.aux_output_connector._mooncake import (
+    _MR_ALIGN,
+    _READ_MR_PIPE_CHUNK,
+    _set_mr_bytes_hook,
+)
+from vllm.distributed.aux_output_connector._mooncake import (
+    MooncakeAuxObjectStore as MooncakeAuxObjectStore,
+)
 from vllm.distributed.aux_output_connector.store import BlockObjectStoreError
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -91,6 +130,7 @@ class AuxOutputMetrics:
 
 
 _AUX_METRICS = AuxOutputMetrics()
+_set_mr_bytes_hook(_AUX_METRICS.record_mr_slab_delta)
 
 
 def get_aux_output_metrics() -> dict[str, int | float]:
@@ -139,484 +179,6 @@ def create_aux_object_store(name: str, extra_config: dict[str, Any]) -> AuxObjec
             f"object_store {name!r} is neither 'mooncake' nor a qualified class name."
         )
     return resolve_obj_by_qualname(name).create(**extra_config)
-
-
-_NO_AVAILABLE_HANDLE = -200
-_MC_KEY_NOT_FOUND = -704
-_MC_BUFFER_TOO_SMALL = -600
-_MR_MIN_SLAB_BYTES = 64 * 1024 * 1024
-_MR_ALIGN = 4096
-_READ_MR_SLOTS = (200, 201)
-_READ_MR_MIN_SLOT_CAP = 256 * 1024
-_READ_MR_PIPE_CHUNK = 64
-_READ_MR_TARGET_SLAB_BYTES = 96 * 1024 * 1024
-
-
-class _MRSlab:
-    """Page-aligned, pre-faulted memory region registered as an RDMA MR.
-    When `pin_cuda=True` on CUDA hosts, allocates directly via `torch.empty(...,
-    pin_memory=True)` (`cudaHostAlloc`) so PyTorch `copy_(non_blocking=True)`
-    uses true async hardware GPU DMA straight into the Mooncake RDMA MR."""
-
-    def __init__(self, nbytes: int, *, pin_cuda: bool = False) -> None:
-        aligned = (max(nbytes, _MR_MIN_SLAB_BYTES) + _MR_ALIGN - 1) & ~(_MR_ALIGN - 1)
-        self._mm: mmap.mmap | None = None
-        self.torch_buf: torch.Tensor | None = None
-        self.cuda_pinned: bool = False
-        if pin_cuda and torch.cuda.is_available():
-            try:
-                buf = torch.empty(aligned, dtype=torch.uint8, pin_memory=True)
-                self.torch_buf = buf
-                self.arr: np.ndarray | None = buf.numpy()
-                self.ptr: int = int(buf.data_ptr())
-                self.nbytes: int = aligned
-                self.cuda_pinned = True
-                return
-            except Exception as e:
-                logger.debug(
-                    "CUDA pinned MR slab allocation failed (%s); falling back to mmap.",
-                    e,
-                )
-        self._mm = mmap.mmap(
-            -1,
-            aligned,
-            prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-        )
-        self.arr = np.frombuffer(self._mm, dtype=np.uint8)
-        # Pre-fault every 4 KiB page on the local NUMA node before MR registration.
-        self.arr[::4096] = 0
-        self.ptr = int(self.arr.ctypes.data)
-        self.nbytes = aligned
-
-    def close(self, unregister_fn: Any = None) -> None:
-        if self._mm is None and self.torch_buf is None:
-            return
-        if unregister_fn is not None and self.ptr:
-            try:
-                unregister_fn(self.ptr)
-            except Exception as e:
-                logger.warning("Failed to unregister Mooncake MR buffer: %s", e)
-        self.arr = None
-        self.ptr = 0
-        self.cuda_pinned = False
-        self.torch_buf = None
-        if self._mm is not None:
-            with contextlib.suppress(BufferError):
-                self._mm.close()
-            self._mm = None
-
-
-class MooncakeAuxObjectStore:
-    """`AuxObjectStore` on a standalone Mooncake store."""
-
-    def __init__(
-        self,
-        store: Any,
-        replicate_config: Any,
-        *,
-        checksum_algo: str | None = None,
-    ) -> None:
-        self._store = store
-        self._replicate_config = replicate_config
-        self._checksum_algo = checksum_algo
-        # Native MooncakeDistributedStore consumes Python Buffer views in C++
-        # and exposes pre-registered MR RDMA (`register_buffer`/`batch_put_from`).
-        self._accepts_buffer_view = type(store).__module__.startswith("mooncake")
-        self._supports_mr_put = (
-            self._accepts_buffer_view
-            and callable(getattr(store, "register_buffer", None))
-            and callable(getattr(store, "batch_put_from", None))
-        )
-        self._supports_mr_multi_put = self._supports_mr_put and callable(
-            getattr(store, "batch_put_from_multi_buffers", None)
-        )
-        self._supports_mr_get = (
-            self._accepts_buffer_view
-            and callable(getattr(store, "register_buffer", None))
-            and callable(getattr(store, "batch_get_into", None))
-        )
-        self._mr_slabs: dict[int, _MRSlab] = {}
-        self._arena_slabs: list[_MRSlab] = []
-        self._registered_ranges: tuple[tuple[int, int], ...] = ()
-        self._tracked_mr_bytes: int = 0
-        self._mr_lock = threading.Lock()
-        self._read_mr_slots: queue.Queue[int] = queue.Queue()
-        for slot in _READ_MR_SLOTS:
-            self._read_mr_slots.put(slot)
-        self._read_slot_cap: int = 0
-
-    @classmethod
-    def create(
-        cls,
-        config_path: str | None = None,
-        hard_pin: bool = False,
-        local_hostname: str | None = None,
-        checksum_algo: str | None = None,
-    ) -> MooncakeAuxObjectStore:
-        """Connect with the Mooncake configuration file `config_path`, or the
-        one at `MOONCAKE_CONFIG_PATH` if it is `None`, with a master and pool
-        separate from any Mooncake KV store. Objects are written hard-pinned if
-        `hard_pin`, for a memory-only store; by default they are not pinned, for
-        a store that offloads to SSD on eviction."""
-        from mooncake.store import MooncakeDistributedStore, ReplicateConfig
-
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
-            rdma_utils,
-        )
-        from vllm.distributed.mooncake_store import (
-            MooncakeStoreConfig,
-            setup_mooncake_store,
-        )
-        from vllm.utils.network_utils import get_ip
-
-        config = (
-            MooncakeStoreConfig.load_from_config()
-            if config_path is None
-            else MooncakeStoreConfig.from_file(config_path)
-        )
-        if config.mode != "standalone-store":
-            raise ValueError(
-                "Auxiliary-output objects must outlive the clients that write "
-                "and read them: set mode to 'standalone-store' in the Mooncake "
-                "configuration."
-            )
-        store = MooncakeDistributedStore()
-        host = local_hostname or get_ip()
-        setup_mooncake_store(
-            store, config, rdma_utils.get_requester_local_hostname(host)
-        )
-        replicate_config = ReplicateConfig()
-        replicate_config.with_hard_pin = hard_pin
-        return cls(store, replicate_config, checksum_algo=checksum_algo)
-
-    def _raise_put_error(
-        self, op: str, keys: Sequence[str], codes: Sequence[int]
-    ) -> None:
-        bad = [c for c in codes if c]
-        if not bad:
-            return
-        error = (
-            BlockObjectStoreError
-            if any(c == _NO_AVAILABLE_HANDLE for c in bad)
-            else RuntimeError
-        )
-        raise error(
-            f"Mooncake failed to {op} {len(keys)} auxiliary-output "
-            f"objects from {keys[0]!r}: {bad[0]}"
-        )
-
-    def put_batch(self, keys: Sequence[str], values: Sequence[bytes]) -> None:
-        """Write every object; raise `BlockObjectStoreError` if Mooncake has no
-        room for them (`NO_AVAILABLE_HANDLE`), `RuntimeError` on other errors."""
-        code = self._store.put_batch(list(keys), list(values), self._replicate_config)
-        self._raise_put_error("write", keys, (code,))
-
-    def _rebuild_registered_ranges_locked(self) -> None:
-        ranges = [
-            (s.ptr, s.ptr + s.nbytes)
-            for s in (*self._mr_slabs.values(), *self._arena_slabs)
-            if s.ptr and s.nbytes
-        ]
-        self._registered_ranges = tuple(ranges)
-        total_bytes = sum(hi - lo for lo, hi in ranges)
-        if total_bytes != self._tracked_mr_bytes:
-            _AUX_METRICS.record_mr_slab_delta(total_bytes - self._tracked_mr_bytes)
-            self._tracked_mr_bytes = total_bytes
-
-    def _alloc_and_register_slab_locked(
-        self, nbytes: int, *, pin_cuda: bool, disable_on_fail: bool
-    ) -> _MRSlab | None:
-        try:
-            slab = _MRSlab(nbytes, pin_cuda=pin_cuda)
-            rc = self._store.register_buffer(slab.ptr, slab.nbytes)
-            if rc != 0:
-                slab.close()
-                logger.warning(
-                    "Mooncake register_buffer(%d B) returned %s.", slab.nbytes, rc
-                )
-                if disable_on_fail:
-                    self._supports_mr_put = self._supports_mr_get = False
-                return None
-            return slab
-        except Exception as e:
-            logger.warning("Mooncake MR slab registration failed (%s).", e)
-            if disable_on_fail:
-                self._supports_mr_put = self._supports_mr_get = False
-            return None
-
-    def is_mr_registered(self, arr: np.ndarray) -> bool:
-        """Return True iff `arr` is C-contiguous and fully backed by a memory
-        region already registered with Mooncake RDMA."""
-        if not arr.flags["C_CONTIGUOUS"]:
-            return False
-        if arr.nbytes == 0:
-            return True
-        ptr = int(arr.ctypes.data)
-        end = ptr + arr.nbytes
-        return any(lo <= ptr and end <= hi for lo, hi in self._registered_ranges)
-
-    def register_mr_slab(
-        self, nbytes: int, *, pin_cuda: bool = False
-    ) -> tuple[np.ndarray, int] | None:
-        """Allocate and register a persistent RDMA MR arena slab owned by this
-        store (unregistered automatically in `close`)."""
-        if not (self._supports_mr_put or self._supports_mr_get):
-            return None
-        with self._mr_lock:
-            slab = self._alloc_and_register_slab_locked(
-                nbytes, pin_cuda=pin_cuda, disable_on_fail=False
-            )
-            if slab is None or slab.arr is None:
-                return None
-            self._arena_slabs.append(slab)
-            self._rebuild_registered_ranges_locked()
-            return slab.arr, slab.ptr
-
-    def alloc_mr_array(
-        self,
-        shape: tuple[int, ...],
-        dtype: Any,
-        *,
-        pin_cuda: bool = False,
-    ) -> np.ndarray:
-        """Allocate a C-contiguous NumPy array backed by a registered RDMA MR
-        slab (transparently falling back to `np.empty` on non-MR stores)."""
-        dt = np.dtype(dtype)
-        count = math.prod(shape)
-        slab_pair = self.register_mr_slab(
-            max(count * dt.itemsize, 64), pin_cuda=pin_cuda
-        )
-        if slab_pair is None:
-            return np.empty(shape, dtype=dt)
-        return np.frombuffer(slab_pair[0], dtype=dt, count=count).reshape(shape)
-
-    def _acquire_mr_slab_obj(
-        self, slot: int, min_bytes: int, *, pin_cuda: bool = False
-    ) -> _MRSlab | None:
-        if not (self._supports_mr_put or self._supports_mr_get):
-            return None
-        want_cuda = pin_cuda and torch.cuda.is_available()
-        with self._mr_lock:
-            slab = self._mr_slabs.get(slot)
-            if (
-                slab is not None
-                and slab.nbytes >= min_bytes
-                and slab.arr is not None
-                and (not want_cuda or slab.cuda_pinned)
-            ):
-                return slab
-            new_size = max(min_bytes, slab.nbytes * 2 if slab is not None else 0)
-            if slab is not None:
-                slab.close(getattr(self._store, "unregister_buffer", None))
-                del self._mr_slabs[slot]
-            new_slab = self._alloc_and_register_slab_locked(
-                new_size, pin_cuda=pin_cuda, disable_on_fail=True
-            )
-            if new_slab is None:
-                return None
-            self._mr_slabs[slot] = new_slab
-            self._rebuild_registered_ranges_locked()
-            return new_slab
-
-    def acquire_mr_slab(
-        self, slot: int, min_bytes: int, *, pin_cuda: bool = False
-    ) -> tuple[np.ndarray, int] | None:
-        """Return a registered `(uint8_view, base_ptr)` RDMA MR slab for `slot`,
-        or `None` if MR registration is unavailable."""
-        slab = self._acquire_mr_slab_obj(slot, min_bytes, pin_cuda=pin_cuda)
-        return (
-            (slab.arr, slab.ptr) if slab is not None and slab.arr is not None else None
-        )
-
-    def acquire_mr_tensor(
-        self, slot: int, min_bytes: int
-    ) -> tuple[torch.Tensor, np.ndarray, int] | None:
-        """Return a CUDA-pinned registered `(uint8_tensor, uint8_view, base_ptr)`
-        RDMA MR slab so GPU DMA writes directly into the RDMA MR."""
-        slab = self._acquire_mr_slab_obj(slot, min_bytes, pin_cuda=True)
-        if slab is None or slab.arr is None:
-            return None
-        tensor = (
-            slab.torch_buf if slab.torch_buf is not None else torch.from_numpy(slab.arr)
-        )
-        return tensor, slab.arr, slab.ptr
-
-    def _probe_read_slot_cap(self, sample_keys: Sequence[str]) -> int:
-        if self._read_slot_cap > 0:
-            return self._read_slot_cap
-        get_size = getattr(self._store, "get_size", None)
-        if callable(get_size):
-            for k in sample_keys[:4]:
-                try:
-                    sz = int(get_size(k))
-                except Exception:
-                    sz = 0
-                if sz > 0:
-                    self._read_slot_cap = max(
-                        _READ_MR_MIN_SLOT_CAP, (int(sz * 1.25) + 65535) & ~65535
-                    )
-                    break
-        return self._read_slot_cap
-
-    def read_pipe_chunk_size(self, sample_keys: Sequence[str]) -> int:
-        """Choose a pipeline chunk count bounded by `_READ_MR_TARGET_SLAB_BYTES`
-        so large objects do not allocate multi-GiB Read MR slabs."""
-        cap = self._probe_read_slot_cap(sample_keys)
-        if cap <= 0:
-            return _READ_MR_PIPE_CHUNK
-        return max(4, min(_READ_MR_PIPE_CHUNK, _READ_MR_TARGET_SLAB_BYTES // cap))
-
-    def rent_read_mr_slot(self) -> int:
-        return self._read_mr_slots.get()
-
-    def return_read_mr_slot(self, slot: int) -> None:
-        self._read_mr_slots.put(slot)
-
-    def get_batch_into_mr(
-        self, keys: Sequence[str], slot: int
-    ) -> list[memoryview | bytes | None]:
-        """Zero-copy RDMA read directly into pre-registered Read MR `slot` via
-        `batch_get_into`. Caller MUST finish consuming the returned views before
-        calling `return_read_mr_slot(slot)`."""
-        key_list = list(keys)
-        if not key_list:
-            return []
-        slot_cap = self._probe_read_slot_cap(key_list) if self._supports_mr_get else 0
-        if slot_cap <= 0:
-            return self.get_batch_views(key_list)
-        slab_pair = self.acquire_mr_slab(slot, len(key_list) * slot_cap)
-        if slab_pair is None:
-            return self.get_batch_views(key_list)
-        slab_arr, slab_ptr = slab_pair
-        ptrs = [slab_ptr + i * slot_cap for i in range(len(key_list))]
-        rcs = self._store.batch_get_into(key_list, ptrs, [slot_cap] * len(key_list))
-        views: list[memoryview | bytes | None] = [None] * len(key_list)
-        oversized_idx: list[int] = []
-        for i, rc in enumerate(rcs):
-            if rc > 0:
-                views[i] = memoryview(slab_arr[i * slot_cap : i * slot_cap + rc])
-            elif rc == _MC_BUFFER_TOO_SMALL:
-                oversized_idx.append(i)
-        if oversized_idx:
-            over_vals = self.get_batch_views([key_list[i] for i in oversized_idx])
-            max_seen = slot_cap
-            for i, val in zip(oversized_idx, over_vals, strict=True):
-                views[i] = val
-                if val is not None and len(val) > max_seen:
-                    max_seen = len(val)
-            if max_seen > self._read_slot_cap:
-                self._read_slot_cap = (int(max_seen * 1.25) + 65535) & ~65535
-        return views
-
-    def put_batch_from_mr_multi(
-        self,
-        keys: Sequence[str],
-        ptr_lists: Sequence[Sequence[int]],
-        size_lists: Sequence[Sequence[int]],
-    ) -> None:
-        """Zero-copy scatter-gather RDMA write from multiple pre-registered MR
-        buffers per key via `batch_put_from_multi_buffers`."""
-        codes = self._store.batch_put_from_multi_buffers(
-            list(keys),
-            [list(ps) for ps in ptr_lists],
-            [list(ss) for ss in size_lists],
-            self._replicate_config,
-        )
-        self._raise_put_error("scatter-gather MR-write", keys, codes)
-
-    def put_batch_from_mr(
-        self, keys: Sequence[str], ptrs: Sequence[int], sizes: Sequence[int]
-    ) -> None:
-        """Zero-copy RDMA write from pre-registered MR addresses."""
-        codes = self._store.batch_put_from(
-            list(keys), list(ptrs), list(sizes), self._replicate_config
-        )
-        self._raise_put_error("MR-write", keys, codes)
-
-    def batch_is_exist(self, keys: Sequence[str]) -> list[bool]:
-        """Return whether each key already exists in Mooncake."""
-        key_list = list(keys)
-        if not key_list:
-            return []
-        exist_fn = getattr(self._store, "batch_is_exist", None)
-        if callable(exist_fn):
-            raw = exist_fn(key_list)
-            if isinstance(raw, list) and len(raw) == len(key_list):
-                return [v == 1 for v in raw]
-        return [False] * len(key_list)
-
-    def get(self, key: str) -> bytes | None:
-        """Return the object, or `None` if it does not exist."""
-        return self._store.get(key) or None
-
-    def get_batch(self, keys: Sequence[str]) -> list[bytes | None]:
-        """Return each object in `keys`, or `None` for any key not present."""
-        key_list = list(keys)
-        if not key_list:
-            return []
-        batch_fn = getattr(self._store, "get_batch", None)
-        if callable(batch_fn):
-            raw = batch_fn(key_list)
-            if isinstance(raw, list) and len(raw) == len(key_list):
-                return [item or None for item in raw]
-        return [self.get(key) for key in key_list]
-
-    def get_batch_views(self, keys: Sequence[str]) -> list[memoryview | bytes | None]:
-        """Zero-copy batch read via `batch_get_buffer` when supported."""
-        key_list = list(keys)
-        if not key_list:
-            return []
-        if self._accepts_buffer_view:
-            buf_fn = getattr(self._store, "batch_get_buffer", None)
-            if callable(buf_fn):
-                raw = buf_fn(key_list)
-                if isinstance(raw, list) and len(raw) == len(key_list):
-                    views: list[memoryview | bytes | None] = []
-                    for h in raw:
-                        if h is None:
-                            views.append(None)
-                            continue
-                        mv = memoryview(h)
-                        views.append(mv if len(mv) > 0 else None)
-                    return views
-        return self.get_batch(key_list)
-
-    def remove_prefix(self, prefix: str) -> None:
-        if (code := self._store.remove_by_regex(f"^{_escape(prefix)}", True)) < 0:
-            raise RuntimeError(
-                f"Mooncake failed to remove the objects under {prefix!r}: {code}"
-            )
-
-    def remove(self, keys: Sequence[str]) -> None:
-        key_list = list(keys)
-        if not key_list:
-            return
-        batch_fn = getattr(self._store, "batch_remove", None)
-        if callable(batch_fn):
-            batch_fn(key_list, True)
-            return
-        for key in key_list:
-            self._store.remove(key, True)
-
-    def close(self) -> None:
-        with self._mr_lock:
-            unreg = getattr(self._store, "unregister_buffer", None)
-            for slab in self._mr_slabs.values():
-                slab.close(unreg)
-            self._mr_slabs.clear()
-            for slab in self._arena_slabs:
-                slab.close(unreg)
-            self._arena_slabs.clear()
-            self._rebuild_registered_ranges_locked()
-        self._store.close()
-
-
-_REGEX_SYNTAX = re.compile(r"[\\^$.*+?()[\]{}|]")
-
-
-def _escape(text: str) -> str:
-    return _REGEX_SYNTAX.sub(r"\\\g<0>", text)
 
 
 def aux_prefix(key_prefix: str) -> str:
@@ -673,10 +235,6 @@ def client_cache_salt(cache_salt: str | None) -> str | None:
     return salt if salt is None or isinstance(salt, str) else cache_salt
 
 
-class AuxObjectCorrupted(ValueError):
-    """An object that does not parse or does not match its checksum."""
-
-
 class AuxRowsMisaligned(ValueError):
     """Rows that are not those of the tokens they were placed next to.
 
@@ -693,246 +251,6 @@ class AuxRowsMisaligned(ValueError):
 
     def __reduce__(self):
         return type(self), (self.args[0], self.index, self.position, self.offset)
-
-
-_NP_TO_SAFETENSORS_DTYPE: dict[np.dtype[Any], str] = {
-    np.dtype("<i1"): "I8",
-    np.dtype("<u1"): "U8",
-    np.dtype("<i2"): "I16",
-    np.dtype("<u2"): "U16",
-    np.dtype("<i4"): "I32",
-    np.dtype("<u4"): "U32",
-    np.dtype("<i8"): "I64",
-    np.dtype("<u8"): "U64",
-    np.dtype("<f2"): "F16",
-    np.dtype("<f4"): "F32",
-    np.dtype("<f8"): "F64",
-    np.dtype("?"): "BOOL",
-}
-_SAFETENSORS_TO_NP_DTYPE: dict[str, np.dtype[Any]] = {
-    v: k for k, v in _NP_TO_SAFETENSORS_DTYPE.items()
-}
-
-
-def _prepare_safetensors(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    *,
-    checksum_algo: str = "crc32",
-) -> tuple[bytes, int, list[np.ndarray]] | bytes:
-    """Plan a standard little-endian Safetensors payload with checksum metadata.
-
-    Returns `(header_bytes, total_size, ordered_arrays)` for zero-copy writing
-    into any target buffer, or falls back to `safetensors.numpy.save` bytes for
-    unsupported dtypes.
-    """
-    ready: dict[str, np.ndarray] = {}
-    for name, a in fields.items():
-        le_dtype = a.dtype.newbyteorder("<")
-        ready[name] = (
-            a
-            if a.flags["C_CONTIGUOUS"] and a.dtype == le_dtype
-            else np.ascontiguousarray(a, le_dtype)
-        )
-    algo = _resolve_checksum_algo(checksum_algo)
-    full_meta = (
-        {**metadata, "checksum": "none"}
-        if algo == "none"
-        else {**metadata, algo: _checksum(ready, metadata, algo)}
-    )
-    header: dict[str, Any] = {"__metadata__": full_meta}
-    arrays: list[np.ndarray] = []
-    offset = 0
-    for name, a in ready.items():
-        st_dtype = _NP_TO_SAFETENSORS_DTYPE.get(a.dtype)
-        if st_dtype is None:
-            return save(ready, metadata=full_meta)
-        nbytes = a.nbytes
-        header[name] = {
-            "dtype": st_dtype,
-            "shape": list(a.shape),
-            "data_offsets": [offset, offset + nbytes],
-        }
-        offset += nbytes
-        arrays.append(a)
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (-len(header_bytes)) % 8
-    if pad:
-        header_bytes += b" " * pad
-    return header_bytes, 8 + len(header_bytes) + offset, arrays
-
-
-def _write_st_header(dst: np.ndarray, off: int, header_bytes: bytes) -> int:
-    """Write 8-byte little-endian Safetensors header length + JSON at `dst[off:]`."""
-    end = off + 8 + len(header_bytes)
-    dst[off : off + 8] = np.frombuffer(
-        len(header_bytes).to_bytes(8, "little"), dtype=np.uint8
-    )
-    dst[off + 8 : end] = np.frombuffer(header_bytes, dtype=np.uint8)
-    return end
-
-
-def _write_safetensors_into(
-    dst: np.ndarray, header_bytes: bytes, arrays: list[np.ndarray]
-) -> None:
-    """Write a planned Safetensors payload into a contiguous uint8 slice."""
-    pos = _write_st_header(dst, 0, header_bytes)
-    for a in arrays:
-        src = a.view(np.uint8).ravel()
-        if src.size:
-            np.copyto(dst[pos : pos + src.size], src)
-            pos += src.size
-
-
-def _fast_safetensors_load(
-    data: bytes,
-) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-    """Zero-copy Safetensors decoder returning read-only NumPy views into `data`."""
-    if len(data) < 8:
-        raise ValueError("truncated safetensors header length")
-    header_size = int.from_bytes(data[:8], "little")
-    data_start = 8 + header_size
-    if header_size == 0 or data_start > len(data):
-        raise ValueError("invalid safetensors header size")
-    header_raw = data[8:data_start]
-    if not isinstance(header_raw, (bytes, bytearray)):
-        header_raw = bytes(header_raw)
-    header = json.loads(header_raw)
-    if not isinstance(header, dict):
-        raise ValueError("safetensors header must be a JSON object")
-    raw_meta = header.get("__metadata__")
-    metadata: dict[str, str] = raw_meta if isinstance(raw_meta, dict) else {}
-    payload_len = len(data) - data_start
-    fields: dict[str, np.ndarray] = {}
-    max_end = 0
-    for name, info in header.items():
-        if name == "__metadata__":
-            continue
-        if not isinstance(info, dict):
-            raise ValueError(f"invalid tensor header for {name!r}")
-        np_dtype = _SAFETENSORS_TO_NP_DTYPE.get(info.get("dtype", ""))
-        if np_dtype is None:
-            raw_bytes = data if isinstance(data, bytes) else bytes(data)
-            return load(raw_bytes), metadata
-        shape = tuple(int(d) for d in info["shape"])
-        start, end = info["data_offsets"]
-        if not (isinstance(start, int) and isinstance(end, int)):
-            raise ValueError(f"invalid data_offsets for {name!r}")
-        count = 1
-        for dim in shape:
-            if dim < 0:
-                raise ValueError(f"negative dimension in shape for {name!r}")
-            count *= dim
-        expected_nbytes = count * np_dtype.itemsize
-        if not (0 <= start <= end <= payload_len) or (end - start) != expected_nbytes:
-            raise ValueError(f"out-of-bounds tensor offsets for {name!r}")
-        if end > max_end:
-            max_end = end
-        fields[name] = np.frombuffer(
-            data, dtype=np_dtype, count=count, offset=data_start + start
-        ).reshape(shape)
-    if max_end != payload_len:
-        raise ValueError("safetensors payload size does not match tensor offsets")
-    return fields, metadata
-
-
-try:
-    import xxhash as _xxhash
-except ImportError:
-    _xxhash = None
-
-try:
-    import google_crc32c as _google_crc32c
-except ImportError:
-    _google_crc32c = None
-
-_CHECKSUM_META_KEYS: tuple[str, ...] = ("xxh3_64", "crc32c", "crc32", "checksum")
-
-
-def _resolve_checksum_algo(algo: str | None = None) -> str:
-    name = (
-        algo
-        if algo is not None
-        else os.environ.get("VLLM_AUX_OUTPUT_CHECKSUM", "crc32")
-    ).lower()
-    if name == "auto":
-        return "xxh3_64" if _xxhash is not None else "crc32"
-    if name in ("none", "crc32"):
-        return name
-    if name == "xxh3_64":
-        if _xxhash is None:
-            raise RuntimeError("checksum_algo='xxh3_64' requires the 'xxhash' package")
-        return name
-    if name == "crc32c":
-        if _google_crc32c is None:
-            raise RuntimeError(
-                "checksum_algo='crc32c' requires the 'google_crc32c' package"
-            )
-        return name
-    raise ValueError(
-        f"Unsupported auxiliary-output checksum_algo {name!r}; "
-        "expected 'crc32', 'crc32c', 'xxh3_64', 'none', or 'auto'."
-    )
-
-
-def _checksum(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    algo: str = "crc32",
-) -> str:
-    """Checksum of metadata (excluding checksum keys) and sorted field arrays."""
-    rest = sorted((k, v) for k, v in metadata.items() if k not in _CHECKSUM_META_KEYS)
-    chunks: list[bytes | memoryview] = [json.dumps(rest).encode()]
-    for name in sorted(fields):
-        array = np.ascontiguousarray(fields[name])
-        chunks.append(f"{name}:{array.dtype.str}:{array.shape}".encode())
-        chunks.append(memoryview(array).cast("B"))
-    if algo == "xxh3_64":
-        assert _xxhash is not None
-        h = _xxhash.xxh3_64()
-        for c in chunks:
-            h.update(c)
-        return h.hexdigest()
-    if algo == "crc32c":
-        assert _google_crc32c is not None
-        h_c = _google_crc32c.Checksum()
-        for c in chunks:
-            h_c.update(c)
-        return f"{int.from_bytes(h_c.digest(), 'big'):08x}"
-    crc = 0
-    for c in chunks:
-        crc = zlib.crc32(c, crc)
-    return f"{crc:08x}"
-
-
-def _metadata_checksum_algo(metadata: dict[str, str]) -> str | None:
-    if metadata.get("checksum") == "none":
-        return "none"
-    for key in ("xxh3_64", "crc32c", "crc32"):
-        if key in metadata:
-            return key
-    return None
-
-
-def _load(key: str, data: bytes) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-    """The arrays and metadata of an object, checked against its checksum.
-    Objects written without metadata or with explicit `checksum='none'` (for
-    hardware-checksummed RoCEv2 RDMA fabrics) skip software hashing."""
-    try:
-        fields, metadata = _fast_safetensors_load(data)
-    except Exception as e:
-        raise AuxObjectCorrupted(
-            f"auxiliary-output object {key!r} does not parse"
-        ) from e
-    if metadata:
-        algo = _metadata_checksum_algo(metadata)
-        if algo is None or (
-            algo != "none" and metadata.get(algo) != _checksum(fields, metadata, algo)
-        ):
-            raise AuxObjectCorrupted(
-                f"auxiliary-output object {key!r} does not match its checksum"
-            )
-    return fields, metadata
 
 
 def _get(store: AuxObjectStore, key: str, deadline: float, timeout_s: float) -> bytes:
@@ -1476,59 +794,6 @@ def _shutdown_read_pool() -> None:
         pool, _READ_POOL = _READ_POOL, None
     if pool is not None:
         pool.shutdown(wait=False)
-
-
-def _serialize_object_to_slice(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    dst_u8: np.ndarray,
-    *,
-    checksum_algo: str = "crc32",
-) -> int | None:
-    """Serialize one object directly into a pre-registered MR slab slice."""
-    plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
-    if isinstance(plan, bytes) or plan[1] > dst_u8.size:
-        return None
-    header_bytes, total_size, arrays = plan
-    _write_safetensors_into(dst_u8[:total_size], header_bytes, arrays)
-    return total_size
-
-
-def _serialize_object_into(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    scratch: np.ndarray | None,
-    *,
-    checksum_algo: str = "crc32",
-) -> tuple[np.ndarray | None, bytes | memoryview]:
-    """Serialize one object into a reusable uint8 scratch buffer."""
-    plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
-    if isinstance(plan, bytes):
-        return scratch, plan
-    header_bytes, total_size, arrays = plan
-    if scratch is None or scratch.size < total_size:
-        scratch = np.empty(
-            max(total_size, scratch.size * 2 if scratch is not None else 0),
-            dtype=np.uint8,
-        )
-    _write_safetensors_into(scratch[:total_size], header_bytes, arrays)
-    return scratch, memoryview(scratch[:total_size])
-
-
-def _serialize_object(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    *,
-    checksum_algo: str = "crc32",
-) -> bytes:
-    """Serialize one object's fields to safetensors bytes with checksum metadata."""
-    plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
-    if isinstance(plan, bytes):
-        return plan
-    header_bytes, total_size, arrays = plan
-    buf = np.empty(total_size, dtype=np.uint8)
-    _write_safetensors_into(buf, header_bytes, arrays)
-    return buf.tobytes()
 
 
 def _as_writable_tensor(
