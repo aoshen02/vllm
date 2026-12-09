@@ -1149,71 +1149,150 @@ def test_buffer_view_store_uses_scratch_pool_and_fires_on_done():
     np.testing.assert_array_equal(pos, np.arange(32, dtype=np.int64))
 
 
-def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
-    import ctypes
+class _FakeBufferHandle:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.size = len(data)
 
-    class _FakeBufferHandle:
-        def __init__(self, data: bytes) -> None:
-            self._data = data
-            self.size = len(data)
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(self._data)
 
-        def __buffer__(self, flags: int) -> memoryview:
-            return memoryview(self._data)
 
-    class _FakeNativeMooncake:
-        def __init__(self) -> None:
-            self.objects: dict[str, bytes] = {}
-            self.registered: dict[int, int] = {}
-            self.unregistered: list[int] = []
-            self.mr_put_calls = 0
-            self.buf_get_calls = 0
-            self.closed = False
+class _FakeMooncakeNative:
+    """Reusable fake native Mooncake client covering MR put/multi-put/get_into."""
 
-        def register_buffer(self, ptr: int, size: int) -> int:
-            self.registered[ptr] = size
-            return 0
+    def __init__(
+        self,
+        *,
+        fail_register: bool = False,
+        events: list[str] | None = None,
+    ) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.registered: dict[int, int] = {}
+        self.unregistered: list[int] = []
+        self.fail_register = fail_register
+        self.events = events
+        self.mr_put_calls = self.multi_put_calls = self.put_batch_calls = 0
+        self.buf_get_calls = self.get_into_calls = 0
+        self.closed = False
 
-        def unregister_buffer(self, ptr: int) -> int:
-            self.unregistered.append(ptr)
-            self.registered.pop(ptr, None)
-            return 0
+    def register_buffer(self, ptr: int, size: int) -> int:
+        if self.fail_register:
+            return -1
+        self.registered[ptr] = size
+        return 0
 
-        def batch_put_from(
-            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
-        ) -> list[int]:
-            self.mr_put_calls += 1
-            for k, ptr, sz in zip(keys, ptrs, sizes, strict=True):
-                self.objects[k] = ctypes.string_at(ptr, sz)
-            return [0] * len(keys)
+    def unregister_buffer(self, ptr: int) -> int:
+        self.unregistered.append(ptr)
+        self.registered.pop(ptr, None)
+        return 0
 
-        def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
-            for k, v in zip(keys, values, strict=True):
-                self.objects[k] = bytes(v)
-            return 0
+    def batch_put_from(
+        self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
+    ) -> list[int]:
+        import ctypes
 
-        def batch_get_buffer(self, keys: list[str]) -> list[_FakeBufferHandle | None]:
-            self.buf_get_calls += 1
-            return [
-                _FakeBufferHandle(self.objects[k]) if k in self.objects else None
-                for k in keys
-            ]
+        if self.fail_register:
+            raise AssertionError("batch_put_from must not run when register fails")
+        self.mr_put_calls += 1
+        if self.events is not None:
+            self.events.append("mr_put")
+        for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+            self.objects[k] = ctypes.string_at(p, sz)
+        return [0] * len(keys)
 
-        def get(self, key: str) -> bytes:
-            return self.objects.get(key, b"")
+    def batch_put_from_multi_buffers(
+        self,
+        keys: list[str],
+        all_ptrs: list[list[int]],
+        all_sizes: list[list[int]],
+        _cfg,
+    ) -> list[int]:
+        import ctypes
 
-        def remove(self, key: str, _sync: bool = True) -> int:
-            self.objects.pop(key, None)
-            return 0
+        self.multi_put_calls += 1
+        for k, plist, slist in zip(keys, all_ptrs, all_sizes, strict=True):
+            self.objects[k] = b"".join(
+                ctypes.string_at(p, sz) for p, sz in zip(plist, slist, strict=True)
+            )
+        return [0] * len(keys)
 
-        def close(self) -> None:
-            self.closed = True
+    def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
+        self.put_batch_calls += 1
+        for k, v in zip(keys, values, strict=True):
+            self.objects[k] = bytes(v)
+        return 0
 
-    native = _FakeNativeMooncake()
-    store = MooncakeAuxObjectStore(native, replicate_config=object())
-    # Force native-like flags for fake object outside mooncake module.
+    def get_size(self, key: str) -> int:
+        val = self.objects.get(key)
+        return len(val) if val is not None else -1
+
+    def batch_get_into(
+        self, keys: list[str], ptrs: list[int], sizes: list[int]
+    ) -> list[int]:
+        import ctypes
+
+        from vllm.distributed.aux_output_connector.object_store import (
+            _MC_BUFFER_TOO_SMALL,
+            _MC_KEY_NOT_FOUND,
+        )
+
+        self.get_into_calls += 1
+        rcs: list[int] = []
+        for k, p, cap in zip(keys, ptrs, sizes, strict=True):
+            val = self.objects.get(k)
+            if val is None:
+                rcs.append(_MC_KEY_NOT_FOUND)
+            elif len(val) > cap:
+                rcs.append(_MC_BUFFER_TOO_SMALL)
+            else:
+                ctypes.memmove(p, val, len(val))
+                rcs.append(len(val))
+        return rcs
+
+    def batch_get_buffer(self, keys: list[str]) -> list[_FakeBufferHandle | None]:
+        self.buf_get_calls += 1
+        return [
+            _FakeBufferHandle(self.objects[k]) if k in self.objects else None
+            for k in keys
+        ]
+
+    def get_batch(self, keys: list[str]) -> list[bytes]:
+        return [self.objects.get(k, b"") for k in keys]
+
+    def get(self, key: str) -> bytes:
+        return self.objects.get(key, b"")
+
+    def remove(self, key: str, _sync: bool = True) -> int:
+        self.objects.pop(key, None)
+        return 0
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_fake_mr_store(
+    *,
+    mr_put: bool = True,
+    mr_multi_put: bool = False,
+    mr_get: bool = False,
+    fail_register: bool = False,
+    events: list[str] | None = None,
+    checksum_algo: str | None = None,
+) -> tuple[_FakeMooncakeNative, MooncakeAuxObjectStore]:
+    native = _FakeMooncakeNative(fail_register=fail_register, events=events)
+    store = MooncakeAuxObjectStore(
+        native, replicate_config=object(), checksum_algo=checksum_algo
+    )
     store._accepts_buffer_view = True
-    store._supports_mr_put = True
+    store._supports_mr_put = mr_put
+    store._supports_mr_multi_put = mr_multi_put
+    store._supports_mr_get = mr_get
+    return native, store
 
+
+def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
+    native, store = _make_fake_mr_store(mr_put=True)
     writer = AuxObjectWriter(store, timeout_s=5.0, serialize_workers=4)
     done_count = 0
 
@@ -1260,34 +1339,7 @@ def test_mr_pipeline_double_buffered_put_and_zero_copy_buffer_read():
 
 
 def test_mr_pipeline_falls_back_when_register_buffer_fails():
-    class _FailingRegNative:
-        def __init__(self) -> None:
-            self.objects: dict[str, bytes] = {}
-            self.put_batch_calls = 0
-
-        def register_buffer(self, _ptr: int, _size: int) -> int:
-            return -1
-
-        def batch_put_from(self, *_args) -> list[int]:
-            raise AssertionError("batch_put_from must not run when register fails")
-
-        def put_batch(self, keys: list[str], values: list[bytes], _cfg) -> int:
-            self.put_batch_calls += 1
-            for k, v in zip(keys, values, strict=True):
-                self.objects[k] = bytes(v)
-            return 0
-
-        def get(self, key: str) -> bytes:
-            return self.objects.get(key, b"")
-
-        def close(self) -> None:
-            pass
-
-    native = _FailingRegNative()
-    store = MooncakeAuxObjectStore(native, replicate_config=object())
-    store._accepts_buffer_view = True
-    store._supports_mr_put = True
-
+    native, store = _make_fake_mr_store(mr_put=True, fail_register=True)
     writer = AuxObjectWriter(store, timeout_s=5.0)
     tids = np.arange(8, dtype=np.int32)
     hs = np.ones((8, 16), dtype=np.int16) * 7
@@ -1341,46 +1393,13 @@ def test_checksum_algorithms_roundtrip_and_corruption_detection(algo):
 
 
 def test_preframed_mr_zero_copy_put_and_release_after_send():
-    import ctypes
-
     from vllm.distributed.aux_output_connector.object_store import (
         _PREFRAMED_HEADER_RESERVE,
         PreframedAuxObject,
     )
 
     events: list[str] = []
-
-    class _FakeMRNative:
-        def __init__(self) -> None:
-            self.objects: dict[str, bytes] = {}
-            self.registered: dict[int, int] = {}
-
-        def register_buffer(self, ptr: int, size: int) -> int:
-            self.registered[ptr] = size
-            return 0
-
-        def unregister_buffer(self, ptr: int) -> int:
-            self.registered.pop(ptr, None)
-            return 0
-
-        def batch_put_from(
-            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
-        ) -> list[int]:
-            events.append("mr_put")
-            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
-                self.objects[k] = ctypes.string_at(p, sz)
-            return [0] * len(keys)
-
-        def get(self, key: str) -> bytes:
-            return self.objects.get(key, b"")
-
-        def close(self) -> None:
-            pass
-
-    native = _FakeMRNative()
-    store = MooncakeAuxObjectStore(native, replicate_config=object())
-    store._accepts_buffer_view = True
-    store._supports_mr_put = True
+    native, store = _make_fake_mr_store(mr_put=True, events=events)
     writer = AuxObjectWriter(store, timeout_s=5.0)
 
     slab_pair = store.acquire_mr_slab(100, 1024 * 1024)
@@ -1420,70 +1439,11 @@ def test_preframed_mr_zero_copy_put_and_release_after_send():
 
 
 def test_read_aux_hidden_states_batch_pipelined_mr_get_into_and_oversized_fallback():
-    import ctypes
-
     from vllm.distributed.aux_output_connector.object_store import (
-        _MC_BUFFER_TOO_SMALL,
-        _MC_KEY_NOT_FOUND,
         read_aux_hidden_states_batch,
     )
 
-    class _FakeMRGetNative:
-        def __init__(self) -> None:
-            self.objects: dict[str, bytes] = {}
-            self.registered: dict[int, int] = {}
-            self.get_into_calls = 0
-
-        def register_buffer(self, ptr: int, size: int) -> int:
-            self.registered[ptr] = size
-            return 0
-
-        def unregister_buffer(self, ptr: int) -> int:
-            self.registered.pop(ptr, None)
-            return 0
-
-        def batch_put_from(
-            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
-        ) -> list[int]:
-            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
-                self.objects[k] = ctypes.string_at(p, sz)
-            return [0] * len(keys)
-
-        def get_size(self, key: str) -> int:
-            val = self.objects.get(key)
-            return len(val) if val is not None else -1
-
-        def batch_get_into(
-            self, keys: list[str], ptrs: list[int], sizes: list[int]
-        ) -> list[int]:
-            self.get_into_calls += 1
-            rcs: list[int] = []
-            for k, p, cap in zip(keys, ptrs, sizes, strict=True):
-                val = self.objects.get(k)
-                if val is None:
-                    rcs.append(_MC_KEY_NOT_FOUND)
-                elif len(val) > cap:
-                    rcs.append(_MC_BUFFER_TOO_SMALL)
-                else:
-                    ctypes.memmove(p, val, len(val))
-                    rcs.append(len(val))
-            return rcs
-
-        def get_batch(self, keys: list[str]) -> list[bytes]:
-            return [self.objects.get(k, b"") for k in keys]
-
-        def get(self, key: str) -> bytes:
-            return self.objects.get(key, b"")
-
-        def close(self) -> None:
-            pass
-
-    native = _FakeMRGetNative()
-    store = MooncakeAuxObjectStore(native, replicate_config=object())
-    store._accepts_buffer_view = True
-    store._supports_mr_put = True
-    store._supports_mr_get = True
-
+    native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
     writer = AuxObjectWriter(store, timeout_s=5.0)
     rng = np.random.default_rng(7)
     n_seqs, blocks_per_seq, rows_per_block, hidden = 4, 5, 4, 16
@@ -1695,87 +1655,14 @@ def test_writer_dedup_existing_skips_content_keys_and_keeps_tail_keys():
 
 
 def test_mr_arena_scatter_gather_write_and_prealloc_read():
-    import ctypes
-
     from vllm.distributed.aux_output_connector.object_store import (
-        _MC_KEY_NOT_FOUND,
         read_aux_hidden_states_batch,
     )
     from vllm.distributed.aux_output_connector.worker import _HostArrayPool
 
-    class _FakeMultiPutNative:
-        def __init__(self) -> None:
-            self.objects: dict[str, bytes] = {}
-            self.registered: dict[int, int] = {}
-            self.multi_put_calls = 0
-            self.get_into_calls = 0
-
-        def register_buffer(self, ptr: int, size: int) -> int:
-            self.registered[ptr] = size
-            return 0
-
-        def unregister_buffer(self, ptr: int) -> int:
-            self.registered.pop(ptr, None)
-            return 0
-
-        def batch_put_from(
-            self, keys: list[str], ptrs: list[int], sizes: list[int], _cfg
-        ) -> list[int]:
-            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
-                self.objects[k] = ctypes.string_at(p, sz)
-            return [0] * len(keys)
-
-        def batch_put_from_multi_buffers(
-            self,
-            keys: list[str],
-            all_ptrs: list[list[int]],
-            all_sizes: list[list[int]],
-            _cfg,
-        ) -> list[int]:
-            self.multi_put_calls += 1
-            for k, plist, slist in zip(keys, all_ptrs, all_sizes, strict=True):
-                chunks = [
-                    ctypes.string_at(p, sz) for p, sz in zip(plist, slist, strict=True)
-                ]
-                self.objects[k] = b"".join(chunks)
-            return [0] * len(keys)
-
-        def get_size(self, key: str) -> int:
-            val = self.objects.get(key)
-            return len(val) if val is not None else -1
-
-        def batch_get_into(
-            self, keys: list[str], ptrs: list[int], sizes: list[int]
-        ) -> list[int]:
-            self.get_into_calls += 1
-            rcs: list[int] = []
-            for k, p, _cap in zip(keys, ptrs, sizes, strict=True):
-                val = self.objects.get(k)
-                if val is None:
-                    rcs.append(_MC_KEY_NOT_FOUND)
-                else:
-                    ctypes.memmove(p, val, len(val))
-                    rcs.append(len(val))
-            return rcs
-
-        def get_batch(self, keys: list[str]) -> list[bytes]:
-            return [self.objects.get(k, b"") for k in keys]
-
-        def get(self, key: str) -> bytes:
-            return self.objects.get(key, b"")
-
-        def close(self) -> None:
-            pass
-
-    native = _FakeMultiPutNative()
-    store = MooncakeAuxObjectStore(
-        native, replicate_config=object(), checksum_algo="none"
+    native, store = _make_fake_mr_store(
+        mr_put=True, mr_multi_put=True, mr_get=True, checksum_algo="none"
     )
-    store._accepts_buffer_view = True
-    store._supports_mr_put = True
-    store._supports_mr_multi_put = True
-    store._supports_mr_get = True
-
     pool = _HostArrayPool()
     pool.bind_mr_store(store)
     writer = AuxObjectWriter(store, timeout_s=5.0, checksum_algo="none")
@@ -1920,23 +1807,8 @@ def test_aux_output_metrics_counters():
     assert get_aux_output_metrics()["aux_cp_read_amp"] == pytest.approx(2.0)
 
     # MR slab bytes tracks live allocation and returns to 0 on close().
-    class _StubMRNative:
-        def register_buffer(self, ptr: int, size: int) -> int:
-            return 0
-
-        def unregister_buffer(self, ptr: int) -> int:
-            return 0
-
-        def batch_put_from(self, keys, ptrs, sizes, cfg):
-            return 0
-
-        def close(self) -> None:
-            pass
-
     reset_aux_output_metrics()
-    mr_store = MooncakeAuxObjectStore(_StubMRNative(), replicate_config=object())
-    mr_store._accepts_buffer_view = True
-    mr_store._supports_mr_put = True
+    _, mr_store = _make_fake_mr_store(mr_put=True)
     slab = mr_store.register_mr_slab(1024 * 1024)
     assert slab is not None
     assert get_aux_output_metrics()["aux_mr_slab_bytes"] >= 64 * 1024 * 1024

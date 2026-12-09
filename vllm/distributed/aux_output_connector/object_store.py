@@ -34,85 +34,60 @@ logger = init_logger(__name__)
 
 
 class AuxOutputMetrics:
-    """Lightweight, thread-safe observability counters for AuxOutput I/O.
-
-    Tracks:
-      - `aux_write_bytes`: cumulative payload bytes successfully written.
-      - `aux_dedup_hit_ratio`: cross-replica `batch_is_exist` hit rate.
-      - `aux_mr_slab_bytes`: live registered RDMA Memory Region bytes.
-      - `aux_cp_read_amp`: fetched-tokens / requested-tokens read amplification.
-      - `aux_dropped_count`: cumulative objects marked `.dropped`.
-    """
+    """Lightweight, thread-safe observability counters for AuxOutput I/O."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.write_bytes: int = 0
-        self.dedup_checked: int = 0
-        self.dedup_hits: int = 0
-        self.mr_slab_bytes: int = 0
-        self.cp_fetched_tokens: int = 0
-        self.cp_requested_tokens: int = 0
-        self.dropped_count: int = 0
+        self.reset()
 
     def record_write(self, nbytes: int) -> None:
-        if nbytes <= 0:
-            return
-        with self._lock:
-            self.write_bytes += nbytes
+        if nbytes > 0:
+            with self._lock:
+                self.write_bytes += nbytes
 
     def record_dedup(self, checked: int, hits: int) -> None:
-        if checked <= 0:
-            return
-        with self._lock:
-            self.dedup_checked += checked
-            self.dedup_hits += hits
+        if checked > 0:
+            with self._lock:
+                self.dedup_checked += checked
+                self.dedup_hits += hits
 
     def record_mr_slab_delta(self, delta_bytes: int) -> None:
-        if delta_bytes == 0:
-            return
-        with self._lock:
-            self.mr_slab_bytes = max(0, self.mr_slab_bytes + delta_bytes)
+        if delta_bytes:
+            with self._lock:
+                self.mr_slab_bytes = max(0, self.mr_slab_bytes + delta_bytes)
 
     def record_cp_read(self, fetched_tokens: int, requested_tokens: int) -> None:
-        if requested_tokens <= 0:
-            return
-        with self._lock:
-            self.cp_fetched_tokens += fetched_tokens
-            self.cp_requested_tokens += requested_tokens
+        if requested_tokens > 0:
+            with self._lock:
+                self.cp_fetched_tokens += fetched_tokens
+                self.cp_requested_tokens += requested_tokens
 
     def record_dropped(self, count: int) -> None:
-        if count <= 0:
-            return
-        with self._lock:
-            self.dropped_count += count
+        if count > 0:
+            with self._lock:
+                self.dropped_count += count
 
     def snapshot(self) -> dict[str, int | float]:
         with self._lock:
-            dedup_ratio = (
-                self.dedup_hits / self.dedup_checked if self.dedup_checked else 0.0
-            )
-            cp_amp = (
-                self.cp_fetched_tokens / self.cp_requested_tokens
-                if self.cp_requested_tokens
-                else 1.0
-            )
             return {
                 "aux_write_bytes": self.write_bytes,
-                "aux_dedup_hit_ratio": dedup_ratio,
+                "aux_dedup_hit_ratio": (
+                    self.dedup_hits / self.dedup_checked if self.dedup_checked else 0.0
+                ),
                 "aux_mr_slab_bytes": self.mr_slab_bytes,
-                "aux_cp_read_amp": cp_amp,
+                "aux_cp_read_amp": (
+                    self.cp_fetched_tokens / self.cp_requested_tokens
+                    if self.cp_requested_tokens
+                    else 1.0
+                ),
                 "aux_dropped_count": self.dropped_count,
             }
 
     def reset(self) -> None:
         with self._lock:
-            self.write_bytes = 0
-            self.dedup_checked = 0
-            self.dedup_hits = 0
-            self.mr_slab_bytes = 0
-            self.cp_fetched_tokens = 0
-            self.cp_requested_tokens = 0
-            self.dropped_count = 0
+            self.write_bytes = self.dedup_checked = self.dedup_hits = 0
+            self.mr_slab_bytes = self.cp_fetched_tokens = 0
+            self.cp_requested_tokens = self.dropped_count = 0
 
 
 _AUX_METRICS = AuxOutputMetrics()
@@ -315,18 +290,27 @@ class MooncakeAuxObjectStore:
         replicate_config.with_hard_pin = hard_pin
         return cls(store, replicate_config, checksum_algo=checksum_algo)
 
+    def _raise_put_error(
+        self, op: str, keys: Sequence[str], codes: Sequence[int]
+    ) -> None:
+        bad = [c for c in codes if c]
+        if not bad:
+            return
+        error = (
+            BlockObjectStoreError
+            if any(c == _NO_AVAILABLE_HANDLE for c in bad)
+            else RuntimeError
+        )
+        raise error(
+            f"Mooncake failed to {op} {len(keys)} auxiliary-output "
+            f"objects from {keys[0]!r}: {bad[0]}"
+        )
+
     def put_batch(self, keys: Sequence[str], values: Sequence[bytes]) -> None:
         """Write every object; raise `BlockObjectStoreError` if Mooncake has no
         room for them (`NO_AVAILABLE_HANDLE`), `RuntimeError` on other errors."""
         code = self._store.put_batch(list(keys), list(values), self._replicate_config)
-        if code:
-            error = (
-                BlockObjectStoreError if code == _NO_AVAILABLE_HANDLE else RuntimeError
-            )
-            raise error(
-                f"Mooncake failed to write {len(keys)} auxiliary-output "
-                f"objects from {keys[0]!r}: {code}"
-            )
+        self._raise_put_error("write", keys, (code,))
 
     def _rebuild_registered_ranges_locked(self) -> None:
         ranges = [
@@ -340,16 +324,36 @@ class MooncakeAuxObjectStore:
             _AUX_METRICS.record_mr_slab_delta(total_bytes - self._tracked_mr_bytes)
             self._tracked_mr_bytes = total_bytes
 
+    def _alloc_and_register_slab_locked(
+        self, nbytes: int, *, pin_cuda: bool, disable_on_fail: bool
+    ) -> _MRSlab | None:
+        try:
+            slab = _MRSlab(nbytes, pin_cuda=pin_cuda)
+            rc = self._store.register_buffer(slab.ptr, slab.nbytes)
+            if rc != 0:
+                slab.close()
+                logger.warning(
+                    "Mooncake register_buffer(%d B) returned %s.", slab.nbytes, rc
+                )
+                if disable_on_fail:
+                    self._supports_mr_put = self._supports_mr_get = False
+                return None
+            return slab
+        except Exception as e:
+            logger.warning("Mooncake MR slab registration failed (%s).", e)
+            if disable_on_fail:
+                self._supports_mr_put = self._supports_mr_get = False
+            return None
+
     def is_mr_registered(self, arr: np.ndarray) -> bool:
         """Return True iff `arr` is C-contiguous and fully backed by a memory
         region already registered with Mooncake RDMA."""
         if not arr.flags["C_CONTIGUOUS"]:
             return False
-        nbytes = arr.nbytes
-        if nbytes == 0:
+        if arr.nbytes == 0:
             return True
         ptr = int(arr.ctypes.data)
-        end = ptr + nbytes
+        end = ptr + arr.nbytes
         return any(lo <= ptr and end <= hi for lo, hi in self._registered_ranges)
 
     def register_mr_slab(
@@ -360,19 +364,14 @@ class MooncakeAuxObjectStore:
         if not (self._supports_mr_put or self._supports_mr_get):
             return None
         with self._mr_lock:
-            try:
-                slab = _MRSlab(nbytes, pin_cuda=pin_cuda)
-                rc = self._store.register_buffer(slab.ptr, slab.nbytes)
-                if rc != 0:
-                    slab.close()
-                    return None
-                self._arena_slabs.append(slab)
-                self._rebuild_registered_ranges_locked()
-                assert slab.arr is not None
-                return slab.arr, slab.ptr
-            except Exception as e:
-                logger.warning("Mooncake MR arena registration failed (%s).", e)
+            slab = self._alloc_and_register_slab_locked(
+                nbytes, pin_cuda=pin_cuda, disable_on_fail=False
+            )
+            if slab is None or slab.arr is None:
                 return None
+            self._arena_slabs.append(slab)
+            self._rebuild_registered_ranges_locked()
+            return slab.arr, slab.ptr
 
     def alloc_mr_array(
         self,
@@ -385,8 +384,9 @@ class MooncakeAuxObjectStore:
         slab (transparently falling back to `np.empty` on non-MR stores)."""
         dt = np.dtype(dtype)
         count = math.prod(shape)
-        nbytes = count * dt.itemsize
-        slab_pair = self.register_mr_slab(max(nbytes, 64), pin_cuda=pin_cuda)
+        slab_pair = self.register_mr_slab(
+            max(count * dt.itemsize, 64), pin_cuda=pin_cuda
+        )
         if slab_pair is None:
             return np.empty(shape, dtype=dt)
         return np.frombuffer(slab_pair[0], dtype=dt, count=count).reshape(shape)
@@ -410,32 +410,14 @@ class MooncakeAuxObjectStore:
             if slab is not None:
                 slab.close(getattr(self._store, "unregister_buffer", None))
                 del self._mr_slabs[slot]
-            try:
-                new_slab = _MRSlab(new_size, pin_cuda=pin_cuda)
-                rc = self._store.register_buffer(new_slab.ptr, new_slab.nbytes)
-                if rc != 0:
-                    new_slab.close()
-                    logger.warning(
-                        "Mooncake register_buffer(%d B) returned %s; falling back to "
-                        "non-MR path.",
-                        new_slab.nbytes,
-                        rc,
-                    )
-                    self._supports_mr_put = False
-                    self._supports_mr_get = False
-                    return None
-                self._mr_slabs[slot] = new_slab
-                self._rebuild_registered_ranges_locked()
-                return new_slab
-            except Exception as e:
-                logger.warning(
-                    "Mooncake MR slab registration failed (%s); falling back to "
-                    "non-MR path.",
-                    e,
-                )
-                self._supports_mr_put = False
-                self._supports_mr_get = False
+            new_slab = self._alloc_and_register_slab_locked(
+                new_size, pin_cuda=pin_cuda, disable_on_fail=True
+            )
+            if new_slab is None:
                 return None
+            self._mr_slabs[slot] = new_slab
+            self._rebuild_registered_ranges_locked()
+            return new_slab
 
     def acquire_mr_slab(
         self, slot: int, min_bytes: int, *, pin_cuda: bool = False
@@ -443,9 +425,9 @@ class MooncakeAuxObjectStore:
         """Return a registered `(uint8_view, base_ptr)` RDMA MR slab for `slot`,
         or `None` if MR registration is unavailable."""
         slab = self._acquire_mr_slab_obj(slot, min_bytes, pin_cuda=pin_cuda)
-        if slab is None or slab.arr is None:
-            return None
-        return slab.arr, slab.ptr
+        return (
+            (slab.arr, slab.ptr) if slab is not None and slab.arr is not None else None
+        )
 
     def acquire_mr_tensor(
         self, slot: int, min_bytes: int
@@ -460,26 +442,27 @@ class MooncakeAuxObjectStore:
         )
         return tensor, slab.arr, slab.ptr
 
+    def _probe_read_slot_cap(self, sample_keys: Sequence[str]) -> int:
+        if self._read_slot_cap > 0:
+            return self._read_slot_cap
+        get_size = getattr(self._store, "get_size", None)
+        if callable(get_size):
+            for k in sample_keys[:4]:
+                try:
+                    sz = int(get_size(k))
+                except Exception:
+                    sz = 0
+                if sz > 0:
+                    self._read_slot_cap = max(
+                        _READ_MR_MIN_SLOT_CAP, (int(sz * 1.25) + 65535) & ~65535
+                    )
+                    break
+        return self._read_slot_cap
+
     def read_pipe_chunk_size(self, sample_keys: Sequence[str]) -> int:
         """Choose a pipeline chunk count bounded by `_READ_MR_TARGET_SLAB_BYTES`
-        so large objects (e.g. 16-32 MiB) do not allocate multi-GiB Read MR
-        slabs and still overlap RDMA transfer with CPU decode."""
-        cap = self._read_slot_cap
-        if cap <= 0:
-            get_size = getattr(self._store, "get_size", None)
-            if callable(get_size):
-                for k in sample_keys[:4]:
-                    try:
-                        sz = int(get_size(k))
-                    except Exception:
-                        sz = 0
-                    if sz > 0:
-                        cap = max(
-                            _READ_MR_MIN_SLOT_CAP,
-                            ((int(sz * 1.25) + 65535) & ~65535),
-                        )
-                        self._read_slot_cap = cap
-                        break
+        so large objects do not allocate multi-GiB Read MR slabs."""
+        cap = self._probe_read_slot_cap(sample_keys)
         if cap <= 0:
             return _READ_MR_PIPE_CHUNK
         return max(4, min(_READ_MR_PIPE_CHUNK, _READ_MR_TARGET_SLAB_BYTES // cap))
@@ -499,37 +482,15 @@ class MooncakeAuxObjectStore:
         key_list = list(keys)
         if not key_list:
             return []
-        if not self._supports_mr_get:
-            return self.get_batch_views(key_list)
-        slot_cap = self._read_slot_cap
+        slot_cap = self._probe_read_slot_cap(key_list) if self._supports_mr_get else 0
         if slot_cap <= 0:
-            probed = 0
-            get_size = getattr(self._store, "get_size", None)
-            if callable(get_size):
-                for k in key_list[:4]:
-                    try:
-                        sz = int(get_size(k))
-                    except Exception:
-                        sz = 0
-                    if sz > probed:
-                        probed = sz
-                        break
-            if probed > 0:
-                slot_cap = max(
-                    _READ_MR_MIN_SLOT_CAP,
-                    ((int(probed * 1.25) + 65535) & ~65535),
-                )
-                self._read_slot_cap = slot_cap
-            else:
-                # Keys may not exist yet; fall back to normal fetch/wait path.
-                return self.get_batch_views(key_list)
+            return self.get_batch_views(key_list)
         slab_pair = self.acquire_mr_slab(slot, len(key_list) * slot_cap)
         if slab_pair is None:
             return self.get_batch_views(key_list)
         slab_arr, slab_ptr = slab_pair
         ptrs = [slab_ptr + i * slot_cap for i in range(len(key_list))]
-        sizes = [slot_cap] * len(key_list)
-        rcs = self._store.batch_get_into(key_list, ptrs, sizes)
+        rcs = self._store.batch_get_into(key_list, ptrs, [slot_cap] * len(key_list))
         views: list[memoryview | bytes | None] = [None] * len(key_list)
         oversized_idx: list[int] = []
         for i, rc in enumerate(rcs):
@@ -537,11 +498,8 @@ class MooncakeAuxObjectStore:
                 views[i] = memoryview(slab_arr[i * slot_cap : i * slot_cap + rc])
             elif rc == _MC_BUFFER_TOO_SMALL:
                 oversized_idx.append(i)
-            elif rc == _MC_KEY_NOT_FOUND or rc <= 0:
-                views[i] = None
         if oversized_idx:
-            over_keys = [key_list[i] for i in oversized_idx]
-            over_vals = self.get_batch_views(over_keys)
+            over_vals = self.get_batch_views([key_list[i] for i in oversized_idx])
             max_seen = slot_cap
             for i, val in zip(oversized_idx, over_vals, strict=True):
                 views[i] = val
@@ -565,17 +523,7 @@ class MooncakeAuxObjectStore:
             [list(ss) for ss in size_lists],
             self._replicate_config,
         )
-        bad = [c for c in codes if c]
-        if bad:
-            error = (
-                BlockObjectStoreError
-                if any(c == _NO_AVAILABLE_HANDLE for c in bad)
-                else RuntimeError
-            )
-            raise error(
-                f"Mooncake failed to scatter-gather MR-write {len(keys)} "
-                f"auxiliary-output objects from {keys[0]!r}: {bad[0]}"
-            )
+        self._raise_put_error("scatter-gather MR-write", keys, codes)
 
     def put_batch_from_mr(
         self, keys: Sequence[str], ptrs: Sequence[int], sizes: Sequence[int]
@@ -584,17 +532,7 @@ class MooncakeAuxObjectStore:
         codes = self._store.batch_put_from(
             list(keys), list(ptrs), list(sizes), self._replicate_config
         )
-        bad = [c for c in codes if c]
-        if bad:
-            error = (
-                BlockObjectStoreError
-                if any(c == _NO_AVAILABLE_HANDLE for c in bad)
-                else RuntimeError
-            )
-            raise error(
-                f"Mooncake failed to MR-write {len(keys)} auxiliary-output "
-                f"objects from {keys[0]!r}: {bad[0]}"
-            )
+        self._raise_put_error("MR-write", keys, codes)
 
     def batch_is_exist(self, keys: Sequence[str]) -> list[bool]:
         """Return whether each key already exists in Mooncake."""
@@ -824,13 +762,21 @@ def _prepare_safetensors(
     return header_bytes, 8 + len(header_bytes) + offset, arrays
 
 
+def _write_st_header(dst: np.ndarray, off: int, header_bytes: bytes) -> int:
+    """Write 8-byte little-endian Safetensors header length + JSON at `dst[off:]`."""
+    end = off + 8 + len(header_bytes)
+    dst[off : off + 8] = np.frombuffer(
+        len(header_bytes).to_bytes(8, "little"), dtype=np.uint8
+    )
+    dst[off + 8 : end] = np.frombuffer(header_bytes, dtype=np.uint8)
+    return end
+
+
 def _write_safetensors_into(
     dst: np.ndarray, header_bytes: bytes, arrays: list[np.ndarray]
 ) -> None:
     """Write a planned Safetensors payload into a contiguous uint8 slice."""
-    pos = 8 + len(header_bytes)
-    dst[:8] = np.frombuffer(len(header_bytes).to_bytes(8, "little"), dtype=np.uint8)
-    dst[8:pos] = np.frombuffer(header_bytes, dtype=np.uint8)
+    pos = _write_st_header(dst, 0, header_bytes)
     for a in arrays:
         src = a.view(np.uint8).ravel()
         if src.size:
@@ -910,23 +856,19 @@ def _resolve_checksum_algo(algo: str | None = None) -> str:
         else os.environ.get("VLLM_AUX_OUTPUT_CHECKSUM", "crc32")
     ).lower()
     if name == "auto":
-        if _xxhash is not None:
-            return "xxh3_64"
-        return "crc32"
-    if name == "none":
-        return "none"
+        return "xxh3_64" if _xxhash is not None else "crc32"
+    if name in ("none", "crc32"):
+        return name
     if name == "xxh3_64":
         if _xxhash is None:
             raise RuntimeError("checksum_algo='xxh3_64' requires the 'xxhash' package")
-        return "xxh3_64"
+        return name
     if name == "crc32c":
         if _google_crc32c is None:
             raise RuntimeError(
                 "checksum_algo='crc32c' requires the 'google_crc32c' package"
             )
-        return "crc32c"
-    if name == "crc32":
-        return "crc32"
+        return name
     raise ValueError(
         f"Unsupported auxiliary-output checksum_algo {name!r}; "
         "expected 'crc32', 'crc32c', 'xxh3_64', 'none', or 'auto'."
@@ -938,32 +880,28 @@ def _checksum(
     metadata: dict[str, str],
     algo: str = "crc32",
 ) -> str:
-    """Checksum of the metadata other than checksum keys, and of the arrays
-    with their names, dtypes and shapes. Supports `crc32` (default wire
-    compatible), `crc32c` (hardware SSE4.2/VPCLMULQDQ), and `xxh3_64` (SIMD)."""
+    """Checksum of metadata (excluding checksum keys) and sorted field arrays."""
     rest = sorted((k, v) for k, v in metadata.items() if k not in _CHECKSUM_META_KEYS)
-    meta_bytes = json.dumps(rest).encode()
+    chunks: list[bytes | memoryview] = [json.dumps(rest).encode()]
+    for name in sorted(fields):
+        array = np.ascontiguousarray(fields[name])
+        chunks.append(f"{name}:{array.dtype.str}:{array.shape}".encode())
+        chunks.append(memoryview(array).cast("B"))
     if algo == "xxh3_64":
         assert _xxhash is not None
-        h = _xxhash.xxh3_64(meta_bytes)
-        for name in sorted(fields):
-            array = np.ascontiguousarray(fields[name])
-            h.update(f"{name}:{array.dtype.str}:{array.shape}".encode())
-            h.update(memoryview(array).cast("B"))
+        h = _xxhash.xxh3_64()
+        for c in chunks:
+            h.update(c)
         return h.hexdigest()
     if algo == "crc32c":
         assert _google_crc32c is not None
-        h_c = _google_crc32c.Checksum(meta_bytes)
-        for name in sorted(fields):
-            array = np.ascontiguousarray(fields[name])
-            h_c.update(f"{name}:{array.dtype.str}:{array.shape}".encode())
-            h_c.update(memoryview(array).cast("B"))
+        h_c = _google_crc32c.Checksum()
+        for c in chunks:
+            h_c.update(c)
         return f"{int.from_bytes(h_c.digest(), 'big'):08x}"
-    crc = zlib.crc32(meta_bytes)
-    for name in sorted(fields):
-        array = np.ascontiguousarray(fields[name])
-        crc = zlib.crc32(f"{name}:{array.dtype.str}:{array.shape}".encode(), crc)
-        crc = zlib.crc32(memoryview(array).cast("B"), crc)
+    crc = 0
+    for c in chunks:
+        crc = zlib.crc32(c, crc)
     return f"{crc:08x}"
 
 
@@ -1194,9 +1132,13 @@ def read_aux_spans(
     `field`, the token ids they were computed for, and their positions, for
     `verify_aux_rows`. Waits up to `timeout_s` in total for objects that are
     still being written."""
-    rows, token_ids, positions, _ = _read_aux_spans_with_metadata(
-        store, spans, field=field, timeout_s=timeout_s, token_ranges=token_ranges
-    )
+    rows, token_ids, positions, _ = read_aux_spans_batch(
+        store,
+        [spans],
+        field=field,
+        timeout_s=timeout_s,
+        token_ranges_list=[token_ranges] if token_ranges is not None else None,
+    )[0]
     return rows, token_ids, positions
 
 
@@ -1228,14 +1170,14 @@ def read_aux_hidden_states(
     pre-allocated `out` NumPy buffer avoids per-call mmap page faults. Passing
     `token_ranges` (e.g., from `cp_token_ranges`) fetches only the objects
     overlapping those ranges."""
-    rows, token_ids, positions, metadata = _read_aux_spans_with_metadata(
+    rows, token_ids, positions, metadata = read_aux_spans_batch(
         store,
-        spans,
+        [spans],
         field="hidden_states",
         timeout_s=timeout_s,
-        out=out,
-        token_ranges=token_ranges,
-    )
+        out=[out] if out is not None else None,
+        token_ranges_list=[token_ranges] if token_ranges is not None else None,
+    )[0]
     return _rows_to_hidden_tensor(rows, metadata), token_ids, positions
 
 
@@ -1343,6 +1285,10 @@ def _iter_mr_chunks(
         ft.join()
 
 
+def _empty_span_result() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
+    return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
+
+
 def read_aux_spans_batch(
     store: AuxObjectStore,
     spans_list: Sequence[Sequence[tuple[str, int, int]]],
@@ -1352,7 +1298,7 @@ def read_aux_spans_batch(
     out: Sequence[np.ndarray] | np.ndarray | None = None,
     token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]]:
-    """Batch-read `field` for multiple sequences using double-buffered RDMA
+    """Batch-read `field` for one or more sequences using double-buffered RDMA
     `batch_get_into` pipelined with parallel decode, optional CP `token_ranges`
     pruning, and scatter-copy into optional pre-allocated `out` buffers."""
     if not spans_list:
@@ -1362,44 +1308,26 @@ def read_aux_spans_batch(
             f"token_ranges_list length ({len(token_ranges_list)}) must match "
             f"spans_list length ({len(spans_list)})"
         )
-    effective_spans_list: list[Sequence[tuple[str, int, int]]] = []
+    key_targets: dict[str, list[tuple[int, int, int, int]]] = {}
+    seq_total_rows: list[int] = []
     all_keys: list[str] = []
-    seen_keys: set[str] = set()
     for seq_idx, spans in enumerate(spans_list):
         _validate_abutting_spans(spans)
         seq_ranges = (
             token_ranges_list[seq_idx] if token_ranges_list is not None else None
         )
         eff = slice_aux_spans(spans, seq_ranges) if seq_ranges is not None else spans
-        effective_spans_list.append(eff)
-        for key, _start, _end in eff:
-            if key not in seen_keys:
-                seen_keys.add(key)
-                all_keys.append(key)
-
-    if not getattr(store, "_supports_mr_get", False) or len(all_keys) < 4:
-        return [
-            _read_aux_spans_with_metadata(
-                store,
-                spans,
-                field=field,
-                timeout_s=timeout_s,
-                out=out[idx] if out is not None else None,
-                token_ranges=(
-                    token_ranges_list[idx] if token_ranges_list is not None else None
-                ),
-            )
-            for idx, spans in enumerate(spans_list)
-        ]
-
-    key_targets: dict[str, list[tuple[int, int, int, int]]] = {}
-    seq_total_rows: list[int] = []
-    for seq_idx, spans in enumerate(effective_spans_list):
         cur = 0
-        for key, start, end in spans:
-            key_targets.setdefault(key, []).append((seq_idx, cur, start, end))
+        for key, start, end in eff:
+            if key not in key_targets:
+                all_keys.append(key)
+                key_targets[key] = []
+            key_targets[key].append((seq_idx, cur, start, end))
             cur += end - start
         seq_total_rows.append(cur)
+
+    if not all_keys:
+        return [_empty_span_result() for _ in spans_list]
 
     seq_rows: list[np.ndarray | None] = [
         out[i] if out is not None else None for i in range(len(spans_list))
@@ -1409,7 +1337,6 @@ def read_aux_spans_batch(
     seq_meta: list[dict[str, str]] = [{} for _ in spans_list]
     alloc_lock = threading.Lock()
     fetched_tokens_by_key: dict[str, int] = {}
-    pool = _get_read_pool()
 
     def _ensure_seq_buffers(
         seq_idx: int,
@@ -1437,7 +1364,13 @@ def read_aux_spans_batch(
             return r_buf, t_buf, p_buf
 
     deadline = time.monotonic() + timeout_s
-    for chunk_keys, raw_map in _iter_mr_chunks(store, all_keys, deadline, timeout_s):
+    use_mr_pipe = bool(getattr(store, "_supports_mr_get", False)) and len(all_keys) >= 4
+    chunk_iter = (
+        _iter_mr_chunks(store, all_keys, deadline, timeout_s)
+        if use_mr_pipe
+        else iter(((all_keys, _get_batch(store, all_keys, deadline, timeout_s)),))
+    )
+    for chunk_keys, raw_map in chunk_iter:
 
         def _decode_and_scatter(k: str, raw_map: dict[str, bytes] = raw_map) -> None:
             fields, metadata = _load(k, raw_map[k])
@@ -1467,13 +1400,20 @@ def read_aux_spans_batch(
                     p_buf[dst_off : dst_off + n] = np.arange(start, end, dtype=np.int64)
                 seq_meta[seq_idx] = metadata
 
-        list(pool.map(_decode_and_scatter, chunk_keys))
+        if use_mr_pipe or (
+            len(chunk_keys) >= _PARALLEL_OBJECT_MIN_COUNT
+            and sum(len(raw_map[k]) for k in chunk_keys) >= _PARALLEL_READ_MIN_BYTES
+        ):
+            list(_get_read_pool().map(_decode_and_scatter, chunk_keys))
+        else:
+            for k in chunk_keys:
+                _decode_and_scatter(k)
 
     _AUX_METRICS.record_cp_read(
         sum(fetched_tokens_by_key.values()), sum(seq_total_rows)
     )
     return [
-        (np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {})
+        _empty_span_result()
         if (seq_rows[i] is None or seq_tids[i] is None or seq_pos[i] is None)
         else (seq_rows[i], seq_tids[i], seq_pos[i], seq_meta[i])  # type: ignore[misc]
         for i in range(len(spans_list))
@@ -1547,11 +1487,9 @@ def _serialize_object_to_slice(
 ) -> int | None:
     """Serialize one object directly into a pre-registered MR slab slice."""
     plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
-    if isinstance(plan, bytes):
+    if isinstance(plan, bytes) or plan[1] > dst_u8.size:
         return None
     header_bytes, total_size, arrays = plan
-    if total_size > dst_u8.size:
-        return None
     _write_safetensors_into(dst_u8[:total_size], header_bytes, arrays)
     return total_size
 
@@ -1563,15 +1501,16 @@ def _serialize_object_into(
     *,
     checksum_algo: str = "crc32",
 ) -> tuple[np.ndarray | None, bytes | memoryview]:
-    """Serialize one object into a reusable uint8 scratch buffer (zero glibc
-    mmap/munmap per object) and return `(scratch, buffer_view)`."""
+    """Serialize one object into a reusable uint8 scratch buffer."""
     plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
     if isinstance(plan, bytes):
         return scratch, plan
     header_bytes, total_size, arrays = plan
     if scratch is None or scratch.size < total_size:
-        alloc_size = max(total_size, (scratch.size * 2) if scratch is not None else 0)
-        scratch = np.empty(alloc_size, dtype=np.uint8)
+        scratch = np.empty(
+            max(total_size, scratch.size * 2 if scratch is not None else 0),
+            dtype=np.uint8,
+        )
     _write_safetensors_into(scratch[:total_size], header_bytes, arrays)
     return scratch, memoryview(scratch[:total_size])
 
@@ -1590,125 +1529,6 @@ def _serialize_object(
     buf = np.empty(total_size, dtype=np.uint8)
     _write_safetensors_into(buf, header_bytes, arrays)
     return buf.tobytes()
-
-
-def _read_aux_spans_with_metadata(
-    store: AuxObjectStore,
-    spans: Sequence[tuple[str, int, int]],
-    *,
-    field: str,
-    timeout_s: float,
-    out: np.ndarray | None = None,
-    token_ranges: Sequence[tuple[int, int]] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
-    _validate_abutting_spans(spans)
-    effective_spans = (
-        slice_aux_spans(spans, token_ranges) if token_ranges is not None else spans
-    )
-    if not effective_spans:
-        return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
-    deadline = time.monotonic() + timeout_s
-    mr_slot: int | None = None
-    keys = [k for k, _, _ in effective_spans]
-    if getattr(store, "_supports_mr_get", False) and len(keys) >= 4:
-        mr_slot = store.rent_read_mr_slot()  # type: ignore[attr-defined]
-    try:
-        raw_by_key = _get_batch(store, keys, deadline, timeout_s, mr_slot=mr_slot)
-        total_raw_bytes = sum(len(v) for v in raw_by_key.values())
-        use_parallel = (
-            len(raw_by_key) >= _PARALLEL_OBJECT_MIN_COUNT
-            and total_raw_bytes >= _PARALLEL_READ_MIN_BYTES
-        )
-        loaded: dict[str, tuple[dict[str, np.ndarray], dict[str, str]]] = {}
-        if use_parallel:
-            unique_keys = list(raw_by_key.keys())
-            pool = _get_read_pool()
-            decoded = list(pool.map(lambda k: _load(k, raw_by_key[k]), unique_keys))
-            loaded = dict(zip(unique_keys, decoded, strict=True))
-        row_slices: list[np.ndarray] = []
-        tid_slices: list[np.ndarray] = []
-        pos_ranges: list[tuple[int, int]] = []
-        last_metadata: dict[str, str] = {}
-        for key, start, end in effective_spans:
-            if (cached := loaded.get(key)) is None:
-                cached = _load(key, raw_by_key[key])
-                loaded[key] = cached
-            fields, metadata = cached
-            val_arr, tid_arr, first, last = _validate_token_object(
-                key, fields, metadata, field
-            )
-            if not first <= start <= end <= last:
-                raise ValueError(
-                    f"positions [{start}, {end}) are not in auxiliary-output object "
-                    f"{key!r}, which holds [{first}, {last})"
-                )
-            last_metadata = metadata
-            row_slices.append(val_arr[start - first : end - first])
-            tid_slices.append(tid_arr[start - first : end - first])
-            pos_ranges.append((start, end))
-        fetched_tokens = sum(len(f["token_ids"]) for f, _ in loaded.values())
-        requested_tokens = sum(e - s for s, e in pos_ranges)
-        _AUX_METRICS.record_cp_read(fetched_tokens, requested_tokens)
-        if not row_slices:
-            return np.empty(0), np.empty(0, np.int32), np.empty(0, np.int64), {}
-        if len(row_slices) == 1:
-            s0, e0 = pos_ranges[0]
-            if out is not None:
-                np.copyto(out, row_slices[0])
-                out_r0 = out
-            else:
-                out_r0 = np.array(row_slices[0], copy=True, order="C")
-            return (
-                out_r0,
-                np.array(tid_slices[0], copy=True, order="C"),
-                np.arange(s0, e0, dtype=np.int64),
-                last_metadata,
-            )
-        total_rows = sum(r.shape[0] for r in row_slices)
-        row_dtype = row_slices[0].dtype
-        row_tail = row_slices[0].shape[1:]
-        out_rows = (
-            out
-            if out is not None
-            else np.empty((total_rows, *row_tail), dtype=row_dtype)
-        )
-        out_tids = np.empty(total_rows, dtype=tid_slices[0].dtype)
-        out_pos = np.empty(total_rows, dtype=np.int64)
-        dst_offsets: list[int] = []
-        cur = 0
-        for r in row_slices:
-            dst_offsets.append(cur)
-            cur += r.shape[0]
-        if (
-            len(row_slices) >= _PARALLEL_OBJECT_MIN_COUNT
-            and out_rows.nbytes >= _PARALLEL_READ_MIN_BYTES
-        ):
-            pool = _get_read_pool()
-
-            def _scatter(idx: int) -> None:
-                off = dst_offsets[idx]
-                src_r = row_slices[idx]
-                n = src_r.shape[0]
-                if n:
-                    np.copyto(out_rows[off : off + n], src_r)
-                    np.copyto(out_tids[off : off + n], tid_slices[idx])
-                    s_p, e_p = pos_ranges[idx]
-                    out_pos[off : off + n] = np.arange(s_p, e_p, dtype=np.int64)
-
-            list(pool.map(_scatter, range(len(row_slices))))
-        else:
-            for idx, off in enumerate(dst_offsets):
-                src_r = row_slices[idx]
-                n = src_r.shape[0]
-                if n:
-                    np.copyto(out_rows[off : off + n], src_r)
-                    np.copyto(out_tids[off : off + n], tid_slices[idx])
-                    s_p, e_p = pos_ranges[idx]
-                    out_pos[off : off + n] = np.arange(s_p, e_p, dtype=np.int64)
-        return out_rows, out_tids, out_pos, last_metadata
-    finally:
-        if mr_slot is not None:
-            store.return_read_mr_slot(mr_slot)  # type: ignore[attr-defined]
 
 
 def _as_writable_tensor(
@@ -1953,9 +1773,11 @@ def _frame_preframed_in_place(
     """Write a standard Safetensors header right before `item.payload_offset`
     inside `item.slab_arr` (zero tensor payload copies) and return
     `(mr_ptr, total_size)` for direct RDMA `batch_put_from`."""
-    count = math.prod(item.shape)
     arr = np.frombuffer(
-        item.slab_arr, dtype=item.dtype, count=count, offset=item.payload_offset
+        item.slab_arr,
+        dtype=item.dtype,
+        count=math.prod(item.shape),
+        offset=item.payload_offset,
     ).reshape(item.shape)
     plan = _prepare_safetensors(
         {item.field_name: arr}, item.metadata, checksum_algo=checksum_algo
@@ -1967,12 +1789,7 @@ def _frame_preframed_in_place(
     if prefix_len > item.payload_offset:
         return None
     start = item.payload_offset - prefix_len
-    item.slab_arr[start : start + 8] = np.frombuffer(
-        len(header_bytes).to_bytes(8, "little"), dtype=np.uint8
-    )
-    item.slab_arr[start + 8 : item.payload_offset] = np.frombuffer(
-        header_bytes, dtype=np.uint8
-    )
+    _write_st_header(item.slab_arr, start, header_bytes)
     return item.slab_ptr + start, total_size
 
 
@@ -2227,11 +2044,7 @@ class AuxObjectWriter:
         for p, off in zip(plans, hdr_offsets, strict=True):
             assert not isinstance(p, bytes)
             hdr_bytes, _tot, arrs = p
-            plen = 8 + len(hdr_bytes)
-            slab_arr[off : off + 8] = np.frombuffer(
-                len(hdr_bytes).to_bytes(8, "little"), dtype=np.uint8
-            )
-            slab_arr[off + 8 : off + plen] = np.frombuffer(hdr_bytes, dtype=np.uint8)
+            plen = _write_st_header(slab_arr, off, hdr_bytes) - off
             multi_ptrs.append(
                 [slab_ptr + off, *(int(a.ctypes.data) for a in arrs if a.nbytes)]
             )
@@ -2334,40 +2147,24 @@ class AuxObjectWriter:
         error: str | None = None
         written_bytes = 0
         try:
-            if not prepared.keys:
-                error = None
-            elif prepared.multi_ptrs is not None and prepared.multi_sizes is not None:
-                mptrs, msizes = prepared.multi_ptrs, prepared.multi_sizes
-                error = self._send_with_retry(
-                    prepared.keys,
-                    batch.deadline,
-                    lambda: self._store.put_batch_from_mr_multi(  # type: ignore[attr-defined]
-                        prepared.keys, mptrs, msizes
-                    ),
-                )
+            if prepared.keys:
+                keys = prepared.keys
+                if prepared.multi_ptrs is not None and prepared.multi_sizes is not None:
+                    mp, ms = prepared.multi_ptrs, prepared.multi_sizes
+                    send_fn = lambda: self._store.put_batch_from_mr_multi(keys, mp, ms)  # type: ignore[attr-defined]
+                    nbytes = sum(sum(sl) for sl in ms)
+                elif prepared.ptrs is not None and prepared.sizes is not None:
+                    ps, sz = prepared.ptrs, prepared.sizes
+                    send_fn = lambda: self._store.put_batch_from_mr(keys, ps, sz)  # type: ignore[attr-defined]
+                    nbytes = sum(sz)
+                else:
+                    assert prepared.values is not None
+                    vals = prepared.values
+                    send_fn = lambda: self._store.put_batch(keys, vals)
+                    nbytes = sum(len(v) for v in vals)
+                error = self._send_with_retry(keys, batch.deadline, send_fn)
                 if error is None:
-                    written_bytes = sum(sum(sl) for sl in msizes)
-            elif prepared.ptrs is not None and prepared.sizes is not None:
-                ptrs, sizes = prepared.ptrs, prepared.sizes
-                error = self._send_with_retry(
-                    prepared.keys,
-                    batch.deadline,
-                    lambda: self._store.put_batch_from_mr(  # type: ignore[attr-defined]
-                        prepared.keys, ptrs, sizes
-                    ),
-                )
-                if error is None:
-                    written_bytes = sum(sizes)
-            else:
-                assert prepared.values is not None
-                vals = prepared.values
-                error = self._send_with_retry(
-                    prepared.keys,
-                    batch.deadline,
-                    lambda: self._store.put_batch(prepared.keys, vals),
-                )
-                if error is None:
-                    written_bytes = sum(len(v) for v in vals)
+                    written_bytes = nbytes
         except Exception as e:
             error = f"the object store failed the write: {e!r}"
         finally:

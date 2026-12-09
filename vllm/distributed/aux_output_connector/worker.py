@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
@@ -62,13 +63,9 @@ _MR_ARENA_CHUNK_BYTES = 64 * 1024 * 1024
 
 
 class _HostArrayPool:
-    """Bounded pool of pre-faulted NumPy host arrays to eliminate per-block
-    glibc `mmap`/`munmap` page faults and TLB shootdowns on the step hot path.
-
-    When bound to an RDMA MR-capable store (`bind_mr_store`), new block arrays
-    are carved from pre-registered RDMA MR arena slabs so `AuxObjectWriter`
-    can transmit multi-field objects via zero-host-memcpy hardware
-    scatter-gather (`batch_put_from_multi_buffers`)."""
+    """Bounded pool of pre-faulted NumPy host arrays (backed by registered RDMA
+    MR arena slabs when bound via `bind_mr_store` for zero-host-memcpy
+    `batch_put_from_multi_buffers`)."""
 
     def __init__(self, max_bytes: int = _DEFAULT_ARRAY_POOL_MAX_BYTES) -> None:
         self._max_bytes = max_bytes
@@ -78,20 +75,17 @@ class _HostArrayPool:
         self._mr_store: Any = None
         self._mr_slabs: list[np.ndarray] = []
         self._mr_base_ids: set[int] = set()
-        self._mr_slab_cursor: int = 0
-        self._mr_total_bytes: int = 0
+        self._mr_slab_cursor = self._mr_total_bytes = 0
 
     def bind_mr_store(self, mr_store: Any) -> None:
-        """Bind an RDMA MR store so pooled blocks live natively inside
-        registered RDMA MR memory (transparent no-op for non-MR stores)."""
-        if mr_store is None or not getattr(mr_store, "_supports_mr_multi_put", False):
-            return
-        if not callable(getattr(mr_store, "register_mr_slab", None)):
+        if not (
+            mr_store is not None
+            and getattr(mr_store, "_supports_mr_multi_put", False)
+            and callable(getattr(mr_store, "register_mr_slab", None))
+        ):
             return
         with self._lock:
             self._mr_store = mr_store
-            # Drop any previously cached non-MR arrays so future acquires draw
-            # from registered MR arena slabs.
             self._free.clear()
             self._cached_bytes = 0
 
@@ -100,22 +94,16 @@ class _HostArrayPool:
     ) -> np.ndarray | None:
         if self._mr_store is None:
             return None
-        count = 1
-        for d in shape:
-            count *= d
+        count = math.prod(shape)
         nbytes = count * dtype.itemsize
         if nbytes == 0:
             return None
-        aligned_need = (nbytes + 63) & ~63
-        if not self._mr_slabs or (
-            self._mr_slab_cursor + aligned_need > self._mr_slabs[-1].size
-        ):
-            chunk_bytes = max(_MR_ARENA_CHUNK_BYTES, aligned_need)
-            if self._mr_total_bytes + chunk_bytes > max(
-                self._max_bytes * 2, chunk_bytes
-            ):
+        need = (nbytes + 63) & ~63
+        if not self._mr_slabs or self._mr_slab_cursor + need > self._mr_slabs[-1].size:
+            chunk = max(_MR_ARENA_CHUNK_BYTES, need)
+            if self._mr_total_bytes + chunk > max(self._max_bytes * 2, chunk):
                 return None
-            slab_pair = self._mr_store.register_mr_slab(chunk_bytes)
+            slab_pair = self._mr_store.register_mr_slab(chunk)
             if slab_pair is None:
                 self._mr_store = None
                 return None
@@ -124,24 +112,20 @@ class _HostArrayPool:
             self._mr_base_ids.add(id(slab_arr))
             self._mr_slab_cursor = 0
             self._mr_total_bytes += slab_arr.size
-        slab_arr = self._mr_slabs[-1]
         off = self._mr_slab_cursor
-        self._mr_slab_cursor = off + aligned_need
-        return np.frombuffer(slab_arr, dtype=dtype, count=count, offset=off).reshape(
-            shape
-        )
+        self._mr_slab_cursor = off + need
+        return np.frombuffer(
+            self._mr_slabs[-1], dtype=dtype, count=count, offset=off
+        ).reshape(shape)
 
     def acquire(self, shape: tuple[int, ...], dtype: np.dtype[Any]) -> np.ndarray:
         dt = np.dtype(dtype)
-        key = (shape, dt)
         with self._lock:
-            bucket = self._free.get(key)
-            if bucket:
+            if bucket := self._free.get((shape, dt)):
                 arr = bucket.pop()
                 self._cached_bytes -= arr.nbytes
                 return arr
-            mr_arr = self._alloc_from_mr_locked(shape, dt)
-            if mr_arr is not None:
+            if (mr_arr := self._alloc_from_mr_locked(shape, dt)) is not None:
                 return mr_arr
         return np.empty(shape, dtype=dt)
 
@@ -150,30 +134,20 @@ class _HostArrayPool:
             for arr in arrays:
                 if not arr.flags["C_CONTIGUOUS"]:
                     continue
-                if arr.base is not None and id(arr.base) not in self._mr_base_ids:
+                is_mr = arr.base is not None and id(arr.base) in self._mr_base_ids
+                if arr.base is not None and not is_mr:
                     continue
-                nbytes = arr.nbytes
-                if (
-                    id(arr.base) not in self._mr_base_ids
-                    and self._cached_bytes + nbytes > self._max_bytes
-                ):
+                if not is_mr and self._cached_bytes + arr.nbytes > self._max_bytes:
                     continue
-                key = (arr.shape, arr.dtype)
-                bucket = self._free.get(key)
-                if bucket is None:
-                    bucket = deque()
-                    self._free[key] = bucket
-                bucket.append(arr)
-                self._cached_bytes += nbytes
+                self._free.setdefault((arr.shape, arr.dtype), deque()).append(arr)
+                self._cached_bytes += arr.nbytes
 
     def clear(self) -> None:
         with self._lock:
             self._free.clear()
-            self._cached_bytes = 0
             self._mr_slabs.clear()
             self._mr_base_ids.clear()
-            self._mr_slab_cursor = 0
-            self._mr_total_bytes = 0
+            self._cached_bytes = self._mr_slab_cursor = self._mr_total_bytes = 0
             self._mr_store = None
 
 
