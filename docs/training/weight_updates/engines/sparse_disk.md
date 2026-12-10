@@ -53,6 +53,68 @@ engine.send_weights()     # between /pause and /resume: apply the version and re
 orchestrator that publishes files itself can call `save_sparse_patches(patches,
 patch_dir, version)` and drive the client with `{"version": version}`.
 
+## Bitwise-XOR Deltas, Compression, Two-Stage Staging, and SHA-256 Verification
+
+For quantized RL updates where only a few bits/ULPs change per step,
+`sparse_disk` also supports **`sparse_disk/2`** features (fully backward
+compatible with `sparse_disk/1` defaults):
+
+- **Bitwise-XOR + Zstd/zlib compression (`mode="xor"`, `compression="auto"|"zstd"|"zlib"`)**:
+  `diff_sparse_patches(base_state, new_state, mode="xor", block_bytes=32)`
+  (or the streaming `diff_sparse_patches_iter` / `publish_diff_iter` API for
+  large checkpoints) computes `old_bits ^ new_bits` coalesced to `block_bytes`
+  boundaries (e.g. `32` bytes for K=32 MXFP8 blocks or `16` bytes for K=32
+  packed MXFP4 blocks). When `dense_fallback=True` (default), any tensor whose
+  sparse `(indices, values)` representation would exceed a dense tensor (e.g.
+  `>= 20%` dirty elements for 1-byte FP8/FP4 tensors with 4-byte indices) is
+  stored directly as a zero-index dense XOR tensor so Zstd compresses dense
+  RL step deltas without index bloat (measured `5.89x` smaller than raw and
+  `12.7x` smaller than indexed sparse on real DeepSeek-V4.1-Flash 552B RL
+  Step-1 weights). `publish_diff(...)` stream-compresses the safetensors
+  payload with Zstd (falling back to zlib if `zstandard` is not installed).
+  Workers auto-detect compressed `SDZ1` files, stream-decompress once into a
+  host-shared cache file (zero-copy `safe_open` mmap across co-located workers;
+  override path via `VLLM_SPARSE_DISK_CACHE_DIR`), and apply `^=` bit-for-bit
+  in their host copy.
+- **Frozen-weight exclusion (`frozen_prefixes`)**:
+  pass `frozen_prefixes=("engram", ...)` in `SparseDiskTrainerInitInfo` (which
+  propagates to workers) to omit large immutable checkpoint tables from both
+  diffing and each worker's pinned host copy (when direct reload does not
+  reprocess them). Attempting to patch an excluded tensor fails closed.
+- **Two-stage decoupled staging (`stage_weights()` / `stage_only=True`)**:
+  call `engine.stage_weights()` while the inference server continues serving so
+  workers read, decompress, validate, and apply patch files into their host
+  copy strictly on CPU without touching live GPU weights, GPU memory, or
+  serving streams. During `/pause`, `send_weights()` commits the already-staged
+  host copy immediately.
+- **Fail-closed SHA-256 verification (`verify_sha256=True`)**:
+  requires per-tensor `base_sha256` and `target_sha256` digests for every
+  non-empty patched tensor in the patch header (unsigned patches are refused).
+  Workers verify `base_sha256` before mutating the host copy and
+  `target_sha256` after applying for every tensor held whole on the rank
+  (single-box or exact multi-box tiling), refusing mismatched deltas
+  fail-closed. `engine.parameter_sha256()` can additionally verify live model
+  parameters post-reload.
+
+```python
+engine = WeightTransferTrainerFactory.trainer_init(
+    SparseDiskTrainerInitInfo(
+        patch_dir="/shared/run-42/patches",
+        mode="xor",
+        compression="auto",   # zstd if installed, else zlib
+        verify_sha256=True,
+        frozen_prefixes=("engram",),
+        rank=0,
+    ),
+    client=HTTPVLLMWeightSyncClient("http://localhost:8000"),
+)
+engine.send_weights()                                # once before serving
+
+engine.publish_diff_iter(iter_base_and_new_pairs())  # streaming, while serving
+engine.stage_weights()                               # Stage 1: CPU-only while serving
+engine.send_weights()                                # Stage 2: commit during /pause
+```
+
 ## Storage and the host copy
 
 - **Patch files.** `patch_file(patch_dir, version)`, named
