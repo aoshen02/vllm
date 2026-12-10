@@ -1820,6 +1820,184 @@ def test_sparse_disk_xor_compressed_two_stage_and_sha256_cpu(
     assert _bits(server.model) == expected_v2
 
 
+def test_sparse_disk_frozen_prefixes_streaming_and_strict_sha256_cpu(
+    tmp_path, monkeypatch
+):
+    """552B production safeguards:
+    1. `frozen_prefixes` omits frozen weights from worker `_HostCopy` while
+       passing direct-reload completion checks, and refuses patches targeting
+       excluded tensors fail-closed.
+    2. `publish_diff_iter` streams `(name, base, new)` pairs without holding
+       two full state dicts, and multi-box tensors (`split`) are SHA-256
+       verified fail-closed.
+    3. `verify_sha256=True` refuses unsigned patches lacking digests.
+    4. `stage_only=True` maps strictly on CPU without calling
+       `torch.accelerator.empty_cache()`, and corrupted `SDZ1` files raise
+       `ValueError`.
+    """
+    from vllm.distributed.weight_transfer.sparse_disk_engine import (
+        diff_sparse_patches,
+    )
+    from vllm.model_executor.model_loader.reload import lifecycle
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setenv("VLLM_SPARSE_DISK_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+
+    checkpoint, patch_dir = tmp_path / "checkpoint", tmp_path / "patches"
+    _write_sparse_disk_checkpoint(checkpoint)
+    patch_dir.mkdir()
+    base = _read_sparse_disk_checkpoint(checkpoint)
+
+    # First check baseline host copy size without frozen_prefixes
+    ref_server = _SparseDiskServer(checkpoint)
+    ref_trainer = WeightTransferTrainerFactory.trainer_init(
+        SparseDiskTrainerInitInfo(patch_dir=str(patch_dir), rank=0),
+        client=ref_server,
+    )
+    ref_trainer.send_weights()
+    assert ref_server.engine._copy is not None
+    full_host_bytes = sum(
+        b.nbytes for b in ref_server.engine._copy.buffers.values()
+    )
+
+    # Now initialize with frozen_prefixes=("norm",), verify_sha256=True, xor+auto
+    server = _SparseDiskServer(checkpoint)
+    trainer = WeightTransferTrainerFactory.trainer_init(
+        SparseDiskTrainerInitInfo(
+            patch_dir=str(patch_dir),
+            mode="xor",
+            compression="auto",
+            verify_sha256=True,
+            frozen_prefixes=("norm",),
+            rank=0,
+        ),
+        client=server,
+    )
+    assert isinstance(trainer, SparseDiskTrainerWeightTransferEngine)
+    trainer.send_weights()
+    assert server.engine._copy is not None
+    assert "norm" in server.engine._copy.frozen_names
+    assert "norm" not in server.engine._copy.parts
+    frozen_host_bytes = sum(
+        b.nbytes for b in server.engine._copy.buffers.values()
+    )
+    assert frozen_host_bytes == full_host_bytes - base["norm"].nbytes
+
+    # Step 1: stream diff pairs with MIXED sparse ("rows": 1/16 dirty) +
+    # dense ("b" & multi-box "split": 100% dirty -> automatic dense XOR
+    # fallback without index bloat) + frozen ("norm": ignored)
+    v1_state = {k: v.clone() for k, v in base.items()}
+    v1_state["rows"][2, 1] = v1_state["rows"][2, 1] + 5.0  # sparse (on rank's half)
+    v1_state["b"] = v1_state["b"] + 2.0  # dense fallback
+    v1_state["split"] = v1_state["split"] + 1.0  # dense fallback + multi-box SHA
+    v1_state["norm"] = v1_state["norm"] + 99.0  # frozen -> must stay base
+
+    def _pair_stream():
+        for name in base:
+            yield name, base[name], v1_state[name]
+
+    p1 = trainer.publish_diff_iter(_pair_stream(), block_bytes=4)
+    assert p1 is not None and p1.read_bytes()[:4] == b"SDZ1"
+    with sparse_disk_engine._open_patch_file(p1) as pf:
+        import json as _json
+
+        p1_entries = {e["name"]: e for e in _json.loads(pf.metadata()["patches"])}
+        assert p1_entries["b"].get("dense") is True
+        assert p1_entries["split"].get("dense") is True
+        assert not p1_entries["rows"].get("dense")
+        assert "norm" not in p1_entries
+
+    # Stage 1 must map strictly on CPU and never call empty_cache()
+    empty_cache_calls = 0
+
+    def _forbid_empty_cache():
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    monkeypatch.setattr(torch.accelerator, "empty_cache", _forbid_empty_cache)
+    map_devices: list[torch.device | None] = []
+    orig_map_bulk = server.engine._copy._map_bulk
+
+    def _spy_map_bulk(*args, map_device=None, **kwargs):
+        map_devices.append(map_device)
+        return orig_map_bulk(*args, map_device=map_device, **kwargs)
+
+    monkeypatch.setattr(server.engine._copy, "_map_bulk", _spy_map_bulk)
+    trainer.stage_weights()
+    assert empty_cache_calls == 0
+    assert map_devices and all(
+        d is not None and d.type == "cpu" for d in map_devices
+    )
+
+    # Commit Stage 2 and verify live parameters bit-for-bit + parameter_sha256
+    trainer.send_weights()
+    expected_v1 = {k: v.clone() for k, v in v1_state.items()}
+    expected_v1["norm"] = base["norm"].clone()
+    expected_v1_bits = _bits(
+        _sparse_disk_model({k: v.clone() for k, v in expected_v1.items()})
+    )
+    assert _bits(server.model) == expected_v1_bits
+    live_shas = server.engine.parameter_sha256(["b", "norm"])
+    assert live_shas["b"] == sparse_disk_engine._tensor_sha256(expected_v1["b"])
+    assert live_shas["norm"] == sparse_disk_engine._tensor_sha256(base["norm"])
+
+    # Unsigned patch (missing digests) must fail closed when verify_sha256=True
+    unsigned_patch = _sparse_test_patch("b", [0], [7.0], torch.float32, (2, 2))
+    save_sparse_patches([unsigned_patch], patch_dir, 2)
+    server.start_weight_update()
+    with pytest.raises(ValueError, match="requires base_sha256 and target_sha256"):
+        server.update_weights({"version": 2})
+    server.catch_up(1)
+
+    # Patching an excluded frozen tensor must fail closed
+    patch_file(patch_dir, 2).unlink()
+    v2_frozen = {k: v.clone() for k, v in expected_v1.items()}
+    v2_frozen["norm"] = v2_frozen["norm"] + 1.0
+    fp, fb, ft = diff_sparse_patches(expected_v1, v2_frozen, mode="xor", block_bytes=4)
+    save_sparse_patches(
+        fp, patch_dir, 2, mode="xor", base_sha256=fb, target_sha256=ft
+    )
+    server.start_weight_update()
+    with pytest.raises(ValueError, match="excluded by frozen_prefixes"):
+        server.update_weights({"version": 2})
+    server.catch_up(1)
+
+    # Multi-box tensor ("split") SHA-256 mismatch must be caught fail-closed
+    patch_file(patch_dir, 2).unlink()
+    v2_split = {k: v.clone() for k, v in expected_v1.items()}
+    v2_split["split"] = v2_split["split"] + 3.0
+    sp, sb, st = diff_sparse_patches(expected_v1, v2_split, mode="xor", block_bytes=4)
+    sb["split"] = "f" * 64
+    save_sparse_patches(
+        sp,
+        patch_dir,
+        2,
+        mode="xor",
+        compression="auto",
+        base_sha256=sb,
+        target_sha256=st,
+    )
+    server.start_weight_update()
+    with pytest.raises(ValueError, match="base SHA256 mismatch on 'split'"):
+        server.update_weights({"version": 2})
+    server.catch_up(1)
+
+    # Corrupted SDZ1 payload (both zstd if installed and zlib) raises ValueError
+    patch_file(patch_dir, 2).unlink()
+    codec = (
+        sparse_disk_engine._CODEC_ZSTD
+        if sparse_disk_engine._zstd is not None
+        else sparse_disk_engine._CODEC_ZLIB
+    )
+    patch_file(patch_dir, 2).write_bytes(b"SDZ1" + bytes([codec]) + b"not-valid")
+    server.start_weight_update()
+    with pytest.raises(ValueError):
+        server.update_weights({"version": 2})
+    server.catch_up(1)
+    assert _bits(server.model) == expected_v1_bits
+
+
 # --- Unit Tests: IPCWeightTransferUpdateInfo Validation ---
 
 
