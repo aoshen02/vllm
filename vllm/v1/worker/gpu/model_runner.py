@@ -199,6 +199,7 @@ from vllm.v1.worker.utils import (
     KVBlockZeroer,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    copy_mamba_conv_blocks_shifted_inplace,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
@@ -1407,6 +1408,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 [*self.kv_caches, *self.replayssm_block_copy_tensors],
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+            )
+        if scheduler_output.mamba_conv_cow_shifts:
+            copy_mamba_conv_blocks_shifted_inplace(
+                self.compilation_config.static_forward_context,
+                self.kv_cache_config,
+                scheduler_output.mamba_conv_cow_shifts,
             )
 
     def gather_batch_req_state(

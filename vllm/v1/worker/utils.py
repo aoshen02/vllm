@@ -1138,3 +1138,91 @@ class EncoderTimingStats:
             "encoder_forward_secs": self.encoder_forward_secs,
             "num_encoder_calls": self.num_encoder_calls,
         }
+
+
+def copy_mamba_conv_blocks_shifted_inplace(
+    forward_context: dict[str, Any],
+    kv_cache_config: KVCacheConfig,
+    mamba_conv_cow_shifts: Sequence[tuple[int, int, int, int]],
+) -> None:
+    """Copy shifted Mamba conv_state slices for speculative-decode CoW blocks.
+
+    Under speculative decoding (MTP/EAGLE), conv_state for all speculative
+    positions is packed into slot 0 of the step with width `(d_conv - 1) + S`.
+    When a decode-tail CoW captures boundary position `j = token_bias > 0`,
+    `copy_kv_cache_blocks_inplace` copies the SSM state from slot `j`; this
+    helper then overwrites `dst`'s conv_state with `src`'s conv_state shifted
+    left by `token_bias` so it matches `precopy_mamba_align_fused_kernel`.
+
+    Each entry is scoped to `group_id` so hybrid models with distinct conv
+    geometries sharing underlying buffers (e.g., GDN width 6 vs PLE width 12)
+    shift every layer in the owning group with its exact window width.
+    """
+    if not mamba_conv_cow_shifts:
+        return
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    from vllm.v1.core.kv_cache_utils import is_mamba_group
+
+    dim_first = is_conv_state_dim_first()
+    by_group_bias: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
+    for group_id, src_id, dst_id, bias in mamba_conv_cow_shifts:
+        if bias <= 0:
+            continue
+        srcs, dsts = by_group_bias.setdefault((group_id, bias), ([], []))
+        srcs.append(src_id)
+        dsts.append(dst_id)
+    if not by_group_bias:
+        return
+
+    groups = kv_cache_config.kv_cache_groups
+    group_conv_tensors: dict[int, list[torch.Tensor]] = {}
+    for group_id in {gid for gid, _ in by_group_bias}:
+        if group_id < 0 or group_id >= len(groups):
+            continue
+        group = groups[group_id]
+        if not is_mamba_group(group):
+            continue
+        tensors: list[torch.Tensor] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+        for layer_name in group.layer_names:
+            layer = forward_context.get(layer_name)
+            if layer is None or not hasattr(layer, "kv_cache") or not layer.kv_cache:
+                continue
+            conv_state = layer.kv_cache[0]
+            if not isinstance(conv_state, torch.Tensor):
+                continue
+            key = (
+                conv_state.device,
+                conv_state.data_ptr(),
+                tuple(conv_state.shape),
+                tuple(conv_state.stride()),
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            tensors.append(conv_state)
+        if tensors:
+            group_conv_tensors[group_id] = tensors
+
+    for (group_id, bias), (srcs, dsts) in by_group_bias.items():
+        conv_tensors = group_conv_tensors.get(group_id)
+        if not conv_tensors:
+            continue
+        device = conv_tensors[0].device
+        src_t = torch.tensor(srcs, dtype=torch.long, device=device)
+        dst_t = torch.tensor(dsts, dtype=torch.long, device=device)
+        for conv_state in conv_tensors:
+            if dim_first:
+                # Shape: (num_blocks, conv_dim, conv_width)
+                w = conv_state.shape[-1]
+                keep = w - bias
+                if keep > 0:
+                    conv_state[dst_t, :, :keep] = conv_state[src_t, :, bias:w]
+                    conv_state[dst_t, :, keep:] = 0
+            else:
+                # Shape: (num_blocks, conv_width, conv_dim)
+                w = conv_state.shape[1]
+                keep = w - bias
+                if keep > 0:
+                    conv_state[dst_t, :keep, :] = conv_state[src_t, bias:w, :]
+                    conv_state[dst_t, keep:, :] = 0
