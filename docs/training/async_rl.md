@@ -96,7 +96,7 @@ for span in completion.weight_versions:
 
 The offsets cover the whole output, so with streamed delta outputs, collect the tokens before slicing. `/inference/v1/generate` returns the same list on each choice; see [Tokens In <> Tokens Out API](../serving/online_serving/token_in_token_out.md#weight-versions).
 
-`/v1/completions` and `/v1/chat/completions` return it on each choice when the request sets `return_weight_versions: true`. The offsets count the choice's output tokens, which `return_token_ids` returns as `token_ids`, and a streamed choice gets the list on its last chunk.
+`/v1/completions` and `/v1/chat/completions` return it on each choice when the request sets `return_weight_versions: true`. The offsets count the choice's output tokens, which [`return_token_ids`](../serving/online_serving/openai_compatible_server.md#returning-token-ids-return_token_ids) returns as `token_ids`, and a streamed choice gets the list on its last chunk.
 
 Rust gRPC clients receive the spans automatically in `outputs.finish_info.weight_versions.spans` on the `Generate` response or the final `GenerateStream` message.
 
