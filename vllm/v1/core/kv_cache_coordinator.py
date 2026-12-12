@@ -154,6 +154,8 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+        num_in_flight_tokens: int = 0,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -180,6 +182,8 @@ class KVCacheCoordinator(ABC):
                 retention Mamba reserves a prefill checkpoint only on the chunk
                 reaching it; under dense retention every chunk publishes a
                 state, so it is ignored (0).
+            num_prompt_tokens: Prompt token count of the request.
+            num_in_flight_tokens: Number of uncommitted in-flight tokens.
 
         Returns:
             The number of blocks to allocate.
@@ -200,6 +204,19 @@ class KVCacheCoordinator(ABC):
                     0,
                     num_encoder_tokens,
                     apply_admission_cap=apply_admission_cap,
+                )
+            elif isinstance(manager, MambaManager):
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    num_in_flight_tokens=num_in_flight_tokens,
                 )
             else:
                 if apply_admission_cap:

@@ -3072,3 +3072,96 @@ def test_hybrid_decode_partial_checkpoint_inflight_finish_preserves_cow():
     assert cached_48 is not None
     assert cached_48[0].block_id == cow_block_id
     assert manager.reset_prefix_cache()
+
+
+def test_hybrid_decode_partial_cow_gated_by_default_under_spec_decode(monkeypatch):
+    monkeypatch.delenv("VLLM_ENABLE_DECODE_PARTIAL_COW", raising=False)
+    hash_block_size = 16
+    block_size = 64
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=64,
+        num_speculative_blocks=3,
+    )
+    mamba_mgr = manager.coordinator.single_type_managers[1]
+    assert not mamba_mgr._enable_decode_partial_cow
+
+    # Prefill partial tail caching stays active while mid-decode CoW stays off.
+    req = make_request("spec_default", list(range(50)), hash_block_size, sha256)
+    assert manager.allocate_slots(req, 48) is not None
+    req.num_computed_tokens = 48
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, 2, num_lookahead_tokens=3) is not None
+    _, retained = manager.take_kv_cache_block_copies()
+    if retained:
+        manager.block_pool.free_blocks(retained)
+    req.num_computed_tokens = 50
+    manager.new_step_starts()
+
+    # Decode across boundary 64 and 80 without emitting mid-decode CoW copies.
+    tok = 3000
+    for _ in range(12):
+        for _ in range(3):
+            req.append_output_token_ids(tok)
+            tok += 1
+        assert manager.allocate_slots(req, 3, num_lookahead_tokens=3) is not None
+        copies, _ = manager.take_kv_cache_block_copies()
+        shifts, _ = manager.take_mamba_conv_cow_shifts()
+        assert copies == [] and shifts == []
+        req.num_computed_tokens += 3
+        manager.new_step_starts()
+
+    manager.free(req)
+    req2 = make_request(
+        "spec_default_hit", list(range(48)) + [999], hash_block_size, sha256
+    )
+    _, hit, _ = manager.get_computed_blocks(req2)
+    assert hit == 48
+    assert manager.reset_prefix_cache()
+
+
+def test_hybrid_decode_partial_checkpoint_mtp3_shifted_conv_cow(monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_DECODE_PARTIAL_COW", "1")
+    hash_block_size = 16
+    block_size = 64
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=64,
+        num_speculative_blocks=3,
+    )
+    mamba_mgr = manager.coordinator.single_type_managers[1]
+    assert mamba_mgr._enable_decode_partial_cow
+
+    req = make_request("mtp3_turn1", list(range(32)), hash_block_size, sha256)
+    assert manager.allocate_slots(req, 32, num_lookahead_tokens=3) is not None
+    req.num_computed_tokens = 32
+    manager.new_step_starts()
+
+    # Simulate MTP3 decode steps accepting 3 tokens per step across boundary 48.
+    tok = 4000
+    saw_cow = False
+    for _ in range(7):
+        for _ in range(3):
+            req.append_output_token_ids(tok)
+            tok += 1
+        assert manager.allocate_slots(req, 3, num_lookahead_tokens=3) is not None
+        copies, retained = manager.take_kv_cache_block_copies()
+        shifts, shift_retained = manager.take_mamba_conv_cow_shifts()
+        if copies:
+            saw_cow = True
+        if retained:
+            manager.block_pool.free_blocks(retained)
+        if shift_retained:
+            manager.block_pool.free_blocks(shift_retained)
+        req.num_computed_tokens += 3
+        manager.new_step_starts()
+
+    assert saw_cow
+    manager.free(req)
+    assert manager.reset_prefix_cache()

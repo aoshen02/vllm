@@ -324,6 +324,9 @@ class SchedulerOutput:
 
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
+    # Shifted Mamba conv-state CoW copies for speculative decode (MTP/EAGLE):
+    # each entry is (kv_cache_group_id, conv_src_block_id, dst_block_id, token_bias).
+    mamba_conv_cow_shifts: list[tuple[int, int, int, int]] | None = None
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
