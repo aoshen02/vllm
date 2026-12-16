@@ -14543,6 +14543,126 @@ async fn finish_weight_update_compares_weights_against_baseline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn finish_weight_update_optional_body_and_metric_scope() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let workers = Value::Array(vec![Value::Map(vec![(
+                Value::from("tp0:a"),
+                Value::from("1"),
+            )])]);
+            // 1) Empty body with Content-Type: application/json -> finish_weight_update only.
+            // 2) JSON null body -> finish_weight_update only.
+            // 3) JSON body WITHOUT Content-Type carrying weight_version + baseline ->
+            //    finish_weight_update, set_weight_version, then compute_weight_checksums
+            //    (by which point the `finish` in-flight gauge must already be back to 0).
+            for (expected_method, expected_rpc, result, check_finish_done) in [
+                (
+                    "collective_rpc",
+                    Some("finish_weight_update"),
+                    Value::Array(vec![Value::Nil]),
+                    false,
+                ),
+                (
+                    "collective_rpc",
+                    Some("finish_weight_update"),
+                    Value::Array(vec![Value::Nil]),
+                    false,
+                ),
+                (
+                    "collective_rpc",
+                    Some("finish_weight_update"),
+                    Value::Array(vec![Value::Nil]),
+                    false,
+                ),
+                ("set_weight_version", None, Value::Nil, false),
+                (
+                    "collective_rpc",
+                    Some("compute_weight_checksums"),
+                    workers,
+                    true,
+                ),
+            ] {
+                let utility = recv_engine_message(dealer).await;
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                assert_eq!(array[2], Value::from(expected_method));
+                if let Some(rpc) = expected_rpc {
+                    assert_eq!(array[3].as_array().expect("rpc args")[0], Value::from(rpc));
+                }
+                if check_finish_done {
+                    let metrics = METRICS.render().unwrap();
+                    assert_eq!(
+                        metric_value(
+                            &metrics,
+                            "vllm:rl_weight_update_operations_in_flight",
+                            Some(r#"operation="finish""#),
+                        ),
+                        Some(0.0),
+                        "finish metric must stop before baseline weight_checksums runs"
+                    );
+                }
+                let call_id = array[1].as_u64().expect("call id");
+                let envelope = UtilityResultEnvelope::without_type_info(result);
+                send_outputs(push, utility_outputs(call_id, envelope)).await;
+            }
+        })
+    })
+    .await;
+
+    // Empty body WITH Content-Type: application/json must succeed.
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .header("content-type", "application/json")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // JSON `null` body must succeed.
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .header("content-type", "application/json")
+                .body(Body::from("null"))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // JSON body WITHOUT Content-Type must NOT be silently dropped.
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .body(Body::from(
+                    r#"{"weight_version":"step-9","baseline":{"tp0:a":"1"}}"#,
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(
+        json,
+        json!({"message": "Weight update finished", "match": true, "mismatches": []})
+    );
+
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
         boxed_test_future(async move {
