@@ -15328,7 +15328,8 @@ async fn abort_requests_route_returns_ok_for_well_formed_body() {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json, json!({"status": "aborted", "aborted": 2}));
     engine_task.abort_and_join().await;
 }
 
@@ -15356,7 +15357,8 @@ async fn abort_requests_route_aborts_all_when_request_ids_missing() {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json, json!({"status": "aborted", "aborted": 0}));
     engine_task.abort_and_join().await;
 }
 
@@ -15408,8 +15410,102 @@ async fn abort_requests_route_accepts_empty_id_list() {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json, json!({"status": "aborted", "aborted": 0}));
     engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn abort_requests_route_accepts_single_string_and_missing_content_type() {
+    let (mut app, engine_task) =
+        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/abort_requests")
+                .body(Body::from(r#"{"request_ids":"req-1"}"#))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json, json!({"status": "aborted", "aborted": 1}));
+
+    // Non-object JSON body must be rejected with 400.
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/abort_requests")
+                .body(Body::from(r#"["req-1"]"#))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn abort_requests_route_reports_aborted_count_for_inflight_abort_all() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_engine = entered.clone();
+    let (mut app, engine_task) = test_admin_app_with_engine_script(move |dealer, _push| {
+        boxed_test_future(async move {
+            // Wait for the completion ADD message, then notify the test and
+            // expect the ABORT frame triggered by POST /abort_requests {}.
+            let _ = decode_add_request(&recv_engine_message(dealer).await);
+            entered_engine.notify_one();
+            let abort_msg = recv_engine_message(dealer).await;
+            assert_eq!(abort_msg[0].as_ref(), b"\x01");
+        })
+    })
+    .await;
+
+    let mut inflight_app = app.clone();
+    let inflight = tokio::spawn(async move {
+        let _ = inflight_app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"Qwen/Qwen1.5-0.5B-Chat","prompt":"hello","max_tokens":8}"#,
+                    ))
+                    .expect("build request"),
+            )
+            .await;
+    });
+    entered.notified().await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/abort_requests")
+                .body(Body::from(r#"{}"#))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json, json!({"status": "aborted", "aborted": 1}));
+
+    inflight.await.expect("inflight task");
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15521,8 +15617,8 @@ impl Llm for UnavailableLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -15607,8 +15703,8 @@ impl Llm for StreamErrorLlm {
             .collect())
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -20085,7 +20181,7 @@ mod beam_search {
             Llm::generate_n(&self.llm, request, n).await
         }
 
-        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<usize> {
             if self.fail_abort {
                 return Err(vllm_llm::Error::Unavailable {
                     message: "engine abort failed".to_string(),

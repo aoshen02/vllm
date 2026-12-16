@@ -133,8 +133,9 @@ pub trait Llm: Any + Send + Sync {
     ) -> Result<Vec<BoxGenerateOutputStream>>;
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
-    /// An empty slice aborts every in-flight request.
-    async fn abort(&self, external_ids: &[String]) -> Result<()>;
+    /// An empty slice aborts every in-flight request. Returns the number of
+    /// internal requests aborted.
+    async fn abort(&self, external_ids: &[String]) -> Result<usize>;
 
     /// Shut down and stop background tasks.
     async fn shutdown(self: Box<Self>) -> Result<()>;
@@ -445,7 +446,7 @@ impl EngineCoreLlm {
     /// or already-finished ids resolve to nothing and are a safe no-op. The
     /// tracking entries themselves are removed when the corresponding output
     /// streams are dropped, not here.
-    pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
+    pub async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         // Empty `external_ids` means abort every in-flight request.
         let internal_ids = if external_ids.is_empty() {
             self.inflight.all_internal_ids()
@@ -453,10 +454,11 @@ impl EngineCoreLlm {
             self.inflight.resolve(external_ids)
         };
         if internal_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let count = internal_ids.len();
         self.client.abort(&internal_ids).await?;
-        Ok(())
+        Ok(count)
     }
 
     /// Shut down the underlying engine-core client and its background tasks.
@@ -493,7 +495,7 @@ impl Llm for EngineCoreLlm {
         Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
     }
 
-    async fn abort(&self, external_ids: &[String]) -> Result<()> {
+    async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         EngineCoreLlm::abort(self, external_ids).await
     }
 
