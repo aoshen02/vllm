@@ -1934,6 +1934,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
                     }],
@@ -2024,6 +2025,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 1,
                     first_token: "he".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(2, "llo", -0.2, 1)],
                     }],

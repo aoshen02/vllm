@@ -12311,10 +12311,9 @@ async fn non_stream_raw_generate_returns_token_output_envelope() {
         44
     );
     assert_eq!(json["prompt_logprobs"][0], serde_json::Value::Null);
-    assert_eq!(
-        json["prompt_logprobs"][1]["22"]["decoded_token"],
-        "token_id:22"
-    );
+    // Like Python's `LogprobsProcessor._update_prompt_logprobs`, prompt
+    // logprobs carry the tokenizer-decoded token string, never `"token_id:N"`.
+    assert_eq!(json["prompt_logprobs"][1]["22"]["decoded_token"], "\u{16}");
     assert_eq!(json["kv_transfer_params"], json!({"connector": "x"}));
 
     // Like Python's token-in-token-out route, generate records no render.
@@ -12327,6 +12326,109 @@ async fn non_stream_raw_generate_returns_token_output_envelope() {
         ),
         0.0
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_generate_prompt_logprobs_null_decoded_token_without_detokenize() {
+    for (label, backend, sampling_params) in [
+        (
+            "detokenize=false",
+            FakeChatBackend::new(),
+            json!({"max_tokens": 1, "prompt_logprobs": 1, "detokenize": false}),
+        ),
+        (
+            "skip_tokenizer_init",
+            FakeChatBackend::without_tokenizer(),
+            json!({"max_tokens": 1, "prompt_logprobs": 1}),
+        ),
+    ] {
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+            handshake_address.clone(),
+            b"engine-raw-prompt-lp-nodetok".to_vec(),
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    let frame = recv_engine_message(dealer).await;
+                    let request = decode_add_request(&frame);
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![request_output_with_logprobs(
+                                &request.request_id,
+                                vec![33],
+                                Some(EngineCoreFinishReason::Stop),
+                                None,
+                                None,
+                                Some(prompt_logprobs_for_tokens(&[b'h' as u32, b'i' as u32])),
+                            )],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                })
+            },
+        ));
+
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        let chat = ChatLlm::from_shared_backend(EngineCoreLlm::new(client), Arc::new(backend));
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/inference/v1/generate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "Qwen/Qwen1.5-0.5B-Chat",
+                            "token_ids": [b'h' as u32, b'i' as u32],
+                            "stream": false,
+                            "sampling_params": sampling_params,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        assert_eq!(
+            json["prompt_logprobs"][0],
+            serde_json::Value::Null,
+            "{label}"
+        );
+        assert_eq!(
+            json["prompt_logprobs"][1]["105"]["decoded_token"],
+            serde_json::Value::Null,
+            "{label}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

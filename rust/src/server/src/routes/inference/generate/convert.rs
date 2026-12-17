@@ -76,10 +76,11 @@ pub(super) fn prepare_generate_request(
     let return_token_ids = request.return_token_ids.unwrap_or(false);
     let output_mode = request.output_mode.unwrap_or_default();
     let stop_strings = request.sampling_params.stop.map(StringOrArray::into_vec);
-    // The `tokens` level returns no text, so its output is decoded just to
-    // match stop strings. Python decodes it regardless, with the same response.
+    // The `tokens` level returns no text, so its output is decoded only when
+    // stop strings or prompt_logprobs need decoded token strings.
     let detokenize = request.sampling_params.detokenize.unwrap_or(true)
         && (output_mode == GenerateOutputMode::Text
+            || include_prompt_logprobs
             || stop_strings.as_ref().is_some_and(|stops| !stops.is_empty()));
     let decode_options = TextDecodeOptions {
         skip_special_tokens: request.sampling_params.skip_special_tokens,
@@ -251,6 +252,21 @@ mod tests {
             decode_options(json!(null), json!({"stop": ["\n"]})),
             TextDecodeOptions {
                 stop_strings: Some(vec!["\n".to_string()]),
+                ..TextDecodeOptions::default()
+            }
+        );
+        // Prompt logprobs need decoded token strings unless `detokenize: false`.
+        assert_eq!(
+            decode_options(json!(null), json!({"prompt_logprobs": 1})),
+            TextDecodeOptions::default()
+        );
+        assert_eq!(
+            decode_options(
+                json!(null),
+                json!({"prompt_logprobs": 1, "detokenize": false})
+            ),
+            TextDecodeOptions {
+                detokenize: false,
                 ..TextDecodeOptions::default()
             }
         );

@@ -108,6 +108,7 @@ pub fn decoded_prompt_logprobs_to_openai(
 /// logprobs arrived: a one-token prompt has none to score, and a request that
 /// ended during prefill got none.
 pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) -> PromptLogprobs {
+    let detokenized = prompt_logprobs.is_some_and(|prompt_logprobs| prompt_logprobs.detokenized);
     let scored_positions =
         prompt_logprobs.map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions);
     std::iter::once(None)
@@ -121,8 +122,8 @@ pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) 
                             entry.token_id,
                             PromptLogprob {
                                 logprob: clamp_logprob(entry.logprob),
-                                rank: entry.rank,
-                                decoded_token: entry.token.clone(),
+                                rank: (entry.rank > 0).then_some(entry.rank),
+                                decoded_token: detokenized.then(|| entry.token.clone()),
                             },
                         )
                     })
@@ -297,6 +298,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions: sample_logprobs().positions,
         };
 
@@ -315,6 +317,33 @@ mod tests {
     }
 
     #[test]
+    fn prompt_logprobs_maps_emit_null_decoded_token_and_rank_zero() {
+        let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
+            first_token_id: 10,
+            first_token: String::new(),
+            detokenized: false,
+            scored_positions: vec![DecodedPositionLogprobs {
+                entries: vec![
+                    DecodedTokenLogprob::from_text(1, "", f32::NAN, 0),
+                    DecodedTokenLogprob::from_text(2, "", -1.0, 1),
+                ],
+            }],
+        };
+
+        let maps = prompt_logprobs_to_maps(Some(&prompt_logprobs));
+        assert_eq!(
+            serde_json::to_value(maps).expect("serialize prompt logprobs"),
+            serde_json::json!([
+                null,
+                {
+                    "1": {"logprob": -9999.0, "rank": null, "decoded_token": null},
+                    "2": {"logprob": -1.0, "rank": 1, "decoded_token": null},
+                }
+            ])
+        );
+    }
+
+    #[test]
     fn prompt_logprobs_maps_keep_engine_order() {
         // Prompt token `C` is the rank-3 token: the engine row is `[C, A, B, C]`.
         let mut scored_positions = sample_logprobs().positions;
@@ -323,6 +352,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions,
         };
 
@@ -419,6 +449,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions: colliding_logprobs().positions,
         };
 
