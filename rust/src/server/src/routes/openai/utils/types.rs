@@ -1010,8 +1010,8 @@ pub struct LogProbs {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PromptLogprob {
     pub logprob: f64,
-    pub rank: u32,
-    pub decoded_token: String,
+    pub rank: Option<u32>,
+    pub decoded_token: Option<String>,
 }
 
 /// Each scored position's candidates in the engine's order (the prompt token

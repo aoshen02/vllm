@@ -15,14 +15,15 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
+use indexmap::IndexMap;
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info};
 use vllm_chat::multimodal::MultimodalInput;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::FinishReason;
 use vllm_text::{
-    CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedTextEvent, Finished,
-    SampledDelta, TextOutputStream, TextOutputStreamExt as _,
+    CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs,
+    DecodedTextEvent, Finished, SampledDelta, TextOutputStream, TextOutputStreamExt as _,
 };
 
 use self::convert::{ResponseOptions, prepare_generate_request};
@@ -466,13 +467,7 @@ fn collect_generate(
         None
     };
     let prompt_logprobs = include_prompt_logprobs.then(|| {
-        raw_prompt_logprobs_to_maps(
-            collected
-                .prompt_logprobs
-                .as_ref()
-                .map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions),
-            prompt_logprob_start,
-        )
+        raw_prompt_logprobs_to_maps(collected.prompt_logprobs.as_ref(), prompt_logprob_start)
     });
     let finish_reason = collected.finish_reason.as_str().to_string();
     let stop_reason = collected.finish_reason.as_stop_reason().cloned();
@@ -620,11 +615,18 @@ fn raw_logprobs_to_generate(logprobs: &DecodedLogprobs) -> Result<GenerateLogPro
 /// completes. A one-token prompt has no row to score, and a request that ended
 /// during prefill got none, so either keeps only the unscored positions.
 fn raw_prompt_logprobs_to_maps(
-    scored_positions: &[DecodedPositionLogprobs],
+    prompt_logprobs: Option<&DecodedPromptLogprobs>,
     prompt_logprob_start: u32,
-) -> Vec<Option<HashMap<u32, GenerateLogprob>>> {
+) -> Vec<Option<IndexMap<u32, GenerateLogprob>>> {
+    let detokenized = prompt_logprobs.is_some_and(|prompt_logprobs| prompt_logprobs.detokenized);
+    let scored_positions =
+        prompt_logprobs.map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions);
     std::iter::repeat_n(None, 1 + prompt_logprob_start as usize)
-        .chain(scored_positions.iter().map(|position| Some(position_to_logprob_map(position))))
+        .chain(
+            scored_positions
+                .iter()
+                .map(|position| Some(position_to_logprob_map(position, detokenized))),
+        )
         .collect()
 }
 
@@ -669,7 +671,10 @@ fn wire_rank(rank: u32) -> Option<u32> {
     (rank > 0).then_some(rank)
 }
 
-fn position_to_logprob_map(position: &DecodedPositionLogprobs) -> HashMap<u32, GenerateLogprob> {
+fn position_to_logprob_map(
+    position: &DecodedPositionLogprobs,
+    detokenized: bool,
+) -> IndexMap<u32, GenerateLogprob> {
     position
         .entries
         .iter()
@@ -678,16 +683,12 @@ fn position_to_logprob_map(position: &DecodedPositionLogprobs) -> HashMap<u32, G
                 entry.token_id,
                 GenerateLogprob {
                     logprob: clamp_logprob(entry.logprob),
-                    rank: Some(entry.rank),
-                    decoded_token: Some(format_token_id(entry.token_id)),
+                    rank: wire_rank(entry.rank),
+                    decoded_token: detokenized.then(|| entry.token.clone()),
                 },
             )
         })
         .collect()
-}
-
-fn format_token_id(token_id: u32) -> String {
-    format!("token_id:{token_id}")
 }
 
 #[cfg(test)]
@@ -1451,13 +1452,58 @@ mod tests {
     #[test]
     fn raw_prompt_logprobs_pad_positions_before_prompt_logprob_start() {
         // A 5-token prompt with prompt_logprob_start=1 scores tokens 2..=4.
-        let scored_positions = [33, 44, 55].map(|id| position(&[(id, -1.0, 1)]));
-        let maps = raw_prompt_logprobs_to_maps(&scored_positions, 1);
+        let prompt_logprobs = DecodedPromptLogprobs {
+            first_token_id: 11,
+            first_token: "a".to_string(),
+            detokenized: true,
+            scored_positions: [33, 44, 55]
+                .into_iter()
+                .map(|id| position(&[(id, -1.0, 1)]))
+                .collect(),
+        };
+        let maps = raw_prompt_logprobs_to_maps(Some(&prompt_logprobs), 1);
         assert_eq!(maps.len(), 5);
         assert!(maps[..2].iter().all(Option::is_none));
         for (map, id) in maps[2..].iter().zip([33, 44, 55]) {
-            assert!(map.as_ref().unwrap().contains_key(&id));
+            let entry = &map.as_ref().unwrap()[&id];
+            assert_eq!(entry.rank, Some(1));
+            assert_eq!(entry.decoded_token.as_deref(), Some(""));
         }
+    }
+
+    #[test]
+    fn raw_prompt_logprobs_match_python_decoded_token_and_rank_zero() {
+        let with_tokenizer = DecodedPromptLogprobs {
+            first_token_id: b'h' as u32,
+            first_token: "h".to_string(),
+            detokenized: true,
+            scored_positions: vec![DecodedPositionLogprobs {
+                entries: vec![
+                    DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.25, 1),
+                    DecodedTokenLogprob::from_text(b'!' as u32, "!", f32::NAN, 0),
+                ],
+            }],
+        };
+        let maps = raw_prompt_logprobs_to_maps(Some(&with_tokenizer), 0);
+        let pos = maps[1].as_ref().unwrap();
+        assert_eq!(
+            pos.keys().copied().collect::<Vec<_>>(),
+            vec![b'i' as u32, b'!' as u32]
+        );
+        assert_eq!(pos[&(b'i' as u32)].decoded_token.as_deref(), Some("i"));
+        assert_eq!(pos[&(b'i' as u32)].rank, Some(1));
+        assert_eq!(pos[&(b'!' as u32)].decoded_token.as_deref(), Some("!"));
+        assert_eq!(pos[&(b'!' as u32)].rank, None);
+        assert_eq!(pos[&(b'!' as u32)].logprob, -9999.0);
+
+        let without_tokenizer = DecodedPromptLogprobs {
+            detokenized: false,
+            ..with_tokenizer
+        };
+        let maps = raw_prompt_logprobs_to_maps(Some(&without_tokenizer), 0);
+        let pos = maps[1].as_ref().unwrap();
+        assert_eq!(pos[&(b'i' as u32)].decoded_token, None);
+        assert_eq!(pos[&(b'!' as u32)].decoded_token, None);
     }
 
     #[tokio::test]
