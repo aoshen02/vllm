@@ -3066,6 +3066,7 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
         .load_lora(pb::LoadLoraRequest {
             lora_name: "denied-adapter".to_string(),
             source_path: denied_source_path.to_string_lossy().into_owned(),
+            load_inplace: false,
         })
         .await
         .expect_err("local LoRA path should be validated before engine load");
@@ -3075,6 +3076,7 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
         .load_lora(pb::LoadLoraRequest {
             lora_name: "adapter".to_string(),
             source_path: "adapter".to_string(),
+            load_inplace: false,
         })
         .await
         .expect("load LoRA")
@@ -3088,6 +3090,7 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
         .load_lora(pb::LoadLoraRequest {
             lora_name: "adapter".to_string(),
             source_path: "adapter".to_string(),
+            load_inplace: false,
         })
         .await
         .expect_err("duplicate LoRA name should be rejected");
@@ -3316,6 +3319,279 @@ async fn control_resets_prefix_cache() {
         .expect("reset prefix cache")
         .into_inner();
     assert!(!response.success, "the engine's refusal reaches the caller");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+fn rendered_metric_value(rendered: &str, name: &str, operation: &str) -> u64 {
+    let prefix = format!("{name}{{operation=\"{operation}\"}} ");
+    rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix)?.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_rl_rpcs_record_metrics_and_return_wake_up_state() {
+    let mut ready = default_ready_response();
+    ready.enable_sleep_mode = true;
+    ready.weight_transfer_backend = Some("nccl".to_string());
+    ready.supports_draft_weight_updates = true;
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-rl-metrics".to_vec(),
+            ready,
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    // Initial readiness check at connect because sleep mode is enabled.
+                    reply_utility_bool(dealer, push, "is_inference_ready", true).await;
+
+                    // Sleep, release_kv_cache_memory, partial wake_up, full wake_up.
+                    reply_utility(dealer, push, "sleep", Value::Nil).await;
+                    reply_utility_bool(dealer, push, "is_inference_ready", false).await;
+                    let release_args =
+                        reply_utility(dealer, push, "release_kv_cache_memory", Value::Nil).await;
+                    assert_eq!(release_args, Value::Array(vec![Value::Boolean(false)]));
+                    let partial_args =
+                        reply_utility(dealer, push, "wake_up", Value::Boolean(false)).await;
+                    assert_eq!(
+                        partial_args,
+                        Value::Array(vec![Value::Array(vec![Value::from("weights")])])
+                    );
+                    reply_utility_bool(dealer, push, "is_inference_ready", false).await;
+                    reply_utility(dealer, push, "wake_up", Value::Boolean(true)).await;
+                    reply_utility_bool(dealer, push, "is_inference_ready", true).await;
+
+                    // Weight transfer lifecycle: init, start, start_draft, update, finish, shutdown.
+                    for expected_rpc in [
+                        "init_weight_transfer_engine",
+                        "start_weight_update",
+                        "start_draft_weight_update",
+                        "update_weights",
+                        "finish_weight_update",
+                        "shutdown_weight_transfer_engine",
+                    ] {
+                        let args = reply_utility(
+                            dealer,
+                            push,
+                            "collective_rpc",
+                            Value::Array(vec![Value::Nil]),
+                        )
+                        .await;
+                        assert_eq!(
+                            args.as_array().and_then(|arr| arr.first()).and_then(Value::as_str),
+                            Some(expected_rpc)
+                        );
+                        reply_utility_bool(dealer, push, "is_inference_ready", true).await;
+                    }
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+    let before = METRICS.render().expect("render metrics before");
+
+    client
+        .sleep(pb::SleepRequest {
+            level: Some(1),
+            mode: pb::PauseMode::Abort.into(),
+            reset_connector: Some(true),
+        })
+        .await
+        .expect("sleep");
+    client
+        .release_kv_cache_memory(pb::ReleaseKvCacheMemoryRequest {
+            reset_connector: Some(false),
+        })
+        .await
+        .expect("release_kv_cache_memory");
+    let partial_wake = client
+        .wake_up(pb::WakeUpRequest {
+            tags: vec!["weights".to_string()],
+        })
+        .await
+        .expect("partial wake_up")
+        .into_inner();
+    assert!(!partial_wake.fully_awake);
+    let full_wake = client
+        .wake_up(pb::WakeUpRequest { tags: vec![] })
+        .await
+        .expect("full wake_up")
+        .into_inner();
+    assert!(full_wake.fully_awake);
+
+    client
+        .init_weight_transfer_engine(pb::InitWeightTransferEngineRequest {
+            init_info_json: br#"{"master_address":"127.0.0.1"}"#.to_vec(),
+        })
+        .await
+        .expect("init_weight_transfer_engine");
+    client
+        .start_weight_update(pb::StartWeightUpdateRequest {})
+        .await
+        .expect("start_weight_update");
+    client
+        .start_draft_weight_update(pb::StartDraftWeightUpdateRequest {})
+        .await
+        .expect("start_draft_weight_update");
+    client
+        .update_weights(pb::UpdateWeightsRequest {
+            update_info_json: br#"{"names":["w"]}"#.to_vec(),
+        })
+        .await
+        .expect("update_weights");
+    client
+        .finish_weight_update(pb::FinishWeightUpdateRequest {
+            weight_version: None,
+        })
+        .await
+        .expect("finish_weight_update");
+    client
+        .shutdown_weight_transfer_engine(pb::ShutdownWeightTransferEngineRequest {})
+        .await
+        .expect("shutdown_weight_transfer_engine");
+
+    let after = METRICS.render().expect("render metrics after");
+    for (op, expected_delta) in [("sleep", 1), ("release_kv_cache_memory", 1), ("wake", 2)] {
+        let delta = rendered_metric_value(
+            &after,
+            "vllm:sleep_mode_operation_duration_seconds_count",
+            op,
+        ) - rendered_metric_value(
+            &before,
+            "vllm:sleep_mode_operation_duration_seconds_count",
+            op,
+        );
+        assert_eq!(delta, expected_delta, "sleep metric delta for {op}");
+    }
+    for op in [
+        "init",
+        "start",
+        "start_draft",
+        "update",
+        "finish",
+        "shutdown",
+    ] {
+        let delta = rendered_metric_value(
+            &after,
+            "vllm:rl_weight_update_operation_duration_seconds_count",
+            op,
+        ) - rendered_metric_value(
+            &before,
+            "vllm:rl_weight_update_operation_duration_seconds_count",
+            op,
+        );
+        assert_eq!(delta, 1, "weight metric delta for {op}");
+    }
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_resets_mm_and_encoder_caches() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-mm-encoder-reset".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    reply_utility(dealer, push, "reset_mm_cache", Value::Nil).await;
+                    reply_utility(dealer, push, "reset_encoder_cache", Value::Nil).await;
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+
+    client.reset_mm_cache(pb::ResetMmCacheRequest {}).await.expect("reset_mm_cache");
+    client
+        .reset_encoder_cache(pb::ResetEncoderCacheRequest {})
+        .await
+        .expect("reset_encoder_cache");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_load_lora_forwards_load_inplace() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.max_loras = 4;
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-lora-inplace".to_vec(),
+            ready,
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    // Initial load (load_inplace = false)
+                    let first_args =
+                        reply_utility(dealer, push, "add_lora", Value::Boolean(true)).await;
+                    assert_eq!(first_args.as_array().map(Vec::len), Some(1));
+                    // Reload in place (load_inplace = true)
+                    let second_args =
+                        reply_utility(dealer, push, "add_lora", Value::Boolean(true)).await;
+                    assert_eq!(second_args.as_array().map(Vec::len), Some(1));
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+
+    let first = client
+        .load_lora(pb::LoadLoraRequest {
+            lora_name: "adapter".to_string(),
+            source_path: "adapter".to_string(),
+            load_inplace: false,
+        })
+        .await
+        .expect("initial load_lora")
+        .into_inner();
+    let reloaded = client
+        .load_lora(pb::LoadLoraRequest {
+            lora_name: "adapter".to_string(),
+            source_path: "adapter".to_string(),
+            load_inplace: true,
+        })
+        .await
+        .expect("in-place reload_lora")
+        .into_inner();
+    assert_eq!(
+        reloaded.adapter.as_ref().map(|a| a.lora_id),
+        first.adapter.as_ref().map(|a| a.lora_id)
+    );
 
     engine_task.await.expect("mock engine task");
     server_task.abort();
