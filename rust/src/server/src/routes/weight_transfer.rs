@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -166,22 +167,33 @@ pub async fn update_weights(
 /// Finish a weight update; with a baseline, also compare the weights against it.
 pub async fn finish_weight_update(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<FinishWeightUpdateRequest>>,
+    body: Bytes,
 ) -> Result<Json<FinishWeightUpdateResponse>, ApiError> {
-    // HTTPVLLMWeightSyncClient omits the body when no field is supplied.
-    let request = body.map(|Json(request)| request).unwrap_or_default();
+    // HTTPVLLMWeightSyncClient omits the body when no field is supplied, and
+    // FastAPI's optional `Body(embed=True) = None` accepts an empty body even
+    // with `Content-Type: application/json`, a JSON `null` body, or a JSON
+    // body without a `Content-Type` header.
+    let request = if body.iter().all(u8::is_ascii_whitespace) {
+        FinishWeightUpdateRequest::default()
+    } else {
+        Json::<Option<FinishWeightUpdateRequest>>::from_bytes(&body)?
+            .0
+            .unwrap_or_default()
+    };
 
     let client = state.engine_core_client();
-    let _recorder = METRICS.api_server.record_weight_operation("finish");
-    client
-        .finish_weight_update()
-        .await
-        .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    if let Some(version) = request.weight_version {
+    {
+        let _recorder = METRICS.api_server.record_weight_operation("finish");
         client
-            .set_weight_version(&version)
+            .finish_weight_update()
             .await
-            .map_err(|error| utility_call_error("set_weight_version", error))?;
+            .map_err(|error| utility_call_error("finish_weight_update", error))?;
+        if let Some(version) = request.weight_version {
+            client
+                .set_weight_version(&version)
+                .await
+                .map_err(|error| utility_call_error("set_weight_version", error))?;
+        }
     }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(&weight_checksums(client).await?, &baseline)),
