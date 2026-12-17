@@ -9,8 +9,11 @@ use vllm_engine_core_client::EngineCoreClient;
 
 use crate::config::{EngineCoreConfig, ServerConfig};
 
-const SENSITIVE_VLLM_ENV_PATTERNS: &[&str] =
-    &["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH"];
+const SENSITIVE_VLLM_ENV_PATTERNS: &[&str] = &["KEY", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH"];
+
+const PUBLIC_TOKEN_SUFFIXES: &[&str] = &[
+    "ID", "IDS", "LIMIT", "COUNT", "BUDGET", "LEN", "LENGTH", "SIZE",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServerInfoConfigFormat {
@@ -142,8 +145,25 @@ fn collect_vllm_env() -> BTreeMap<String, String> {
 
 fn is_public_vllm_env_key(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
-    key.starts_with("VLLM_")
-        && !SENSITIVE_VLLM_ENV_PATTERNS.iter().any(|pattern| key.contains(pattern))
+    if !key.starts_with("VLLM_") {
+        return false;
+    }
+    if SENSITIVE_VLLM_ENV_PATTERNS.iter().any(|pattern| key.contains(pattern)) {
+        return false;
+    }
+    // Redact credential-style `TOKEN` segments (e.g. `VLLM_TOKEN`,
+    // `VLLM_HF_TOKEN`, `VLLM_ACCESS_TOKEN_PATH`) while keeping LLM
+    // tokenizer / token-limit knobs (`VLLM_USE_FASTOKENS`,
+    // `VLLM_MAX_TOKENIZE_TOKENS`, `VLLM_MAX_STOP_TOKEN_IDS`).
+    let segments: Vec<&str> = key.split('_').collect();
+    for (idx, &segment) in segments.iter().enumerate() {
+        if segment == "TOKEN"
+            && !segments.get(idx + 1).is_some_and(|next| PUBLIC_TOKEN_SUFFIXES.contains(next))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_system_env() -> BTreeMap<String, String> {
@@ -293,6 +313,8 @@ mod tests {
         for key in [
             "VLLM_API_KEY",
             "VLLM_AUTH_TOKEN",
+            "VLLM_HF_TOKEN",
+            "VLLM_ACCESS_TOKEN_PATH",
             "VLLM_SECRET",
             "VLLM_PASSWORD",
             "VLLM_CREDENTIAL_FILE",
@@ -304,8 +326,17 @@ mod tests {
 
     #[test]
     fn server_info_env_filter_includes_public_vllm_keys() {
-        assert!(is_public_vllm_env_key("VLLM_LOGGING_LEVEL"));
-        assert!(is_public_vllm_env_key("VLLM_USE_MODELSCOPE"));
+        for key in [
+            "VLLM_LOGGING_LEVEL",
+            "VLLM_USE_MODELSCOPE",
+            "VLLM_USE_FASTOKENS",
+            "VLLM_MAX_TOKENIZE_TOKENS",
+            "VLLM_MAX_STOP_TOKEN_IDS",
+            "VLLM_MAX_BAD_WORDS_TOTAL_TOKENS",
+            "VLLM_TOKENIZER_POOL_SIZE",
+        ] {
+            assert!(is_public_vllm_env_key(key), "{key}");
+        }
         assert!(!is_public_vllm_env_key("OTHER_ENV"));
     }
 }

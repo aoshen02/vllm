@@ -255,6 +255,14 @@ pub struct EngineUnsupportedArgs {
     )]
     pub enable_prompt_embeds: Option<Unsupported>,
 
+    /// If `True`, enables passing multimodal embeddings as inputs.
+    #[arg(
+        long,
+        default_missing_value = "true",
+        num_args = 0..=1
+    )]
+    pub enable_mm_embeds: Option<Unsupported>,
+
     /// IOProcessor plugin name to load at model startup
     #[arg(long)]
     pub io_processor_plugin: Option<Unsupported>,

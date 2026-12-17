@@ -4,24 +4,29 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use rmpv::Value as MsgpackValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use serde_with::DefaultOnNull;
 
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
 
+#[serde_with::serde_as]
 #[derive(Debug, Deserialize)]
 pub(crate) struct CollectiveRpcRequest {
     method: Option<String>,
     #[serde(default)]
     timeout: Option<f64>,
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
     args: Vec<JsonValue>,
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
     kwargs: BTreeMap<String, JsonValue>,
 }
 
@@ -33,8 +38,17 @@ pub(crate) struct CollectiveRpcResponse {
 /// Execute a development-only collective RPC on the connected engine(s).
 pub async fn collective_rpc(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<CollectiveRpcRequest>,
+    body: Bytes,
 ) -> Result<Json<CollectiveRpcResponse>, ApiError> {
+    let raw: JsonValue = Json::<JsonValue>::from_bytes(&body)?.0;
+    if !raw.is_object() {
+        return Err(ApiError::invalid_request(
+            "Request body must be a JSON object".to_string(),
+            None,
+        ));
+    }
+    let body: CollectiveRpcRequest = serde_json::from_value(raw)
+        .map_err(|error| ApiError::invalid_request(error.to_string(), None))?;
     let method = body.method.ok_or_else(|| {
         ApiError::invalid_request(
             "Missing 'method' in request body".to_string(),

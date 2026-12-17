@@ -28,10 +28,10 @@ pub async fn start_profile(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let body = if body.is_empty() {
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
         StartProfileRequest::default()
     } else {
-        Json::<StartProfileRequest>::from_bytes(&body)?.0
+        Json::<Option<StartProfileRequest>>::from_bytes(&body)?.0.unwrap_or_default()
     };
     info!("starting profiler");
     state
