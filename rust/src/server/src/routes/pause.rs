@@ -44,6 +44,10 @@ pub async fn pause(
 ) -> Result<Json<StatusResponse>, ApiError> {
     let Query(params) = params?;
 
+    if params.clear_cache && params.mode != PauseMode::Keep {
+        state.clear_mm_processor_cache();
+    }
+
     state
         .engine_core_client()
         .pause_generation(params.mode, params.clear_cache)
