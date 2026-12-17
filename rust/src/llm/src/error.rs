@@ -29,6 +29,10 @@ pub enum Error {
          (for example, it runs with --kv-sharing-fast-prefill)"
     )]
     PromptLogprobsUnsupported { parameter: &'static str },
+    /// `n > 1` on an engine that writes auxiliary outputs to an object store,
+    /// matching Python's `check_object_request_n`.
+    #[error("An engine with AuxOutputConfig.object_key_prefix set does not support n > 1.")]
+    AuxObjectsMultipleSamples,
     /// Without chunked prefill, the request's multimodal items are all encoded
     /// in one step, and need more encoder cache than the engine has.
     #[error(

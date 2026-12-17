@@ -323,6 +323,9 @@ impl EngineCoreLlm {
         mut req: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
+        if self.info.writes_aux_objects && n.get() > 1 {
+            return Err(Error::AuxObjectsMultipleSamples);
+        }
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
 

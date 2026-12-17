@@ -164,6 +164,7 @@ impl Error {
                 LlmError::PromptLogprobsUnsupported { parameter } => {
                     ErrorKind::invalid_param(parameter)
                 }
+                LlmError::AuxObjectsMultipleSamples => ErrorKind::invalid_param("n"),
                 LlmError::Unsupported { field } => ErrorKind::invalid_param(field),
                 LlmError::MmEmbedsExceedEncoderCache { .. }
                 | LlmError::InvalidMultimodalInput { .. }

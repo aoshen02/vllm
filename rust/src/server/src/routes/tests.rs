@@ -6626,11 +6626,11 @@ async fn generate_stop_string_cuts_tokens_and_routed_experts() {
 }
 
 /// Like Python, on an engine that writes auxiliary outputs to an object store,
-/// the generate route returns each sample's object listing on its final
+/// the generate route returns the request's object listing on its final
 /// choice, or on the final chunk of its choice when streaming.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
+async fn generate_returns_aux_objects_on_final_choice() {
     for stream in [false, true] {
         let ipc = IpcNamespace::new().expect("create ipc namespace");
         let handshake_address = ipc.handshake_endpoint();
@@ -6642,38 +6642,32 @@ async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
             ready,
             |dealer, push| {
                 boxed_test_future(async move {
-                    let mut request_ids = Vec::new();
-                    for _ in 0..2 {
-                        request_ids.push(
-                            decode_add_request(&recv_engine_message(dealer).await).request_id,
-                        );
-                    }
-                    for request_id in request_ids {
-                        let mut terminal = request_output(
-                            &request_id,
-                            vec![b'i' as u32],
-                            Some(EngineCoreFinishReason::Length),
-                        );
-                        terminal.aux_objects = Some(vec![AuxObject {
-                            key: format!("job/{request_id}"),
-                            start: 0,
-                            end: 3,
-                        }]);
-                        let outputs = vec![
-                            request_output(&request_id, vec![b'h' as u32], None),
-                            terminal,
-                        ];
-                        for output in outputs {
-                            send_outputs(
-                                push,
-                                RequestBatchOutputs {
-                                    outputs: vec![output],
-                                    ..Default::default()
-                                }
-                                .into(),
-                            )
-                            .await;
-                        }
+                    let request_id =
+                        decode_add_request(&recv_engine_message(dealer).await).request_id;
+                    let mut terminal = request_output(
+                        &request_id,
+                        vec![b'i' as u32],
+                        Some(EngineCoreFinishReason::Length),
+                    );
+                    terminal.aux_objects = Some(vec![AuxObject {
+                        key: format!("job/{request_id}"),
+                        start: 0,
+                        end: 3,
+                    }]);
+                    let outputs = vec![
+                        request_output(&request_id, vec![b'h' as u32], None),
+                        terminal,
+                    ];
+                    for output in outputs {
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![output],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
                     }
                 })
             },
@@ -6707,7 +6701,7 @@ async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
                 "request_id": "aux",
                 "token_ids": [11, 22],
                 "stream": stream,
-                "sampling_params": {"n": 2, "max_tokens": 2}
+                "sampling_params": {"n": 1, "max_tokens": 2}
             }),
         )
         .await;
@@ -6723,20 +6717,17 @@ async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
         } else {
             json["choices"].as_array().cloned().expect("choices")
         };
-        for index in 0..2 {
-            let choice_aux_objects = choices
-                .iter()
-                .filter(|choice| choice["index"] == json!(index))
-                .map(|choice| choice.get("aux_objects").cloned())
-                .collect::<Vec<_>>();
-            let listing = json!([[format!("job/{index}_generate-tokens-aux"), 0, 3]]);
-            let expected = if stream {
-                vec![None, Some(listing)]
-            } else {
-                vec![Some(listing)]
-            };
-            assert_eq!(choice_aux_objects, expected, "stream={stream}: {json}");
-        }
+        let choice_aux_objects = choices
+            .iter()
+            .map(|choice| choice.get("aux_objects").cloned())
+            .collect::<Vec<_>>();
+        let listing = json!([["job/generate-tokens-aux", 0, 3]]);
+        let expected = if stream {
+            vec![None, Some(listing)]
+        } else {
+            vec![Some(listing)]
+        };
+        assert_eq!(choice_aux_objects, expected, "stream={stream}: {json}");
     }
 }
 
@@ -6836,6 +6827,92 @@ async fn generate_rejects_stop_strings_on_an_engine_that_writes_aux_objects() {
             assert_eq!(
                 json["error"]["message"],
                 "An engine with AuxOutputConfig.object_key_prefix set does not support stop strings; use stop_token_ids.",
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Like Python's `check_object_request_n`, reject `n > 1` on any endpoint when
+/// the engine writes auxiliary outputs to an object store (`writes_aux_objects`),
+/// because EngineCore sees each sample as an independent `n=1` request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn aux_objects_rejects_parallel_sampling_n_gt_1() {
+    for (case, writes_aux_objects, (uri, request), expected) in [
+        (
+            "generate n=2 rejected",
+            true,
+            (
+                "/inference/v1/generate",
+                json!({"token_ids": [11, 22], "sampling_params": {"n": 2, "temperature": 0.7}}),
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "completions n=2 rejected",
+            true,
+            (
+                "/v1/completions",
+                json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "n": 2, "temperature": 0.7}),
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "chat completions n=2 rejected",
+            true,
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "Qwen/Qwen1.5-0.5B-Chat",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "n": 2,
+                    "temperature": 0.7
+                }),
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "generate n=1 accepted",
+            true,
+            (
+                "/inference/v1/generate",
+                json!({"token_ids": [11, 22], "sampling_params": {"n": 1, "temperature": 0.7}}),
+            ),
+            StatusCode::OK,
+        ),
+    ] {
+        let mut ready = default_ready_response();
+        ready.writes_aux_objects = writes_aux_objects;
+        let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            format!("engine-aux-objects-n-{case}").into_bytes(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let (status, json) = post_json(&mut app, uri, request).await;
+
+        assert_eq!(status, expected, "{case}: {json}");
+        if expected == StatusCode::OK {
+            engine_task.finish().await;
+        } else {
+            assert_eq!(json["error"]["param"], "n", "{case}");
+            assert_eq!(
+                json["error"]["message"],
+                "An engine with AuxOutputConfig.object_key_prefix set does not support n > 1.",
                 "{case}"
             );
         }
