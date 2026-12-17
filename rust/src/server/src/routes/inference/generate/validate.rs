@@ -110,6 +110,18 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
             "trace_decode_token_ids is not supported."
         );
     }
+    if request.media_io_kwargs.is_some() {
+        bail_invalid_request!(
+            param = "media_io_kwargs",
+            "media_io_kwargs is not supported."
+        );
+    }
+    if request.mm_processor_kwargs.is_some() {
+        bail_invalid_request!(
+            param = "mm_processor_kwargs",
+            "mm_processor_kwargs is not supported."
+        );
+    }
 
     Ok(())
 }
@@ -242,5 +254,21 @@ mod tests {
         }))
         .expect("parse request");
         assert!(validate_request(&request).is_ok());
+    }
+
+    #[test]
+    fn validate_request_rejects_mm_kwargs_fields() {
+        for (field, value) in [
+            ("mm_processor_kwargs", json!({"fps": 2})),
+            ("media_io_kwargs", json!({"image": {}})),
+        ] {
+            let mut payload = json!({
+                "token_ids": [11, 22],
+                "sampling_params": {}
+            });
+            payload[field] = value;
+            let request: GenerateRequest = serde_json::from_value(payload).expect("parse request");
+            assert!(validate_request(&request).is_err(), "{field}");
+        }
     }
 }

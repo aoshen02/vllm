@@ -78,6 +78,10 @@ pub struct GenerateRequest {
     /// Multimodal items already preprocessed by render, aligned with the
     /// expanded placeholders in `token_ids`.
     pub features: Option<MultiModalFeatures>,
+    /// Per-request multimodal processor overrides (not yet supported in Rust).
+    pub mm_processor_kwargs: Option<HashMap<String, Value>>,
+    /// Per-request media IO overrides (not yet supported in Rust).
+    pub media_io_kwargs: Option<HashMap<String, Value>>,
     pub return_token_ids: Option<bool>,
     pub output_mode: Option<GenerateOutputMode>,
     /// Whether reasoning has ended before the first generated token, as

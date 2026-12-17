@@ -166,6 +166,8 @@ fn lower_render_request(
         ec_transfer_params,
         content_parts: None,
         features,
+        mm_processor_kwargs: None,
+        media_io_kwargs: None,
         return_token_ids,
         output_mode: None,
         // Carry what the chat route would pass to the engine, so the engine

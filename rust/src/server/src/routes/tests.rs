@@ -14447,6 +14447,72 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn collective_rpc_route_accepts_missing_content_type_null_args_and_rejects_non_object() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            let call_id = array[1].as_u64().expect("call id");
+            assert_eq!(array[2], Value::from("collective_rpc"));
+            assert_eq!(
+                array[3],
+                Value::Array(vec![
+                    Value::from("ping"),
+                    Value::Nil,
+                    Value::Array(vec![]),
+                    Value::Map(vec![]),
+                ])
+            );
+            send_outputs(
+                push,
+                utility_outputs(
+                    call_id,
+                    UtilityResultEnvelope::without_type_info(Value::Array(vec![Value::from("ok")])),
+                ),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    // Non-object JSON is rejected with 400.
+    let bad = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/collective_rpc")
+                .body(Body::from(r#"["ping"]"#))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Missing Content-Type + explicit null args/kwargs succeeds.
+    let ok = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/collective_rpc")
+                .body(Body::from(r#"{"method":"ping","args":null,"kwargs":null}"#))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = to_bytes(ok.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
+        json!({"results": ["ok"]})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn weight_checker_route_merges_worker_checksums_and_compares() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
@@ -17318,6 +17384,35 @@ async fn start_profile_route_sends_expected_utility_call() {
         assert!(body.is_empty());
         engine_task.await.expect("mock engine task");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn start_profile_route_accepts_null_json_body() {
+    let (app, engine_task) = test_profiling_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let start = profile_start_without_overrides();
+            let call_id = recv_profile_call(dealer, start).await;
+            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
+        })
+    })
+    .await;
+
+    let response = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/start_profile")
+                .header("content-type", "application/json")
+                .body(Body::from("null"))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

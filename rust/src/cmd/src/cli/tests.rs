@@ -3311,6 +3311,9 @@ fn frontend_args_json_rejects_unsupported_fields() {
         )
         .unwrap_err(),
     );
+    expect!["--enable-mm-embeds: argument is not implemented in Rust frontend yet"].assert_eq(
+        &read_args_json(r#"{"enable_mm_embeds":true,"model_tag":"Qwen/Qwen3-0.6B"}"#).unwrap_err(),
+    );
 }
 
 #[test]
