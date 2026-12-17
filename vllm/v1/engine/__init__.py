@@ -207,6 +207,9 @@ class EngineCoreReadyResponse:
     kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
+    # Whether the engine was started with `--enable-trace-replay`, for
+    # frontends without a VllmConfig (the Rust frontend).
+    enable_trace_replay: bool = False
 
 
 class EngineCoreRequest(

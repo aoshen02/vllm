@@ -280,6 +280,21 @@ impl EngineCoreLlm {
         Err(Error::PromptLogprobsUnsupported { parameter })
     }
 
+    /// Reject `trace_decode_token_ids` when the engine was started without
+    /// `--enable-trace-replay` or when `n > 1`.
+    fn check_trace_replay(&self, params: &EngineCoreSamplingParams, n: NonZeroU32) -> Result<()> {
+        if params.trace_decode_token_ids.is_none() {
+            return Ok(());
+        }
+        if !self.client.enable_trace_replay() {
+            return Err(Error::TraceReplayDisabled);
+        }
+        if n.get() > 1 {
+            return Err(Error::TraceReplayMultipleSamples);
+        }
+        Ok(())
+    }
+
     /// Reject a request whose multimodal items can't fit the engine's encoder
     /// cache together, when the engine must encode them all in one step.
     fn check_mm_embeds_fit(&self, mm_features: Option<&MmFeatures>) -> Result<()> {
@@ -324,6 +339,7 @@ impl EngineCoreLlm {
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
+        self.check_trace_replay(&req.sampling_params, n)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
 
         // Clamp the request's stream interval to the frontend-level one, like

@@ -166,6 +166,18 @@ impl TextRequestProcessor {
         if !self.has_tokenizer() {
             request.decode_options.detokenize = false;
         }
+        // Trace replay ignores stop strings and min_tokens, even when no
+        // tokenizer is loaded (matching Python's `SamplingParams._validate` and
+        // `InputProcessor._normalize_trace_replay_params`).
+        if request
+            .sampling_params
+            .trace_decode_token_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            request.decode_options.stop_strings = None;
+            request.decode_options.min_tokens = 0;
+        }
         request.validate()?;
 
         if request.arrival_time.is_none() {

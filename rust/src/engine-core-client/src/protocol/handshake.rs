@@ -183,6 +183,10 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
+    /// Whether `--enable-trace-replay` enables `trace_decode_token_ids` on the
+    /// engine.
+    #[serde(default)]
+    pub enable_trace_replay: bool,
 }
 
 impl EngineCoreReadyResponse {

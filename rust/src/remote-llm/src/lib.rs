@@ -226,6 +226,11 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "prompt_logprob_token_ids",
         });
     }
+    if sampling_params.trace_decode_token_ids.is_some() {
+        return Err(Error::Unsupported {
+            field: "trace_decode_token_ids",
+        });
+    }
     if sampling_params.prompt_logprob_start.is_some_and(|start| start != 0) {
         return Err(Error::Unsupported {
             field: "prompt_logprob_start",

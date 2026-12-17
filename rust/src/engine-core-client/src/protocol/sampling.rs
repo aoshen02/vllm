@@ -167,6 +167,9 @@ pub struct EngineCoreSamplingParams {
     /// ignores it; [`EngineCoreClient::call`](crate::EngineCoreClient::call)
     /// batches output deliveries by it.
     pub stream_interval: Option<NonZeroU32>,
+    /// Decode token IDs to replay instead of sampling, gated by
+    /// `--enable-trace-replay`.
+    pub trace_decode_token_ids: Option<Vec<u32>>,
 }
 
 impl EngineCoreSamplingParams {
@@ -216,6 +219,7 @@ impl EngineCoreSamplingParams {
             extra_args: None,
             routed_experts_prompt_start: 0,
             stream_interval: None,
+            trace_decode_token_ids: None,
         }
     }
 }

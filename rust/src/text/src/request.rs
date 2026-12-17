@@ -162,6 +162,9 @@ pub struct SamplingParams {
     /// values below it are clamped up to it. The first and final outputs are
     /// always emitted immediately.
     pub stream_interval: Option<NonZeroU32>,
+    /// Decode token IDs to replay instead of sampling, gated by
+    /// `--enable-trace-replay` on the engine.
+    pub trace_decode_token_ids: Option<Vec<u32>>,
 }
 
 #[allow(clippy::derivable_impls)] // more explicit
@@ -197,6 +200,7 @@ impl Default for SamplingParams {
             routed_experts_prompt_start: None,
             vllm_xargs: None,
             stream_interval: None,
+            trace_decode_token_ids: None,
         }
     }
 }

@@ -179,6 +179,7 @@ pub fn lower_sampling_params(
         routed_experts_prompt_start,
         vllm_xargs,
         stream_interval,
+        trace_decode_token_ids,
     } = sampling_params;
 
     validate_logprobs(
@@ -251,7 +252,7 @@ pub fn lower_sampling_params(
         bad_words_token_ids.extend(tokenized);
     }
 
-    let params = EngineCoreSamplingParams {
+    let mut params = EngineCoreSamplingParams {
         temperature,
         watermarking: watermarking.unwrap_or(true),
         top_p,
@@ -294,10 +295,80 @@ pub fn lower_sampling_params(
         extra_args: vllm_xargs,
         routed_experts_prompt_start,
         stream_interval,
+        trace_decode_token_ids,
     };
     validate_resolved_sampling_params(&params)?;
+    validate_trace_replay(&params)?;
+    // Validate vocabulary bounds before trace replay truncation so out-of-vocab
+    // token IDs past the context window are still rejected, like Python.
     validate_vocab_range(&params, &sampling_limits, raw_bad_words_count)?;
+    normalize_trace_replay_params(&mut params, sampling_limits.max_model_len, prompt_len);
     Ok(params)
+}
+
+/// Validate `trace_decode_token_ids` incompatibilities, mirroring Python's
+/// `SamplingParams._validate_trace_replay`.
+fn validate_trace_replay(params: &EngineCoreSamplingParams) -> Result<()> {
+    let Some(trace_token_ids) = params.trace_decode_token_ids.as_deref() else {
+        return Ok(());
+    };
+    if trace_token_ids.is_empty() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids must be a non-empty list.",
+        });
+    }
+    if params.prompt_logprobs.is_some() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids is not supported with prompt_logprobs.",
+        });
+    }
+    if params.prompt_logprob_token_ids.is_some() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids is not supported with prompt_logprob_token_ids.",
+        });
+    }
+    if params.structured_outputs.is_some() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids is not supported with structured outputs.",
+        });
+    }
+    if params.repetition_detection.is_some() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids is not supported with repetition_detection.",
+        });
+    }
+    if params.thinking_token_budget.is_some() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids is not supported with thinking_token_budget.",
+        });
+    }
+    if params.bad_words_token_ids.is_some() {
+        return Err(Error::InvalidTraceReplay {
+            message: "trace_decode_token_ids is not supported with bad_words.",
+        });
+    }
+    Ok(())
+}
+
+/// Apply Python's `InputProcessor._normalize_trace_replay_params` semantics:
+/// truncate trace to fit `max_model_len - prompt_len`, clamp `max_tokens` to
+/// the trace length, zero `min_tokens`, and clear all stop/EOS tokens so the
+/// trace replays to completion.
+fn normalize_trace_replay_params(
+    params: &mut EngineCoreSamplingParams,
+    max_model_len: u32,
+    prompt_len: u32,
+) {
+    let Some(trace_token_ids) = params.trace_decode_token_ids.as_mut() else {
+        return;
+    };
+    let max_trace_len = max_model_len.saturating_sub(prompt_len).max(1) as usize;
+    trace_token_ids.truncate(max_trace_len);
+    params.max_tokens = params.max_tokens.min(trace_token_ids.len() as u32);
+    params.min_tokens = 0;
+    params.eos_token_id = None;
+    params.stop_token_ids.clear();
+    params.all_stop_token_ids.clear();
 }
 
 /// Normalize the user-facing `thinking_token_budget` into the engine value.
@@ -2099,5 +2170,127 @@ mod tests {
                 prompt_len: 200,
             })
         ));
+    }
+
+    #[test]
+    fn trace_replay_validates_and_normalizes_params() {
+        let lower = |sampling_params: SamplingParams, max_model_len: u32, prompt_len: u32| {
+            lower_sampling_params(
+                sampling_params,
+                SamplingHints {
+                    primary_eos_token_id: Some(2),
+                    extra_eos_token_ids: BTreeSet::from([3]),
+                    ..Default::default()
+                },
+                SamplingLimits {
+                    max_model_len,
+                    max_logprobs: 20,
+                    model_vocab_size: 100,
+                    tokenizer_vocab_size: 100,
+                },
+                StructuredOutputBackend::Xgrammar,
+                prompt_len,
+                &stub_tokenizer(),
+            )
+        };
+
+        // Empty list is rejected.
+        let err = lower(
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![]),
+                ..Default::default()
+            },
+            16,
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            crate::ErrorKind::invalid_param("trace_decode_token_ids")
+        );
+
+        // Incompatible features are rejected.
+        for incompatible in [
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11]),
+                prompt_logprobs: Some(1),
+                ..Default::default()
+            },
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11]),
+                prompt_logprob_token_ids: Some(vec![vec![10], vec![11], vec![12]]),
+                ..Default::default()
+            },
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11]),
+                structured_outputs: Some(StructuredOutputsParams::json(serde_json::json!({
+                    "type": "integer"
+                }))),
+                ..Default::default()
+            },
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11]),
+                repetition_detection: Some(RepetitionDetectionParams {
+                    max_pattern_size: 4,
+                    min_pattern_size: 2,
+                    min_count: 2,
+                }),
+                ..Default::default()
+            },
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11]),
+                thinking_token_budget: Some(16),
+                ..Default::default()
+            },
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11]),
+                bad_words_token_ids: Some(vec![vec![12]]),
+                ..Default::default()
+            },
+        ] {
+            let err = lower(incompatible, 16, 4).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::invalid_param("trace_decode_token_ids"),
+                "{err}"
+            );
+        }
+
+        // Out-of-vocab token past max_model_len - prompt_len is still rejected
+        // (vocab validation runs before truncation, like Python).
+        let oov = lower(
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11, 12, 999]),
+                ..Default::default()
+            },
+            6,
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(
+            oov.kind(),
+            crate::ErrorKind::invalid_param("trace_decode_token_ids")
+        );
+
+        // Normalization truncates trace to max_model_len - prompt_len, clamps
+        // max_tokens, zeros min_tokens, and clears EOS / stop token IDs.
+        let normalized = lower(
+            SamplingParams {
+                trace_decode_token_ids: Some(vec![10, 11, 12, 13, 14]),
+                max_tokens: Some(10),
+                min_tokens: Some(2),
+                stop_token_ids: Some(vec![10, 11]),
+                ..Default::default()
+            },
+            7,
+            4,
+        )
+        .expect("valid trace replay");
+        assert_eq!(normalized.trace_decode_token_ids, Some(vec![10, 11, 12]));
+        assert_eq!(normalized.max_tokens, 3);
+        assert_eq!(normalized.min_tokens, 0);
+        assert_eq!(normalized.eos_token_id, None);
+        assert!(normalized.stop_token_ids.is_empty());
+        assert!(normalized.all_stop_token_ids.is_empty());
     }
 }

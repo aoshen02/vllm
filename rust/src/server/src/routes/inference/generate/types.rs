@@ -45,9 +45,6 @@ pub struct GenerateSamplingParams {
     /// Whether special tokens are left out of the text matched against
     /// `stop`.
     pub skip_special_tokens: Option<bool>,
-    /// Decode token IDs to replay instead of sampling, gated by
-    /// `--enable-trace-replay` in Python. Not supported.
-    pub trace_decode_token_ids: Option<Vec<u32>>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,
