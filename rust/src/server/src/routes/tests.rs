@@ -14321,6 +14321,324 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     engine_task.await.expect("mock engine task");
 }
 
+/// Lifecycle routes that clear the engine's receiver MM cache must also clear
+/// the frontend-side (P0) shm cache, matching `AsyncLLM.{pause_generation,
+/// sleep, release_kv_cache_memory, checkpoint_prepare}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lifecycle_routes_clear_shm_processor_cache_like_python() {
+    use llm_multimodal::{Modality, PromptReplacement};
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 1 << 20,
+            max_object_size: 1 << 17,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+
+    let insert_item = |cache: &Arc<MmProcessorShmCache<vllm_chat::multimodal::MmCacheItem>>,
+                       key: &str| {
+        let item: MmKwargsItem = [(
+            "image_grid_thw".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::List(vec![
+                    MmKwargValue::Int(1),
+                    MmKwargValue::Int(2),
+                    MmKwargValue::Int(3),
+                ])),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let replacement = Arc::new(PromptReplacement::repeated(
+            Modality::Image,
+            "<image>",
+            1,
+            2,
+        ));
+        let stored = cache
+            .pins()
+            .put_or_inline(
+                key,
+                vllm_chat::multimodal::MmCacheItem {
+                    data: item,
+                    replacement,
+                },
+            )
+            .data;
+        assert!(stored.contains_key("address"));
+        assert!(cache.is_cached(key));
+    };
+
+    let ready = EngineCoreReadyResponse {
+        enable_sleep_mode: true,
+        ..default_ready_response()
+    };
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
+        ready,
+        Arc::new(FakeChatBackend::new()),
+        Some(cache.clone()),
+        |state| state,
+        |dealer, push| {
+            boxed_test_future(async move {
+                // Expected sequence of utility calls across all cases below:
+                // 1. pause(keep, true)
+                // 2. pause(abort, false)
+                // 3. pause(abort, true)
+                // 4. sleep(0, abort, true)
+                // 5. sleep(1, abort, true)
+                // 6. release_kv_cache_memory(true)
+                // 7. checkpoint_state -> ("running", None)
+                // 8. checkpoint_prepare -> Some("busy") (refused)
+                // 9. checkpoint_state -> ("running", None)
+                // 10. checkpoint_prepare -> None (accepted)
+                // 11. checkpoint_state -> ("preparing", None)
+                let responses = [
+                    ("pause_generation", utility_none_result()),
+                    ("pause_generation", utility_none_result()),
+                    ("pause_generation", utility_none_result()),
+                    ("sleep", utility_none_result()),
+                    ("sleep", utility_none_result()),
+                    ("release_kv_cache_memory", utility_none_result()),
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("running", Option::<String>::None)),
+                    ),
+                    (
+                        "checkpoint_prepare",
+                        utility_result_value(Some("busy".to_string())),
+                    ),
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("running", Option::<String>::None)),
+                    ),
+                    (
+                        "checkpoint_prepare",
+                        utility_result_value(Option::<String>::None),
+                    ),
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("preparing", Option::<String>::None)),
+                    ),
+                ];
+                let mut handled = 0;
+                while handled < responses.len() {
+                    let utility = recv_engine_message(dealer).await;
+                    let payload = decode_value(&utility[1]).expect("decode utility payload");
+                    let array = payload.as_array().expect("utility payload array");
+                    let call_id = array[1].as_u64().expect("call id");
+                    let method = array[2].as_str().expect("method");
+                    if method == "is_inference_ready" {
+                        send_outputs(push, utility_outputs(call_id, utility_result_value(true)))
+                            .await;
+                        continue;
+                    }
+                    let (expected_method, result) = &responses[handled];
+                    assert_eq!(method, *expected_method, "call #{handled}");
+                    send_outputs(push, utility_outputs(call_id, result.clone())).await;
+                    handled += 1;
+                }
+            })
+        },
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            dev_mode: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let cases = [
+        ("/pause?mode=keep&clear_cache=true", StatusCode::OK, false),
+        ("/pause?mode=abort&clear_cache=false", StatusCode::OK, false),
+        ("/pause?mode=abort&clear_cache=true", StatusCode::OK, true),
+        ("/sleep?level=0", StatusCode::OK, false),
+        ("/sleep?level=1", StatusCode::OK, true),
+        ("/release_kv_cache_memory", StatusCode::OK, true),
+        ("/checkpoint/prepare", StatusCode::BAD_REQUEST, false),
+        ("/checkpoint/prepare", StatusCode::OK, true),
+    ];
+
+    for (idx, (uri, expected_status, expect_cleared)) in cases.into_iter().enumerate() {
+        let key = format!("mm-hash-{idx}");
+        insert_item(&cache, &key);
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), expected_status, "{uri}");
+        assert_eq!(
+            !cache.is_cached(&key),
+            expect_cleared,
+            "{uri}: expected cleared={expect_cleared}"
+        );
+    }
+
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn checkpoint_routes_drive_state_machine_and_status_codes() {
+    let ready = EngineCoreReadyResponse {
+        enable_sleep_mode: true,
+        ..default_ready_response()
+    };
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
+        ready,
+        Arc::new(FakeChatBackend::new()),
+        None,
+        |state| state,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let responses = [
+                    // 1. GET /checkpoint/status -> running (503)
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("running", Option::<String>::None)),
+                    ),
+                    // 2. POST /checkpoint/prepare -> running -> prepared (200)
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("running", Option::<String>::None)),
+                    ),
+                    (
+                        "checkpoint_prepare",
+                        utility_result_value(Option::<String>::None),
+                    ),
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("prepared", Option::<String>::None)),
+                    ),
+                    // 3. GET /checkpoint/status -> prepared (200)
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("prepared", Option::<String>::None)),
+                    ),
+                    // 4. POST /checkpoint/prepare (idempotent when prepared -> 200)
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("prepared", Option::<String>::None)),
+                    ),
+                    // 5. POST /checkpoint/restore -> prepared -> running (200)
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("prepared", Option::<String>::None)),
+                    ),
+                    ("checkpoint_restore", utility_none_result()),
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("running", Option::<String>::None)),
+                    ),
+                    // 6. GET /checkpoint/status -> failed (500)
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("failed", Some("gpu error".to_string()))),
+                    ),
+                    // 7. POST /checkpoint/restore when failed -> 400
+                    (
+                        "checkpoint_state",
+                        utility_result_value(("failed", Some("gpu error".to_string()))),
+                    ),
+                ];
+                let mut handled = 0;
+                while handled < responses.len() {
+                    let utility = recv_engine_message(dealer).await;
+                    let payload = decode_value(&utility[1]).expect("decode utility payload");
+                    let array = payload.as_array().expect("utility payload array");
+                    let call_id = array[1].as_u64().expect("call id");
+                    let method = array[2].as_str().expect("method");
+                    if method == "is_inference_ready" {
+                        send_outputs(push, utility_outputs(call_id, utility_result_value(true)))
+                            .await;
+                        continue;
+                    }
+                    let (expected_method, result) = &responses[handled];
+                    assert_eq!(method, *expected_method, "call #{handled}");
+                    send_outputs(push, utility_outputs(call_id, result.clone())).await;
+                    handled += 1;
+                }
+            })
+        },
+    )
+    .await;
+    let mut app = build_router_with_gates(state, RouteGates::default());
+
+    for (method, uri, expected_status, expected_body) in [
+        (
+            "GET",
+            "/checkpoint/status",
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"state": "running"}),
+        ),
+        (
+            "POST",
+            "/checkpoint/prepare",
+            StatusCode::OK,
+            json!({"state": "prepared"}),
+        ),
+        (
+            "GET",
+            "/checkpoint/status",
+            StatusCode::OK,
+            json!({"state": "prepared"}),
+        ),
+        (
+            "POST",
+            "/checkpoint/prepare",
+            StatusCode::OK,
+            json!({"state": "prepared"}),
+        ),
+        (
+            "POST",
+            "/checkpoint/restore",
+            StatusCode::OK,
+            json!({"state": "running"}),
+        ),
+        (
+            "GET",
+            "/checkpoint/status",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"state": "failed", "error": "gpu error"}),
+        ),
+        (
+            "POST",
+            "/checkpoint/restore",
+            StatusCode::BAD_REQUEST,
+            json!({"state": "failed", "error": "gpu error"}),
+        ),
+    ] {
+        let response = app
+            .call(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), expected_status, "{method} {uri}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        assert_eq!(json, expected_body, "{method} {uri}");
+    }
+
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn reset_encoder_cache_route_sends_expected_utility_call() {

@@ -68,6 +68,7 @@ pub async fn prepare(
             {
                 return state_response(StatusCode::BAD_REQUEST, checkpoint_state, Some(refusal));
             }
+            state.clear_mm_processor_cache();
             (checkpoint_state, error) = current_state(&state).await?;
         }
         CheckpointState::Restoring | CheckpointState::Failed => {

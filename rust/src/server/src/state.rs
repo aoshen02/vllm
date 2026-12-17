@@ -315,6 +315,14 @@ impl AppState {
         self.chat.text().llm()
     }
 
+    /// Clear the frontend-side (P0) multimodal processor SHM cache if enabled,
+    /// keeping it in sync when the engine clears its receiver cache.
+    pub(crate) fn clear_mm_processor_cache(&self) {
+        if let Some(cache) = self.chat.mm_processor_cache() {
+            cache.clear();
+        }
+    }
+
     /// The [`EngineCoreLlm`] under the chat facade, if that is what it runs.
     fn engine_core_llm(&self) -> Option<&EngineCoreLlm> {
         (self.llm() as &dyn Any).downcast_ref()

@@ -348,6 +348,9 @@ impl pb::control_server::Control for ControlServiceImpl {
         let mode = pause_mode(request.mode)?;
         let clear_cache = request.clear_cache.unwrap_or(true);
         let _guard = self.rl_lock.lock().await;
+        if clear_cache && mode != EnginePauseMode::Keep {
+            self.state.clear_mm_processor_cache();
+        }
         self.client()
             .pause_generation(mode, clear_cache)
             .await
@@ -392,6 +395,9 @@ impl pb::control_server::Control for ControlServiceImpl {
         };
         let reset_connector = request.reset_connector.unwrap_or(true);
         let _guard = self.rl_lock.lock().await;
+        if !matches!(level, SleepLevel::PauseOnly) {
+            self.state.clear_mm_processor_cache();
+        }
         self.client()
             .sleep(level, mode, reset_connector)
             .await

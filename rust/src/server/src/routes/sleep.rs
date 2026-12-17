@@ -77,6 +77,9 @@ pub async fn sleep(
         reset_connector,
     }) = params?;
     let _recorder = METRICS.api_server.record_sleep_mode_operation("sleep");
+    if !matches!(level, SleepLevel::PauseOnly) {
+        state.clear_mm_processor_cache();
+    }
 
     state
         .engine_core_client()
@@ -97,6 +100,7 @@ pub async fn release_kv_cache_memory(
 ) -> Result<Json<ReleaseKvCacheMemoryResponse>, ApiError> {
     let Query(ReleaseKvCacheMemoryParams { reset_connector }) = params?;
     let _recorder = METRICS.api_server.record_sleep_mode_operation("release_kv_cache_memory");
+    state.clear_mm_processor_cache();
     state
         .engine_core_client()
         .release_kv_cache_memory(reset_connector)
