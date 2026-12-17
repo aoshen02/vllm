@@ -11,6 +11,7 @@ use tonic::{Code, Request, Response, Status};
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
+use vllm_metrics::METRICS;
 
 use super::{ControlServer, pb};
 use crate::config::LoraModulePath;
@@ -287,7 +288,11 @@ impl pb::control_server::Control for ControlServiceImpl {
             base_model_name: None,
             is_3d_lora_weight: false,
         };
-        let adapter = self.state.load_lora(module, false).await.map_err(load_lora_status)?;
+        let adapter = self
+            .state
+            .load_lora(module, request.load_inplace)
+            .await
+            .map_err(load_lora_status)?;
         Ok(Response::new(pb::LoadLoraResponse {
             adapter: Some(lora_to_proto(&adapter)),
         }))
@@ -392,11 +397,27 @@ impl pb::control_server::Control for ControlServiceImpl {
         };
         let reset_connector = request.reset_connector.unwrap_or(true);
         let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_sleep_mode_operation("sleep");
         self.client()
             .sleep(level, mode, reset_connector)
             .await
             .map_err(|error| utility_status("sleep", error))?;
         Ok(Response::new(pb::SleepResponse {}))
+    }
+
+    async fn release_kv_cache_memory(
+        &self,
+        request: Request<pb::ReleaseKvCacheMemoryRequest>,
+    ) -> Result<Response<pb::ReleaseKvCacheMemoryResponse>, Status> {
+        self.require_sleep_mode()?;
+        let reset_connector = request.into_inner().reset_connector.unwrap_or(true);
+        let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_sleep_mode_operation("release_kv_cache_memory");
+        self.client()
+            .release_kv_cache_memory(reset_connector)
+            .await
+            .map_err(|error| utility_status("release_kv_cache_memory", error))?;
+        Ok(Response::new(pb::ReleaseKvCacheMemoryResponse {}))
     }
 
     async fn wake_up(
@@ -407,11 +428,13 @@ impl pb::control_server::Control for ControlServiceImpl {
         let tags = request.into_inner().tags;
         let tags = (!tags.is_empty()).then_some(tags);
         let _guard = self.rl_lock.lock().await;
-        self.client()
+        let _recorder = METRICS.api_server.record_sleep_mode_operation("wake");
+        let fully_awake = self
+            .client()
             .wake_up(tags)
             .await
             .map_err(|error| utility_status("wake_up", error))?;
-        Ok(Response::new(pb::WakeUpResponse {}))
+        Ok(Response::new(pb::WakeUpResponse { fully_awake }))
     }
 
     async fn is_sleeping(
@@ -433,11 +456,26 @@ impl pb::control_server::Control for ControlServiceImpl {
         self.require_weight_transfer()?;
         let init_info = json_object(&request.into_inner().init_info_json, "init_info_json")?;
         let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_weight_operation("init");
         self.client()
             .init_weight_transfer_engine(init_info)
             .await
             .map_err(|error| utility_status("init_weight_transfer_engine", error))?;
         Ok(Response::new(pb::InitWeightTransferEngineResponse {}))
+    }
+
+    async fn shutdown_weight_transfer_engine(
+        &self,
+        _request: Request<pb::ShutdownWeightTransferEngineRequest>,
+    ) -> Result<Response<pb::ShutdownWeightTransferEngineResponse>, Status> {
+        self.require_weight_transfer()?;
+        let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_weight_operation("shutdown");
+        self.client()
+            .shutdown_weight_transfer_engine()
+            .await
+            .map_err(|error| utility_status("shutdown_weight_transfer_engine", error))?;
+        Ok(Response::new(pb::ShutdownWeightTransferEngineResponse {}))
     }
 
     async fn start_weight_update(
@@ -446,6 +484,7 @@ impl pb::control_server::Control for ControlServiceImpl {
     ) -> Result<Response<pb::StartWeightUpdateResponse>, Status> {
         self.require_weight_transfer()?;
         let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_weight_operation("start");
         self.client()
             .start_weight_update()
             .await
@@ -464,6 +503,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             ));
         }
         let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_weight_operation("start_draft");
         self.client()
             .start_draft_weight_update()
             .await
@@ -478,6 +518,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         self.require_weight_transfer()?;
         let update_info = json_object(&request.into_inner().update_info_json, "update_info_json")?;
         let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_weight_operation("update");
         self.client()
             .update_weights(update_info)
             .await
@@ -492,6 +533,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         self.require_weight_transfer()?;
         let version = request.into_inner().weight_version.map(weight_version).transpose()?;
         let _guard = self.rl_lock.lock().await;
+        let _recorder = METRICS.api_server.record_weight_operation("finish");
         self.client()
             .finish_weight_update()
             .await
@@ -543,6 +585,31 @@ impl pb::control_server::Control for ControlServiceImpl {
             .await
             .map_err(|error| utility_status("reset_prefix_cache", error))?;
         Ok(Response::new(pb::ResetPrefixCacheResponse { success }))
+    }
+
+    async fn reset_mm_cache(
+        &self,
+        _request: Request<pb::ResetMmCacheRequest>,
+    ) -> Result<Response<pb::ResetMmCacheResponse>, Status> {
+        if let Some(cache) = self.state.chat.mm_processor_cache() {
+            cache.clear();
+        }
+        self.client()
+            .reset_mm_cache()
+            .await
+            .map_err(|error| utility_status("reset_mm_cache", error))?;
+        Ok(Response::new(pb::ResetMmCacheResponse {}))
+    }
+
+    async fn reset_encoder_cache(
+        &self,
+        _request: Request<pb::ResetEncoderCacheRequest>,
+    ) -> Result<Response<pb::ResetEncoderCacheResponse>, Status> {
+        self.client()
+            .reset_encoder_cache()
+            .await
+            .map_err(|error| utility_status("reset_encoder_cache", error))?;
+        Ok(Response::new(pb::ResetEncoderCacheResponse {}))
     }
 
     async fn start_profile(

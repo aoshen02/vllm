@@ -29,9 +29,11 @@ service Control {
   rpc ResumeGeneration (ResumeGenerationRequest) returns (ResumeGenerationResponse) {}
   rpc IsPaused (IsPausedRequest) returns (IsPausedResponse) {}
   rpc Sleep (SleepRequest) returns (SleepResponse) {}
+  rpc ReleaseKvCacheMemory (ReleaseKvCacheMemoryRequest) returns (ReleaseKvCacheMemoryResponse) {}
   rpc WakeUp (WakeUpRequest) returns (WakeUpResponse) {}
   rpc IsSleeping (IsSleepingRequest) returns (IsSleepingResponse) {}
   rpc InitWeightTransferEngine (InitWeightTransferEngineRequest) returns (InitWeightTransferEngineResponse) {}
+  rpc ShutdownWeightTransferEngine (ShutdownWeightTransferEngineRequest) returns (ShutdownWeightTransferEngineResponse) {}
   rpc StartWeightUpdate (StartWeightUpdateRequest) returns (StartWeightUpdateResponse) {}
   rpc StartDraftWeightUpdate (StartDraftWeightUpdateRequest) returns (StartDraftWeightUpdateResponse) {}
   rpc UpdateWeights (UpdateWeightsRequest) returns (UpdateWeightsResponse) {}
@@ -40,6 +42,8 @@ service Control {
   rpc GetWeightVersion (GetWeightVersionRequest) returns (GetWeightVersionResponse) {}
 
   rpc ResetPrefixCache (ResetPrefixCacheRequest) returns (ResetPrefixCacheResponse) {}
+  rpc ResetMmCache (ResetMmCacheRequest) returns (ResetMmCacheResponse) {}
+  rpc ResetEncoderCache (ResetEncoderCacheRequest) returns (ResetEncoderCacheResponse) {}
 
   // Engine profiling. Returns FAILED_PRECONDITION unless the server was started
   // with a profiler configured.
@@ -127,6 +131,8 @@ message LoraAdapter {
 message LoadLoraRequest {
   string lora_name = 1;
   string source_path = 2;
+  // Reload an already-loaded adapter in place without unloading it first.
+  bool load_inplace = 3;
 }
 message LoadLoraResponse { LoraAdapter adapter = 1; }
 message UnloadLoraRequest { string lora_name = 1; }
@@ -164,8 +170,16 @@ message SleepRequest {
 }
 message SleepResponse {}
 
+message ReleaseKvCacheMemoryRequest {
+  optional bool reset_connector = 1;
+}
+message ReleaseKvCacheMemoryResponse {}
+
 message WakeUpRequest { repeated string tags = 1; }
-message WakeUpResponse {}
+message WakeUpResponse {
+  // True when all resources are awake; false when only a subset of tags woke.
+  bool fully_awake = 1;
+}
 
 message IsSleepingRequest {}
 message IsSleepingResponse { bool sleeping = 1; }
@@ -174,6 +188,9 @@ message IsSleepingResponse { bool sleeping = 1; }
 // configured NCCL, IPC, or sparse-NCCL transport rather than crossing gRPC.
 message InitWeightTransferEngineRequest { bytes init_info_json = 1; }
 message InitWeightTransferEngineResponse {}
+
+message ShutdownWeightTransferEngineRequest {}
+message ShutdownWeightTransferEngineResponse {}
 
 message StartWeightUpdateRequest {}
 message StartWeightUpdateResponse {}
@@ -209,6 +226,12 @@ message ResetPrefixCacheRequest {
 }
 // `success` is true only when every engine reset its cache.
 message ResetPrefixCacheResponse { bool success = 1; }
+
+message ResetMmCacheRequest {}
+message ResetMmCacheResponse {}
+
+message ResetEncoderCacheRequest {}
+message ResetEncoderCacheResponse {}
 
 message StartProfileRequest {
   // Trace file name prefix: 1-128 ASCII letters, digits, '.', '_' or '-',
