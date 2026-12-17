@@ -622,6 +622,11 @@ impl EngineCoreClient {
         (self.engines.iter()).all(|engine| engine.ready_response.supports_prompt_logprobs)
     }
 
+    /// Whether every connected engine has `--enable-trace-replay` enabled.
+    pub fn enable_trace_replay(&self) -> bool {
+        (self.engines.iter()).all(|engine| engine.ready_response.enable_trace_replay)
+    }
+
     /// The tightest engine-reported limit on the encoder cache tokens a
     /// request's multimodal items may need together, if any engine has one.
     pub fn max_mm_embeds_per_request(&self) -> Option<u64> {

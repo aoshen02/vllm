@@ -29,6 +29,16 @@ pub enum Error {
          (for example, it runs with --kv-sharing-fast-prefill)"
     )]
     PromptLogprobsUnsupported { parameter: &'static str },
+    /// The request sets `trace_decode_token_ids`, which requires
+    /// `--enable-trace-replay` on the engine.
+    #[error(
+        "trace_decode_token_ids is set but trace replay is not enabled. Start the engine with \
+         --enable-trace-replay to use it."
+    )]
+    TraceReplayDisabled,
+    /// `trace_decode_token_ids` requires `n=1`.
+    #[error("trace_decode_token_ids requires n=1.")]
+    TraceReplayMultipleSamples,
     /// Without chunked prefill, the request's multimodal items are all encoded
     /// in one step, and need more encoder cache than the engine has.
     #[error(

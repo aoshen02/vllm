@@ -103,14 +103,7 @@ pub(crate) fn reject_stop_strings_with_aux_objects(
 
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
-fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> {
-    if request.sampling_params.trace_decode_token_ids.is_some() {
-        bail_invalid_request!(
-            param = "trace_decode_token_ids",
-            "trace_decode_token_ids is not supported."
-        );
-    }
-
+fn reject_unsupported_fields(_request: &GenerateRequest) -> Result<(), ApiError> {
     Ok(())
 }
 
@@ -179,16 +172,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_request_rejects_trace_decode_token_ids() {
-        for (trace_decode_token_ids, accepted) in [(json!(null), true), (json!([7, 8]), false)] {
+    fn validate_request_accepts_trace_decode_token_ids() {
+        for trace_decode_token_ids in [json!(null), json!([7, 8])] {
             let request: GenerateRequest = serde_json::from_value(json!({
                 "token_ids": [11, 22],
                 "sampling_params": {"trace_decode_token_ids": trace_decode_token_ids},
             }))
             .expect("parse request");
-            assert_eq!(
+            assert!(
                 validate_request(&request).is_ok(),
-                accepted,
                 "{trace_decode_token_ids}"
             );
         }

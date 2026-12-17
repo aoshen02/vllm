@@ -20297,4 +20297,134 @@ mod beam_search {
         assert_eq!(body["choices"].as_array().unwrap().len(), 1);
         engine_task.abort_and_join().await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn generate_trace_decode_token_ids_enforces_engine_flag_n_and_forwards_normalized_trace()
+    {
+        async fn make_app(
+            ready: vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse,
+            expect_request: bool,
+        ) -> (axum::Router, MockEngineTask) {
+            let ipc = IpcNamespace::new().expect("create ipc namespace");
+            let handshake_address = ipc.handshake_endpoint();
+            let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+                handshake_address.clone(),
+                b"engine-trace-replay".to_vec(),
+                ready,
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        if !expect_request {
+                            return;
+                        }
+                        let frame = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&frame);
+                        let sp = request.sampling_params.expect("sampling params");
+                        assert_eq!(sp.trace_decode_token_ids, Some(vec![33, 44]));
+                        assert_eq!(sp.max_tokens, 2);
+                        assert_eq!(sp.min_tokens, 0);
+                        assert_eq!(sp.eos_token_id, None);
+                        assert!(sp.stop_token_ids.is_empty());
+                        assert!(sp.all_stop_token_ids.is_empty());
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![request_output(
+                                    &request.request_id,
+                                    vec![33, 44],
+                                    Some(EngineCoreFinishReason::Length),
+                                )],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    })
+                },
+            ));
+            let client = EngineCoreClient::connect(
+                EngineCoreClientConfig::new_single(handshake_address)
+                    .with_model_name("test-model")
+                    .with_local_input_output_addresses(
+                        Some(ipc.input_endpoint()),
+                        Some(ipc.output_endpoint()),
+                    ),
+            )
+            .await
+            .expect("connect client");
+            let chat = ChatLlm::from_shared_backend(
+                EngineCoreLlm::new(client),
+                Arc::new(FakeChatBackend::new()),
+            );
+            let app = build_router_with_gates(
+                Arc::new(AppState::new(
+                    vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                    chat,
+                )),
+                RouteGates {
+                    scale_out: true,
+                    ..RouteGates::default()
+                },
+            );
+            (app, engine_task)
+        }
+
+        // 1. Engine without `--enable-trace-replay` rejects trace_decode_token_ids.
+        let (mut app, engine_task) = make_app(default_ready_response(), false).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "token_ids": [11, 22],
+                "sampling_params": {
+                    "trace_decode_token_ids": [33, 44],
+                    "max_tokens": 5
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "trace_decode_token_ids");
+        engine_task.abort_and_join().await;
+
+        // 2. Engine with `--enable-trace-replay` rejects n > 1 and forwards normalized trace for n = 1.
+        let mut ready = default_ready_response();
+        ready.enable_trace_replay = true;
+        ready.max_model_len = 16;
+        let (mut app, engine_task) = make_app(ready, true).await;
+
+        let (status, body) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "token_ids": [11, 22],
+                "sampling_params": {
+                    "n": 2,
+                    "trace_decode_token_ids": [33, 44]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "trace_decode_token_ids");
+
+        let (status, body) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "token_ids": [11, 22],
+                "sampling_params": {
+                    "trace_decode_token_ids": [33, 44],
+                    "max_tokens": 8,
+                    "min_tokens": 1,
+                    "stop": ["!"],
+                    "stop_token_ids": [33]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["choices"][0]["token_ids"], json!([33, 44]));
+        engine_task.await.expect("mock engine task");
+    }
 }

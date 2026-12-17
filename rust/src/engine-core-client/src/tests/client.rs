@@ -4143,6 +4143,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             extra_args: None,
             routed_experts_prompt_start: 0,
             stream_interval: None,
+            trace_decode_token_ids: None,
         },
     );
 

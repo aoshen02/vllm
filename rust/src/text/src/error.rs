@@ -73,6 +73,8 @@ pub enum Error {
     TruncateUnsupportedWithMultimodal,
     #[error("invalid repetition detection params: {message}")]
     InvalidRepetitionDetection { message: String },
+    #[error("{message}")]
+    InvalidTraceReplay { message: &'static str },
     #[error("`{param}` is not supported with beam search.")]
     UnsupportedWithBeamSearch { param: &'static str },
     #[error("a beam search step returned no logprobs")]
@@ -150,6 +152,7 @@ impl Error {
             Self::InvalidRepetitionDetection { .. } => {
                 ErrorKind::invalid_param("repetition_detection")
             }
+            Self::InvalidTraceReplay { .. } => ErrorKind::invalid_param("trace_decode_token_ids"),
             Self::UnsupportedWithBeamSearch { param } => ErrorKind::invalid_param(param),
             Self::TokenizerUnavailable
             | Self::MinTokensExceedsMaxTokens { .. }
@@ -163,6 +166,9 @@ impl Error {
                 LlmError::EmptyPromptTokenIds { .. } => ErrorKind::invalid_param("prompt"),
                 LlmError::PromptLogprobsUnsupported { parameter } => {
                     ErrorKind::invalid_param(parameter)
+                }
+                LlmError::TraceReplayDisabled | LlmError::TraceReplayMultipleSamples => {
+                    ErrorKind::invalid_param("trace_decode_token_ids")
                 }
                 LlmError::Unsupported { field } => ErrorKind::invalid_param(field),
                 LlmError::MmEmbedsExceedEncoderCache { .. }

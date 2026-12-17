@@ -2298,6 +2298,7 @@ class EngineCoreProc(EngineCore):
             ),
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
+            enable_trace_replay=self.vllm_config.model_config.enable_trace_replay,
         )
 
     def process_input_sockets(

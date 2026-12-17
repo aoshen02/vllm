@@ -407,6 +407,7 @@ pub fn validate_beam_search_request(
         structured_outputs,
         routed_experts_prompt_start,
         vllm_xargs,
+        trace_decode_token_ids,
     } = sampling_params;
 
     let unsupported = [
@@ -462,6 +463,7 @@ pub fn validate_beam_search_request(
         ),
         ("logprob_token_ids", logprob_token_ids.is_some()),
         ("structured_outputs", structured_outputs.is_some()),
+        ("trace_decode_token_ids", trace_decode_token_ids.is_some()),
         (
             "routed_experts_prompt_start",
             routed_experts_prompt_start.is_some(),

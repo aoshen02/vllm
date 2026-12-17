@@ -192,6 +192,14 @@ pub(crate) fn validate_vocab_range(
         )?;
     }
 
+    if let Some(token_ids) = params.trace_decode_token_ids.as_deref() {
+        validate_param(
+            "trace_decode_token_ids",
+            token_ids.iter().copied(),
+            limits.model_vocab_size,
+        )?;
+    }
+
     if let Some(bad_words_token_ids) = params.bad_words_token_ids.as_deref() {
         let (raw, tokenized) = bad_words_token_ids.split_at(raw_bad_words_count);
         if raw.iter().any(Vec::is_empty) {
