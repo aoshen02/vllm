@@ -1611,3 +1611,102 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
           }
         ]"#]].assert_eq(&pretty(&json!(responses)));
 }
+
+/// `GrpcLlm` preserves both `weight_versions` spans and `sampling_mask` rows
+/// reported by the remote gRPC worker across multi-chunk generation, matching
+/// a local `EngineCoreLlm`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_preserves_weight_versions_and_sampling_mask() {
+    use vllm_engine_core_client::protocol::output::{
+        EngineCoreFinishReason, EngineCoreOutput, RequestBatchOutputs,
+    };
+    use vllm_engine_core_client::protocol::sampling_mask::{MaybeWireSamplingMask, SamplingMask};
+    use vllm_llm::WeightVersionSpan;
+
+    let script: Script = |_, push, request_id| {
+        boxed_test_future(async move {
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    weight_version: Some("v1".into()),
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request_id.clone(),
+                        new_token_ids: vec![10],
+                        new_sampling_mask: Some(MaybeWireSamplingMask::Direct(SamplingMask {
+                            rows: vec![vec![10, 20]],
+                        })),
+                        ..EngineCoreOutput::default()
+                    }],
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    weight_version: Some("v1".into()),
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request_id.clone(),
+                        new_token_ids: vec![11],
+                        new_sampling_mask: Some(MaybeWireSamplingMask::Direct(SamplingMask {
+                            rows: vec![vec![11, 21]],
+                        })),
+                        ..EngineCoreOutput::default()
+                    }],
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    weight_version: Some("v2".into()),
+                    outputs: vec![EngineCoreOutput {
+                        request_id,
+                        new_token_ids: vec![12],
+                        finish_reason: Some(EngineCoreFinishReason::Length),
+                        new_sampling_mask: Some(MaybeWireSamplingMask::Direct(SamplingMask {
+                            rows: vec![vec![12, 22]],
+                        })),
+                        ..EngineCoreOutput::default()
+                    }],
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+        })
+    };
+
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let mut text_request = TextRequest::for_test();
+    text_request.prompt = Prompt::TokenIds(vec![1, 2]);
+    let request = processor.prepare(text_request).expect("prepare request").generate_request;
+    let collected = assert_llm_parity(FakeTextBackend::default(), request, || script).await;
+
+    assert_eq!(collected.token_ids, vec![10, 11, 12]);
+    assert_eq!(
+        collected.weight_versions,
+        Some(vec![
+            WeightVersionSpan {
+                version: "v1".into(),
+                start: 0,
+                end: 2,
+            },
+            WeightVersionSpan {
+                version: "v2".into(),
+                start: 2,
+                end: 3,
+            },
+        ])
+    );
+    assert_eq!(
+        collected.sampling_mask,
+        Some(SamplingMask {
+            rows: vec![vec![10, 20], vec![11, 21], vec![12, 22]],
+        })
+    );
+}

@@ -24,6 +24,7 @@ use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, Llm, LlmInfo, NotReady, PromptCacheUsage, Result, WeightVersions,
@@ -303,10 +304,20 @@ async fn generate_outputs_from_proto(
                 )));
             }
         }
+        let weight_versions = match terminal {
+            Some(info) => {
+                weight_versions_from_proto(info.weight_versions.as_ref(), output_tokens as usize)?
+            }
+            // The worker only reports weight-version spans on the terminal frame.
+            None => WeightVersions::default(),
+        };
+        let sampling_mask = (!out.sampling_mask.is_empty()).then(|| SamplingMask {
+            rows: out.sampling_mask.into_iter().map(|row| row.ids).collect(),
+        });
         y.yield_ok(GenerateOutput {
             request_id: request_id.clone(),
             prompt_info: prompt.take(),
-            weight_versions: WeightVersions::new(None, out.token_ids.len()),
+            weight_versions,
             token_ids: out.token_ids,
             logprobs,
             finish_reason,
@@ -326,7 +337,7 @@ async fn generate_outputs_from_proto(
                 "ec_transfer_params_json",
                 terminal.and_then(|f| f.ec_transfer_params_json.as_deref()),
             )?,
-            sampling_mask: None,
+            sampling_mask,
             spec_decode_metrics: None,
             routed_experts: Default::default(),
             aux_objects: None,
@@ -338,6 +349,38 @@ async fn generate_outputs_from_proto(
         }
     }
     Err(remote_error("generation ended without finish info"))
+}
+
+fn weight_versions_from_proto(
+    spans: Option<&pb::WeightVersionSpans>,
+    num_output_tokens: usize,
+) -> Result<WeightVersions> {
+    let Some(spans) = spans else {
+        return Ok(WeightVersions::new(None, num_output_tokens));
+    };
+    let mut versions = WeightVersions::default();
+    let mut pos = 0usize;
+    for span in &spans.spans {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if start < pos || end < start || end > num_output_tokens {
+            return Err(remote_error(format!(
+                "invalid weight_versions span [{start}, {end}) for {num_output_tokens} output tokens"
+            )));
+        }
+        if start > pos {
+            versions.append(WeightVersions::new(None, start - pos));
+        }
+        versions.append(WeightVersions::new(
+            Some(Arc::from(span.version.as_str())),
+            end - start,
+        ));
+        pos = end;
+    }
+    if pos < num_output_tokens {
+        versions.append(WeightVersions::new(None, num_output_tokens - pos));
+    }
+    Ok(versions)
 }
 
 fn transfer_params_from_json(field: &str, json: Option<&str>) -> Result<Option<Box<Value>>> {
