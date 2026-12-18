@@ -124,6 +124,8 @@ class RoutedExpertsBuffer:
         pending_blocks: Sequence[tuple[int, np.ndarray]],
     ) -> np.ndarray:
         """Copy rows from unkeyed full blocks and the incomplete tail."""
+        if token_start == token_end:
+            return np.empty((0, *self.shape_per_token), dtype=self.dtype)
         blocks = list(pending_blocks)
         tail = self._requests.get(request_id)
         if tail is not None:

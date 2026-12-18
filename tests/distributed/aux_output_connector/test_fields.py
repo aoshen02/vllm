@@ -580,3 +580,183 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     assert torch.equal(got, fp16)
     verify_aux_rows(tids, np.arange(8), got_tids, got_pos)
     writer.close()
+
+
+def test_snapshot_field_tensor_and_topk_reject_out_of_bounds_rows():
+    from vllm.distributed.aux_output_connector.fields import snapshot_field_tensor
+
+    hs = torch.randn((4, 8), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="requested 5 rows"):
+        snapshot_field_tensor(HIDDEN_STATES, hs, 5)
+    with pytest.raises(ValueError, match="requested -1 rows"):
+        snapshot_field_tensor(HIDDEN_STATES, hs, -1)
+
+    model, _, _ = _make_lm_model(hidden_dim=8, vocab_size=16)
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            enable_return_routed_experts=False,
+            return_topk_logprobs=4,
+            object_key_prefix="run",
+        )
+    )
+    cap = AuxFieldCapturer(model, cfg)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="requested 5 rows"):
+        cap.snapshot(5, FieldCaptureContext(hidden_states=hs))
+
+
+def test_resolve_topk_head_rejects_opaque_head_nonpositive_scale_and_unwraps_vlm():
+    from vllm.distributed.aux_output_connector.fields import _resolve_topk_head
+
+    _, lp, lm_head = _make_lm_model(hidden_dim=8, vocab_size=32)
+
+    # Rejects opaque_head even if logits_processor & lm_head are present.
+    opaque_model = SimpleNamespace(
+        logits_processor=lp, lm_head=lm_head, opaque_head=object()
+    )
+    with pytest.raises(ValueError, match="opaque LM head"):
+        _resolve_topk_head(opaque_model, 4)  # type: ignore[arg-type]
+
+    # Rejects non-positive / non-finite scale at bind time.
+    for bad_scale in (0.0, -1.0, float("nan"), float("inf")):
+        bad_scale_lp = _FakeLogitsProcessor(org_vocab_size=32)
+        bad_scale_lp.scale = bad_scale  # type: ignore[attr-defined]
+        with pytest.raises(ValueError, match="positive finite logits_processor.scale"):
+            _resolve_topk_head(
+                SimpleNamespace(logits_processor=bad_scale_lp, lm_head=lm_head),  # type: ignore[arg-type]
+                4,
+            )
+
+    # Unwraps VLM even when outer wrapper sets logits_processor=None and
+    # get_language_model() raises NotImplementedError.
+    inner = SimpleNamespace(logits_processor=lp, lm_head=lm_head)
+
+    class _VLMWrapper:
+        logits_processor = None
+        language_model = inner
+
+        def get_language_model(self):
+            raise NotImplementedError
+
+    got_lp, got_head = _resolve_topk_head(_VLMWrapper(), 4)  # type: ignore[arg-type]
+    assert got_lp is lp and got_head is lm_head
+
+
+def test_topk_tp_chunk_size_and_multi_step_rejection_with_all_fields(monkeypatch):
+    from vllm.distributed.aux_output_connector.fields import _bind_topk_logprobs
+    from vllm.v1.worker.gpu.sample.prompt_logprob import TOPK_MAX_ELEMENTS
+
+    # TP=8 with large k must cap chunk_size by TOPK_MAX_ELEMENTS // (k * tp_size).
+    k_big = 2048
+    tp_size = 8
+    model_tp, lp_tp, _ = _make_lm_model(
+        hidden_dim=4, vocab_size=4096 * tp_size, tp_size=tp_size
+    )
+    cfg_tp = _make_vllm_config(
+        AuxOutputConfig(
+            enable_return_routed_experts=False,
+            return_topk_logprobs=k_big,
+            object_key_prefix="run",
+        )
+    )
+    snap_fn = _bind_topk_logprobs(model_tp, cfg_tp)  # type: ignore[arg-type]
+    max_expected_chunk = max(1, TOPK_MAX_ELEMENTS // (k_big * tp_size))
+    snap_fn(
+        max_expected_chunk + 5,
+        FieldCaptureContext(hidden_states=torch.randn((max_expected_chunk + 5, 4))),
+    )
+    assert max(lp_tp.call_row_counts) <= max_expected_chunk
+
+    # Multi-step chunked prefill + speculative rejection with hidden_states + topk.
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+    store = DictObjectStore()
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.create_aux_object_store",
+        lambda _name, _cfg: store,
+    )
+    k = 4
+    model, _, _ = _make_lm_model(hidden_dim=8, vocab_size=32)
+    aux_cfg = AuxOutputConfig(
+        enable_return_routed_experts=False,
+        enable_return_hidden_states=True,
+        return_topk_logprobs=k,
+        object_key_prefix="multi",
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(aux_cfg),  # type: ignore[arg-type]
+        model=model,  # type: ignore[arg-type]
+    )
+    try:
+        worker.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+
+        # Step 1: prefill 6 tokens [0..6), keep all 6.
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                generation=0,
+                requests={},
+                block_hashes={},
+                finished_requests=(),
+                object_runs=["req-1"],
+                object_block_size=8,
+            )
+        )
+        tids_all = torch.arange(100, 110, dtype=torch.int32)
+        hs_all = torch.randn((10, 8), dtype=torch.bfloat16)
+        p1 = worker.prepare_output(
+            SimpleNamespace(
+                req_ids=["req-1"],
+                query_start_loc_np=np.array([0, 6], dtype=np.int32),
+                num_computed_tokens_np=np.array([0], dtype=np.int32),
+                input_ids=tids_all[:6],
+            ),  # type: ignore[arg-type]
+            FieldCaptureContext(hidden_states=hs_all[:6]),
+        )
+        assert p1 is not None
+        p1.enqueue_cpu_copy(
+            np.array([0], dtype=np.int32), np.array([0], dtype=np.int32)
+        )
+        worker.process_output(p1)
+
+        # Step 2: schedule 4 tokens [6..10), reject last 2 (keep [6..8)).
+        p2 = worker.prepare_output(
+            SimpleNamespace(
+                req_ids=["req-1"],
+                query_start_loc_np=np.array([0, 4], dtype=np.int32),
+                num_computed_tokens_np=np.array([6], dtype=np.int32),
+                input_ids=tids_all[6:10],
+            ),  # type: ignore[arg-type]
+            FieldCaptureContext(hidden_states=hs_all[6:10]),
+        )
+        assert p2 is not None
+        p2.enqueue_cpu_copy(
+            np.array([1], dtype=np.int32), np.array([2], dtype=np.int32)
+        )
+        worker.process_output(p2)
+
+        spans = [("multi/g/b0", 0, 8)]
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                generation=0,
+                requests={},
+                block_hashes={},
+                finished_requests=("req-1",),
+                object_writes={"req-1": spans},
+            )
+        )
+        assert worker._writer is not None
+        wait_for_writer(worker._writer)
+        got_hs, got_tids, got_pos = read_aux_tensors(store, spans, HIDDEN_STATES)
+        got_ids, _, _ = read_aux_tensors(store, spans, TOPK_TOKEN_IDS)
+        got_lps, _, _ = read_aux_tensors(store, spans, TOPK_LOGPROBS)
+        assert torch.equal(got_hs, hs_all[:8])
+        assert got_ids.shape == (8, k) and got_ids.dtype == torch.int32
+        assert got_lps.shape == (8, k) and got_lps.dtype == torch.float32
+        verify_aux_rows(tids_all[:8].numpy(), np.arange(8), got_tids, got_pos)
+    finally:
+        worker.close()

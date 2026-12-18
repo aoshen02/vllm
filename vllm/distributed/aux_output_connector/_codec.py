@@ -13,6 +13,12 @@ from typing import Any
 import numpy as np
 from safetensors.numpy import load, save
 
+_msgspec_json: Any
+try:
+    import msgspec.json as _msgspec_json
+except ImportError:
+    _msgspec_json = None
+
 
 class AuxObjectCorrupted(ValueError):
     """An object that does not parse or does not match its checksum."""
@@ -70,20 +76,28 @@ def _checksum(
 ) -> str:
     """Checksum of metadata (excluding checksum keys) and sorted field arrays."""
     rest = sorted((k, v) for k, v in metadata.items() if k not in _CHECKSUM_META_KEYS)
-    chunks: list[bytes | memoryview] = [json.dumps(rest).encode()]
-    for name in sorted(fields):
-        array = np.ascontiguousarray(fields[name])
-        chunks.append(f"{name}:{array.dtype.str}:{array.shape}".encode())
-        chunks.append(memoryview(array).cast("B").toreadonly())
+    meta_bytes = json.dumps(rest).encode()
     if algo == "xxh3_64":
-        assert _xxhash is not None
+        if _xxhash is None:
+            raise RuntimeError(
+                "verifying checksum_algo='xxh3_64' requires the 'xxhash' package"
+            )
         h = _xxhash.xxh3_64()
-        for c in chunks:
-            h.update(c)
+        h.update(meta_bytes)
+        for name in sorted(fields):
+            array = fields[name]
+            if not array.flags["C_CONTIGUOUS"]:
+                array = np.ascontiguousarray(array)
+            h.update(f"{name}:{array.dtype.str}:{array.shape}".encode())
+            h.update(memoryview(array).cast("B"))
         return h.hexdigest()
-    crc = 0
-    for c in chunks:
-        crc = zlib.crc32(c, crc)
+    crc = zlib.crc32(meta_bytes, 0)
+    for name in sorted(fields):
+        array = fields[name]
+        if not array.flags["C_CONTIGUOUS"]:
+            array = np.ascontiguousarray(array)
+        crc = zlib.crc32(f"{name}:{array.dtype.str}:{array.shape}".encode(), crc)
+        crc = zlib.crc32(memoryview(array).cast("B"), crc)
     return f"{crc:08x}"
 
 
@@ -137,7 +151,11 @@ def _prepare_safetensors(
         }
         offset += nbytes
         arrays.append(a)
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    header_bytes = (
+        _msgspec_json.encode(header)
+        if _msgspec_json is not None
+        else json.dumps(header, separators=(",", ":")).encode("utf-8")
+    )
     pad = (-len(header_bytes)) % 8
     if pad:
         header_bytes += b" " * pad
@@ -149,8 +167,9 @@ def _write_safetensors_into(
 ) -> None:
     """Write a planned Safetensors payload into a contiguous uint8 slice."""
     pos = 8 + len(header_bytes)
-    dst[:8] = np.frombuffer(len(header_bytes).to_bytes(8, "little"), dtype=np.uint8)
-    dst[8:pos] = np.frombuffer(header_bytes, dtype=np.uint8)
+    dst_mv = memoryview(dst).cast("B")
+    dst_mv[:8] = len(header_bytes).to_bytes(8, "little")
+    dst_mv[8:pos] = header_bytes
     for a in arrays:
         src = a.view(np.uint8).ravel()
         if src.size:
@@ -169,13 +188,25 @@ def _fast_safetensors_load(
     if header_size == 0 or data_start > len(data):
         raise ValueError("invalid safetensors header size")
     header_raw = data[8:data_start]
-    header = json.loads(
-        header_raw if isinstance(header_raw, (bytes, bytearray)) else bytes(header_raw)
-    )
+    if _msgspec_json is not None:
+        header = _msgspec_json.decode(header_raw)
+    else:
+        header = json.loads(
+            header_raw
+            if isinstance(header_raw, (bytes, bytearray))
+            else bytes(header_raw)
+        )
     if not isinstance(header, dict):
         raise ValueError("safetensors header must be a JSON object")
     raw_meta = header.get("__metadata__")
-    metadata: dict[str, str] = raw_meta if isinstance(raw_meta, dict) else {}
+    if raw_meta is not None and (
+        not isinstance(raw_meta, dict)
+        or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_meta.items()
+        )
+    ):
+        raise ValueError("safetensors __metadata__ must be a dict[str, str]")
+    metadata: dict[str, str] = raw_meta if raw_meta is not None else {}
     payload_len = len(data) - data_start
     fields: dict[str, np.ndarray] = {}
     max_end = 0
@@ -187,11 +218,19 @@ def _fast_safetensors_load(
         np_dtype = _SAFETENSORS_TO_NP_DTYPE.get(info.get("dtype", ""))
         if np_dtype is None:
             return load(data if isinstance(data, bytes) else bytes(data)), metadata
-        shape = tuple(int(d) for d in info["shape"])
-        if any(dim < 0 for dim in shape):
-            raise ValueError(f"negative dimension in shape for {name!r}")
+        raw_shape = info.get("shape")
+        if not isinstance(raw_shape, list) or any(
+            not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_shape
+        ):
+            raise ValueError(f"invalid shape in header for {name!r}")
+        shape = tuple(raw_shape)
         start, end = info["data_offsets"]
-        if not (isinstance(start, int) and isinstance(end, int)):
+        if (
+            not isinstance(start, int)
+            or not isinstance(end, int)
+            or isinstance(start, bool)
+            or isinstance(end, bool)
+        ):
             raise ValueError(f"invalid data_offsets for {name!r}")
         count = math.prod(shape)
         if (
@@ -229,22 +268,6 @@ def _load(key: str, data: bytes) -> tuple[dict[str, np.ndarray], dict[str, str]]
     return fields, metadata
 
 
-def _serialize_object_to_slice(
-    fields: dict[str, np.ndarray],
-    metadata: dict[str, str],
-    dst_u8: np.ndarray,
-    *,
-    checksum_algo: str = "auto",
-) -> int | None:
-    """Serialize one object directly into a pre-registered MR slab slice."""
-    plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
-    if isinstance(plan, bytes) or plan[1] > dst_u8.size:
-        return None
-    header_bytes, total_size, arrays = plan
-    _write_safetensors_into(dst_u8[:total_size], header_bytes, arrays)
-    return total_size
-
-
 def _serialize_object(
     fields: dict[str, np.ndarray],
     metadata: dict[str, str],
@@ -255,7 +278,12 @@ def _serialize_object(
     plan = _prepare_safetensors(fields, metadata, checksum_algo=checksum_algo)
     if isinstance(plan, bytes):
         return plan
-    header_bytes, total_size, arrays = plan
-    buf = np.empty(total_size, dtype=np.uint8)
-    _write_safetensors_into(buf, header_bytes, arrays)
-    return buf.tobytes()
+    header_bytes, _total_size, arrays = plan
+    parts: list[bytes | memoryview] = [
+        len(header_bytes).to_bytes(8, "little"),
+        header_bytes,
+    ]
+    for a in arrays:
+        if a.nbytes:
+            parts.append(memoryview(a).cast("B"))
+    return b"".join(parts)

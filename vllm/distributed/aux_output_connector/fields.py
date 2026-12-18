@@ -11,6 +11,7 @@ TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -62,6 +63,11 @@ def snapshot_field_tensor(
     int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
     restoration by `read_aux_tensors(_batch)`.
     """
+    if num_rows < 0 or num_rows > tensor.shape[0]:
+        raise ValueError(
+            f"aux field {field!r} requested {num_rows} rows, "
+            f"but tensor only has {tensor.shape[0]} rows."
+        )
     rows = tensor[:num_rows]
     dtype_name = str(rows.dtype).removeprefix("torch.")
     if rows.dtype == torch.bfloat16:
@@ -84,11 +90,18 @@ def _snapshot_hidden_states(
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     """Locate and validate `(logits_processor, lm_head)` for vocab-parallel top-k."""
     target: Any = model
-    if not hasattr(target, "logits_processor"):
-        target = (
-            target.get_language_model()
-            if hasattr(target, "get_language_model")
-            else getattr(target, "language_model", target)
+    if getattr(target, "logits_processor", None) is None:
+        get_lm = getattr(target, "get_language_model", None)
+        if callable(get_lm):
+            try:
+                target = get_lm()
+            except NotImplementedError:
+                target = getattr(target, "language_model", target)
+        else:
+            target = getattr(target, "language_model", target)
+    if getattr(target, "opaque_head", None) is not None:
+        raise ValueError(
+            "return_topk_logprobs does not support models with an opaque LM head."
         )
     logits_processor = getattr(target, "logits_processor", None)
     lm_head = getattr(target, "lm_head", None)
@@ -104,6 +117,14 @@ def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     if getattr(logits_processor, "logits_as_input", False):
         raise ValueError(
             "return_topk_logprobs does not support logits_as_input models."
+        )
+    scale = getattr(logits_processor, "scale", 1.0)
+    if isinstance(scale, bool) or (
+        isinstance(scale, (int, float)) and (not math.isfinite(scale) or scale <= 0)
+    ):
+        raise ValueError(
+            "return_topk_logprobs requires positive finite logits_processor.scale, "
+            f"got {scale}."
         )
     for limit, label in (
         (getattr(logits_processor, "org_vocab_size", None), "vocab_size"),
@@ -165,7 +186,7 @@ def _bind_topk_logprobs(
     logits_processor, lm_head = _resolve_topk_head(model, k)
     tp_size = max(1, int(getattr(lm_head, "tp_size", 1)))
     chunk_size = max(
-        1, min(PROMPT_LOGPROBS_CHUNK_SIZE * tp_size, TOPK_MAX_ELEMENTS // k)
+        1, min(PROMPT_LOGPROBS_CHUNK_SIZE * tp_size, TOPK_MAX_ELEMENTS // (k * tp_size))
     )
 
     def _snapshot(
@@ -173,6 +194,11 @@ def _bind_topk_logprobs(
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         if ctx.hidden_states is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
+        if num_rows < 0 or num_rows > ctx.hidden_states.shape[0]:
+            raise ValueError(
+                f"aux field {TOPK_LOGPROBS!r} requested {num_rows} rows, "
+                f"but hidden_states only has {ctx.hidden_states.shape[0]} rows."
+            )
         return (
             _compute_topk_logprobs(
                 logits_processor, lm_head, ctx.hidden_states[:num_rows], k, chunk_size

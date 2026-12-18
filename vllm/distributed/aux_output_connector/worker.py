@@ -16,6 +16,10 @@ import numpy as np
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.aux_output_connector._mooncake import (
+    _MR_MIN_SLAB_BYTES,
+    _MRSlab,
+)
 from vllm.distributed.aux_output_connector.connector import (
     AuxObject,
     AuxOutputConnectorMetadata,
@@ -59,39 +63,121 @@ _DEFAULT_ARRAY_POOL_MAX_BYTES = max(
 )
 
 
+_PINNED_SLAB_INIT_MAX_ROWS = 4096
+
+
 class _HostArrayPool:
     """Bounded pool of pre-faulted NumPy host arrays to avoid repeated 4 KiB
-    page faults on per-block auxiliary-output copies."""
+    page faults on per-block auxiliary-output copies.
+
+    When attached to an MR-capable object store (`attach_mr_store`), allocates
+    arrays out of page-aligned, hugepage-backed RDMA-registered arenas so
+    `AuxObjectWriter` can scatter-gather payloads directly over RDMA without
+    copying payload bytes on the CPU.
+    """
 
     def __init__(self, max_bytes: int = _DEFAULT_ARRAY_POOL_MAX_BYTES) -> None:
         self._max_bytes = max_bytes
         self._lock = Lock()
         self._free: dict[tuple[tuple[int, ...], np.dtype[Any]], deque[np.ndarray]] = {}
         self._cached_bytes = 0
+        self._mr_store: Any = None
+        self._arena_enabled = False
+        self._arenas: list[_MRSlab] = []
+        self._arena_cursor = 0
+        self._arena_total_bytes = 0
+        self._arena_owned_ptrs: set[int] = set()
+
+    def attach_mr_store(self, store: Any) -> None:
+        """Attach an MR-capable store for zero-copy arena allocations."""
+        with self._lock:
+            self._mr_store = store
+            self._arena_enabled = store is not None
+
+    def _alloc_from_arena_locked(
+        self, shape: tuple[int, ...], dt: np.dtype[Any]
+    ) -> np.ndarray | None:
+        nbytes = int(np.prod(shape)) * dt.itemsize if shape else dt.itemsize
+        if nbytes <= 0 or self._max_bytes <= 0 or not self._arena_enabled:
+            return None
+        aligned_nbytes = (nbytes + 63) & ~63
+        if (
+            not self._arenas
+            or self._arena_cursor + aligned_nbytes > self._arenas[-1].nbytes
+        ):
+            remaining = self._max_bytes - self._arena_total_bytes
+            if remaining < aligned_nbytes:
+                return None
+            chunk_bytes = min(remaining, max(_MR_MIN_SLAB_BYTES, aligned_nbytes))
+            slab: _MRSlab | None = None
+            try:
+                slab = _MRSlab(chunk_bytes, floor_bytes=0)
+                if not self._mr_store.register_user_buffer(slab.ptr, slab.nbytes):
+                    slab.close()
+                    self._arena_enabled = False
+                    return None
+            except Exception:
+                if slab is not None:
+                    slab.close()
+                self._arena_enabled = False
+                return None
+            self._arenas.append(slab)
+            self._arena_cursor = 0
+            self._arena_total_bytes += slab.nbytes
+        slab = self._arenas[-1]
+        assert slab.arr is not None
+        start = self._arena_cursor
+        self._arena_cursor = start + aligned_nbytes
+        arr = slab.arr[start : start + nbytes].view(dt).reshape(shape)
+        self._arena_owned_ptrs.add(arr.ctypes.data)
+        return arr
 
     def acquire(self, shape: tuple[int, ...], dtype: np.dtype[Any]) -> np.ndarray:
         dt = np.dtype(dtype)
         with self._lock:
             if bucket := self._free.get((shape, dt)):
                 arr = bucket.pop()
-                self._cached_bytes -= arr.nbytes
+                if arr.ctypes.data not in self._arena_owned_ptrs:
+                    self._cached_bytes -= arr.nbytes
                 return arr
+            if self._arena_enabled:
+                arena_arr = self._alloc_from_arena_locked(shape, dt)
+                if arena_arr is not None:
+                    return arena_arr
         return np.empty(shape, dtype=dt)
 
     def release(self, arrays: Iterable[np.ndarray]) -> None:
         with self._lock:
             for arr in arrays:
-                if arr.base is not None or not arr.flags["C_CONTIGUOUS"]:
+                if not arr.flags["C_CONTIGUOUS"]:
                     continue
-                if self._cached_bytes + arr.nbytes > self._max_bytes:
+                is_arena = arr.ctypes.data in self._arena_owned_ptrs
+                if arr.base is not None and not is_arena:
+                    continue
+                if (
+                    not is_arena
+                    and self._arena_total_bytes + self._cached_bytes + arr.nbytes
+                    > self._max_bytes
+                ):
                     continue
                 self._free.setdefault((arr.shape, arr.dtype), deque()).append(arr)
-                self._cached_bytes += arr.nbytes
+                if not is_arena:
+                    self._cached_bytes += arr.nbytes
 
     def clear(self) -> None:
         with self._lock:
             self._free.clear()
             self._cached_bytes = 0
+            self._arena_owned_ptrs.clear()
+            arenas, self._arenas = self._arenas, []
+            self._arena_cursor = 0
+            self._arena_total_bytes = 0
+            store, self._mr_store = self._mr_store, None
+            self._arena_enabled = False
+        for slab in arenas:
+            if store is not None:
+                store.unregister_user_buffer(slab.ptr)
+            slab.close()
 
 
 @dataclass(slots=True)
@@ -107,6 +193,8 @@ class _ObjectRun:
     blocks: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
     writes: list[AuxObject] = field(default_factory=list)
     extra_metadata: dict[str, str] = field(default_factory=dict)
+    sent_blocks: set[int] = field(default_factory=set)
+    finished: bool = False
 
     def add(
         self,
@@ -127,6 +215,9 @@ class _ObjectRun:
             for block in range(token_start // size, cdiv(self.end, size)):
                 if (buffer := self.blocks.get(block)) is not None:
                     self.blocks[block] = {k: v.copy() for k, v in buffer.items()}
+                    if block not in self.sent_blocks and self.array_pool is not None:
+                        self.array_pool.release(buffer.values())
+                    self.sent_blocks.discard(block)
         position = token_start
         self.end = end = token_start + num_rows
         pool = self.array_pool
@@ -182,21 +273,46 @@ class _ObjectRun:
             )
             for key, start, end in ready
         ]
-        keep = min(
-            (start for _, start, _ in self.writes),
-            default=max(start for _, start, _ in ready),
-        )
-        for block in [block for block in self.blocks if block < keep // size]:
+        if self.finished and not self.writes:
+            evict_keys = list(self.blocks)
+        else:
+            keep = min(
+                (start for _, start, _ in self.writes),
+                default=max(start for _, start, _ in ready),
+            )
+            evict_keys = [block for block in self.blocks if block < keep // size]
+        for block in evict_keys:
             evicted = self.blocks.pop(block)
+            self.sent_blocks.discard(block)
             if recyclable is not None and self.array_pool is not None:
                 recyclable.extend(evicted.values())
         return objects
+
+    def drain_blocks(self) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """Split any remaining blocks of a retiring run into `(unsent, sent)`.
+
+        `unsent` blocks were never handed to the writer and can be returned to
+        the pool immediately; `sent` blocks must be released via a FIFO writer
+        callback after all earlier async RDMA sends complete.
+        """
+        immediate: list[np.ndarray] = []
+        deferred: list[np.ndarray] = []
+        if self.array_pool is not None:
+            for block_idx, blk in self.blocks.items():
+                if block_idx in self.sent_blocks:
+                    deferred.extend(blk.values())
+                else:
+                    immediate.extend(blk.values())
+        self.blocks.clear()
+        self.sent_blocks.clear()
+        return immediate, deferred
 
     def _fields(self, start: int, end: int) -> dict[str, np.ndarray]:
         size = self.block_size
         first, offset = divmod(start, size)
         if offset + end - start <= size:
             block = self.blocks[first]
+            self.sent_blocks.add(first)
             return {
                 name: rows[offset : offset + end - start]
                 for name, rows in block.items()
@@ -385,11 +501,19 @@ class AuxOutputWorkerConnector(ABC):
             or slab.shape[1:] != trailing
             or slab.shape[0] < need_rows
         ):
-            alloc_rows = max(need_rows, slab.shape[0] * 2 if slab is not None else 0)
-            if self._max_num_batched_tokens > 0:
-                alloc_rows = min(
-                    alloc_rows, max(need_rows, self._max_num_batched_tokens)
+            if slab is None and self._max_num_batched_tokens > 0:
+                alloc_rows = max(
+                    need_rows,
+                    min(self._max_num_batched_tokens, _PINNED_SLAB_INIT_MAX_ROWS),
                 )
+            else:
+                alloc_rows = max(
+                    need_rows, slab.shape[0] * 2 if slab is not None else 0
+                )
+                if self._max_num_batched_tokens > 0:
+                    alloc_rows = min(
+                        alloc_rows, max(need_rows, self._max_num_batched_tokens)
+                    )
             slab = torch.empty(
                 (alloc_rows, *trailing),
                 dtype=src.dtype,
@@ -698,17 +822,19 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             ]
             if ready:
                 ready_batches.append((state.aux_output_keys, ready))
-        if ready_batches or retain_keys or release_keys:
-            publish_routed_experts(
-                store,
-                batches=ready_batches,
-                block_size=buffer.block_size,
-                retain_keys=retain_keys,
-                release_keys=release_keys,
-            )
-        for _, blocks in ready_batches:
-            for _, rows in blocks:
-                buffer.release_block(rows)
+        try:
+            if ready_batches or retain_keys or release_keys:
+                publish_routed_experts(
+                    store,
+                    batches=ready_batches,
+                    block_size=buffer.block_size,
+                    retain_keys=retain_keys,
+                    release_keys=release_keys,
+                )
+        finally:
+            for _, blocks in ready_batches:
+                for _, rows in blocks:
+                    buffer.release_block(rows)
 
     def _teardown(self, request_ids: Iterable[str]) -> None:
         """Drop finished requests' temporary state after publishing key releases."""
@@ -801,14 +927,18 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         writer: AuxObjectWriter | None,
         objects: AuxObjects,
         recyclable: list[np.ndarray],
+        deferred_sent: list[np.ndarray] | None = None,
     ) -> None:
-        if not objects or writer is None:
-            return
         pool = self._array_pool
-        if recyclable and pool is not None:
-            writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
-        else:
-            writer.put(objects)
+        if writer is None:
+            return
+        if objects:
+            if recyclable and pool is not None:
+                writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
+            else:
+                writer.put(objects)
+        if deferred_sent and pool is not None:
+            writer.enqueue_callback(lambda arrs=deferred_sent: pool.release(arrs))
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
@@ -827,10 +957,15 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         # only the executor output rank (TP0 on last PP stage) writes objects.
         if not is_output_rank:
             return
+        store = create_aux_object_store(
+            config.object_store, config.object_store_extra_config
+        )
+        if self._array_pool is not None and getattr(
+            store, "_supports_mr_multi_put", False
+        ):
+            self._array_pool.attach_mr_store(store)
         self._writer = AuxObjectWriter(
-            create_aux_object_store(
-                config.object_store, config.object_store_extra_config
-            ),
+            store,
             timeout_s=object_put_timeout_s(),
         )
 
@@ -847,6 +982,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         objects whose rows are all there. Returns no rows."""
         objects: AuxObjects = []
         recyclable: list[np.ndarray] = []
+        immediate_release: list[np.ndarray] = []
+        deferred_sent: list[np.ndarray] = []
         writer: AuxObjectWriter | None = None
         with self._lock:
             try:
@@ -872,7 +1009,17 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 pending.routed_experts_gpu = None
                 pending.field_tensors_gpu.clear()
                 pending.input_ids_gpu = None
-        self._submit_to_writer(writer, objects, recyclable)
+            active_pending_runs = {
+                id(r) for p in self._pending_outputs for r in p.runs.values()
+            }
+            for run in pending.runs.values():
+                if run.finished and id(run) not in active_pending_runs:
+                    imm, sent = run.drain_blocks()
+                    immediate_release.extend(imm)
+                    deferred_sent.extend(sent)
+        if immediate_release and self._array_pool is not None:
+            self._array_pool.release(immediate_release)
+        self._submit_to_writer(writer, objects, recyclable, deferred_sent)
         return {}
 
     def take_dropped_objects(self) -> list[str] | None:
@@ -881,15 +1028,29 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         return (writer.take_dropped() or None) if writer is not None else None
 
     def _flush_deferred_put(
-        self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
+        self,
+        deferred: tuple[
+            AuxObjectWriter, AuxObjects, list[np.ndarray], list[np.ndarray]
+        ],
     ) -> None:
         self._submit_to_writer(*deferred)
 
     def _apply_metadata(
         self, metadata: AuxOutputConnectorMetadata
-    ) -> tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]] | None:
+    ) -> tuple[AuxObjectWriter, AuxObjects, list[np.ndarray], list[np.ndarray]] | None:
         objects: AuxObjects = []
         recyclable: list[np.ndarray] = []
+        immediate_release: list[np.ndarray] = []
+        deferred_sent: list[np.ndarray] = []
+        active_pending_runs = {
+            id(r) for p in self._pending_outputs for r in p.runs.values()
+        }
+        # Mark settled finished runs before `take_ready` so single-block and
+        # tail writes evict and recycle all of their blocks in one pass.
+        for request_id in metadata.finished_requests:
+            run = self._runs.get(request_id)
+            if run is not None and id(run) not in active_pending_runs:
+                run.finished = True
         for request_id, writes in (metadata.object_writes or {}).items():
             run = self._runs[request_id]
             run.writes.extend(writes)
@@ -900,23 +1061,41 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             assert not self._pending_outputs, (
                 "auxiliary output generation changed with output in flight"
             )
+            for stale_run in self._runs.values():
+                imm, sent = stale_run.drain_blocks()
+                immediate_release.extend(imm)
+                deferred_sent.extend(sent)
             self._runs.clear()
             self._generation = metadata.generation
-        # Step outputs in flight keep the runs they cover; blocks still
-        # referenced by queued writer batches are released naturally via GC.
-        for request_id in metadata.finished_requests:
-            self._runs.pop(request_id)
         pool = self._array_pool
+        for request_id in metadata.finished_requests:
+            finished_run = self._runs.pop(request_id)
+            if id(finished_run) in active_pending_runs:
+                finished_run.finished = True
+            else:
+                imm, sent = finished_run.drain_blocks()
+                immediate_release.extend(imm)
+                deferred_sent.extend(sent)
         for request_id in metadata.object_runs or ():
+            if (prev_run := self._runs.get(request_id)) is not None:
+                if id(prev_run) in active_pending_runs:
+                    prev_run.finished = True
+                else:
+                    imm, sent = prev_run.drain_blocks()
+                    immediate_release.extend(imm)
+                    deferred_sent.extend(sent)
             self._runs[request_id] = _ObjectRun(
                 metadata.object_block_size, array_pool=pool
             )
-        if objects and self._writer is not None:
-            return (self._writer, objects, recyclable)
+        if immediate_release and pool is not None:
+            pool.release(immediate_release)
+        if (objects or deferred_sent) and self._writer is not None:
+            return (self._writer, objects, recyclable, deferred_sent)
         return None
 
     def _close_output_storage(self) -> Callable[[], None]:
         writer, self._writer = self._writer, None
+        self._runs.clear()
         array_pool = self._array_pool
 
         def _cleanup() -> None:
@@ -924,7 +1103,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 if writer is not None:
                     writer.close()
             finally:
-                if array_pool is not None:
+                if array_pool is not None and (writer is None or not writer.is_alive()):
                     array_pool.clear()
 
         return _cleanup

@@ -21,7 +21,7 @@ import gc
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
 
@@ -97,6 +97,7 @@ from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patc
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
     ECConnectorOutput,
@@ -1954,6 +1955,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _attach_aux_dropped_objects(
+        self, output: ModelRunnerOutput
+    ) -> ModelRunnerOutput:
+        """Attach pending auxiliary-output drop keys without mutating the
+        shared `EMPTY_MODEL_RUNNER_OUTPUT` singleton."""
+        if self.aux_output_connector is not None and (
+            dropped := self.aux_output_connector.take_dropped_objects()
+        ):
+            if output is EMPTY_MODEL_RUNNER_OUTPUT:
+                output = copy(output)
+            output.aux_dropped_objects = dropped
+        return output
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1993,6 +2007,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
+                output = self._attach_aux_dropped_objects(output)
                 return self.kv_connector.add_kv_checksums(output)
 
         # Get batch descriptor and sync across DP ranks.
@@ -2049,6 +2064,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            output = self._attach_aux_dropped_objects(output)
             return self.kv_connector.add_kv_checksums(output)
 
         cudagraph_stats = None

@@ -1253,7 +1253,12 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                if request.num_stale_output_tokens and not request.drop_stale_output:
+                if (
+                    request.num_stale_output_tokens and not request.drop_stale_output
+                ) or (
+                    self.aux_output_connector is not None
+                    and self.aux_output_connector.is_waiting_for_teardown(request)
+                ):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
@@ -4170,7 +4175,10 @@ class Scheduler(SchedulerInterface):
     def _can_start_waiting(self, request: Request) -> bool:
         """Whether `_handle_blocked_waiting_request` and the stale-output guard
         would let `request` proceed, without promoting it."""
-        if request.num_stale_output_tokens and not request.drop_stale_output:
+        if (request.num_stale_output_tokens and not request.drop_stale_output) or (
+            self.aux_output_connector is not None
+            and self.aux_output_connector.is_waiting_for_teardown(request)
+        ):
             return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
@@ -4412,6 +4420,13 @@ class Scheduler(SchedulerInterface):
             # Its in-flight output came from the bad forward.
             failed[req_id].drop_stale_output = True
             failed[req_id].has_failed_kv_load = True
+        preempted_not_running = {
+            req_id
+            for req_id in preempted_early
+            if failed[req_id].status != RequestStatus.RUNNING
+        }
+        if preempted_not_running and self.aux_output_connector is not None:
+            self.aux_output_connector.loads_failed(preempted_not_running)
         self._restart_after_failed_sync_load(affected)
         if affected or preempted_early or async_affected:
             logger.warning(
@@ -4433,6 +4448,10 @@ class Scheduler(SchedulerInterface):
         """
         timestamp = time.monotonic()
         restarted = [r for r in self.running if r.request_id in req_ids]
+        if restarted and self.aux_output_connector is not None:
+            self.aux_output_connector.loads_failed(
+                {request.request_id for request in restarted}
+            )
         self.running = remove_all(self.running, set(restarted))
         # Preempt in reverse order so the requests resume in FIFO order.
         for request in reversed(restarted):
