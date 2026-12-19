@@ -1765,3 +1765,388 @@ def test_aux_output_metrics_counters():
     mr_store.close()
     assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
     writer.close()
+
+
+def test_read_aux_spans_batch_does_not_leak_mr_slot_on_decode_error():
+    """Closing the MR chunk generator on decode error must return all MR slots."""
+    from vllm.distributed.aux_output_connector.object_store import read_aux_spans_batch
+
+    _, mr_store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    writer = AuxObjectWriter(mr_store, timeout_s=5.0)
+    try:
+        tids = np.arange(4, dtype=np.int32)
+        rows = np.arange(16, dtype=np.int16).reshape(4, 4)
+        writer.put(
+            [
+                (
+                    "job/g/b0",
+                    {"routed_experts": rows, "token_ids": tids},
+                    {"start": "0"},
+                ),
+                (
+                    "job/g/b1",
+                    {"routed_experts": rows, "token_ids": tids},
+                    {"start": "4"},
+                ),
+                (
+                    "job/g/b2",
+                    {"routed_experts": rows, "token_ids": tids},
+                    {"start": "8"},
+                ),
+            ]
+        )
+        wait_for_writer(writer)
+        # Force multi-chunk background prefetch (chunk_size=1) and pass abutting
+        # spans whose positions [99, 103) fail inside _decode_and_scatter.
+        mr_store.read_pipe_chunk_size = lambda _keys: 1  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="not in auxiliary-output object"):
+            read_aux_spans_batch(
+                mr_store,
+                [
+                    [
+                        ("job/g/b0", 99, 103),
+                        ("job/g/b1", 103, 107),
+                        ("job/g/b2", 107, 111),
+                    ]
+                ],
+                field="routed_experts",
+            )
+        # Both Read MR slots must be free immediately (no leak / deadlock).
+        assert mr_store._read_mr_slots.qsize() == 2
+        # Subsequent valid read must succeed cleanly.
+        got_rows, _, _, _ = read_aux_spans_batch(
+            mr_store, [[("job/g/b0", 0, 4)]], field="routed_experts"
+        )[0]
+        np.testing.assert_array_equal(got_rows, rows)
+    finally:
+        writer.close()
+
+
+def test_mooncake_put_idempotent_705_and_get_retryable_703():
+    from vllm.distributed.aux_output_connector._mooncake import (
+        _MC_OBJECT_ALREADY_EXISTS,
+        _MC_REPLICA_IS_NOT_READY,
+        MooncakeAuxObjectStore,
+    )
+
+    class _CodeClient:
+        def __init__(self) -> None:
+            self.registered: dict[int, int] = {}
+            self.sizes: dict[str, int] = {}
+
+        def register_buffer(self, ptr: int, nbytes: int) -> int:
+            self.registered[ptr] = nbytes
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            self.registered.pop(ptr, None)
+            return 0
+
+        def get_size(self, key: str) -> int:
+            return self.sizes.get(key, 0)
+
+        def batch_put_from(self, keys, ptrs, sizes, _cfg):
+            return [_MC_OBJECT_ALREADY_EXISTS for _ in keys]
+
+        def batch_get_into(self, keys, ptrs, caps):
+            return [_MC_REPLICA_IS_NOT_READY for _ in keys]
+
+        def get(self, key: str):
+            return None
+
+        def close(self) -> None:
+            pass
+
+    client = _CodeClient()
+    store = MooncakeAuxObjectStore(client, object())
+    store._supports_mr_put = True
+    store._supports_mr_get = True
+    # -705 is idempotent first-write-wins success.
+    slab_arr, slab_ptr = store.acquire_mr_slab(0, 64, is_read=False) or (None, 0)
+    assert slab_arr is not None
+    store.put_batch_from_mr(["ns1/k0", "ns1/k1"], [slab_ptr, slab_ptr], [16, 16])
+
+    # -703 is treated as retryable miss (None), not fatal RuntimeError.
+    client.sizes["ns1/k0"] = 1024
+    slot = store.rent_read_mr_slot()
+    try:
+        views = store.get_batch_into_mr(["ns1/k0"], slot)
+        assert views == [None]
+    finally:
+        store.return_read_mr_slot(slot)
+
+    # Prefix-scoped read slot cap probes new namespace without reusing small cap.
+    client.sizes["ns2/big"] = 4 * 1024 * 1024
+    assert store._probe_read_slot_cap(["ns1/k0"]) < 1024 * 1024
+    assert store._probe_read_slot_cap(["ns2/big"]) >= 4 * 1024 * 1024
+    store.close()
+
+
+def test_writer_dedups_intra_batch_duplicates_and_closing_put_drops_cleanly():
+    written: list[list[str]] = []
+
+    class _TrackingStore(DictObjectStore):
+        def put_batch(self, keys, values):
+            written.append(list(keys))
+            super().put_batch(keys, values)
+
+    store = _TrackingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0, dedup_existing=False)
+    a0 = np.ones((4, 2), dtype=np.int16)
+    a1 = np.full((4, 2), 9, dtype=np.int16)
+    tids = np.arange(4, dtype=np.int32)
+    writer.put(
+        [
+            ("job/g/dup", {"routed_experts": a0, "token_ids": tids}, {"start": "0"}),
+            ("job/g/dup", {"routed_experts": a1, "token_ids": tids}, {"start": "0"}),
+            ("job/g/uniq", {"routed_experts": a1, "token_ids": tids}, {"start": "4"}),
+        ]
+    )
+    wait_for_writer(writer)
+    assert written == [["job/g/dup", "job/g/uniq"]]
+    got, _, _ = read_aux_spans(store, [("job/g/dup", 0, 4)], field="routed_experts")
+    np.testing.assert_array_equal(got, a0)
+
+    # Calling put() after close() must drop cleanly and still invoke on_done.
+    writer.close()
+    done = threading.Event()
+    writer.put(
+        [
+            (
+                "job/g/after-close",
+                {"routed_experts": a0, "token_ids": tids},
+                {"start": "0"},
+            )
+        ],
+        on_done=done.set,
+    )
+    assert done.is_set()
+    assert "job/g/after-close" in writer.take_dropped()
+
+
+def test_writer_expired_batch_does_not_mark_in_flight_key_dropped():
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowStore(DictObjectStore):
+        def put_batch(self, keys, values):
+            if "job/g/shared" in keys and not started.is_set():
+                started.set()
+                release.wait(5.0)
+            super().put_batch(keys, values)
+
+    store = _SlowStore()
+    writer = AuxObjectWriter(store, timeout_s=0.15, dedup_existing=False)
+    arr = np.ones((4, 2), dtype=np.int16)
+    tids = np.arange(4, dtype=np.int32)
+    writer.put(
+        [("job/g/shared", {"routed_experts": arr, "token_ids": tids}, {"start": "0"})]
+    )
+    assert started.wait(5.0)
+    # Queue a second batch with the same key that expires while first is in flight.
+    expired_done = threading.Event()
+    writer.put(
+        [("job/g/shared", {"routed_experts": arr, "token_ids": tids}, {"start": "0"})],
+        on_done=expired_done.set,
+    )
+    time.sleep(0.25)
+    release.set()
+    wait_for_writer(writer)
+    assert expired_done.is_set()
+    # The successfully written key must NOT have a stale .dropped marker.
+    assert "job/g/shared.dropped" not in store.objects
+    assert "job/g/shared" in store.objects
+    writer.close()
+
+
+def test_writer_zero_copy_multi_mr_with_registered_host_pool():
+    import ctypes
+
+    from vllm.distributed.aux_output_connector._mooncake import (
+        MooncakeAuxObjectStore,
+    )
+    from vllm.distributed.aux_output_connector.worker import (
+        _HostArrayPool,
+        _ObjectRun,
+    )
+
+    class _MultiMRClient:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.registered: dict[int, int] = {}
+            self.multi_put_calls = 0
+            self.put_from_calls = 0
+            self.on_multi_put_hook = None
+
+        def register_buffer(self, ptr: int, nbytes: int) -> int:
+            self.registered[ptr] = nbytes
+            return 0
+
+        def unregister_buffer(self, ptr: int) -> int:
+            self.registered.pop(ptr, None)
+            return 0
+
+        def batch_put_from(self, keys, ptrs, sizes, _cfg):
+            self.put_from_calls += 1
+            for k, p, sz in zip(keys, ptrs, sizes, strict=True):
+                self.objects[k] = ctypes.string_at(p, sz)
+            return [0] * len(keys)
+
+        def batch_put_from_multi_buffers(self, keys, all_ptrs, all_sizes, _cfg):
+            self.multi_put_calls += 1
+            if self.on_multi_put_hook is not None:
+                self.on_multi_put_hook()
+            for k, ptrs, sizes in zip(keys, all_ptrs, all_sizes, strict=True):
+                self.objects[k] = b"".join(
+                    ctypes.string_at(p, sz) for p, sz in zip(ptrs, sizes, strict=True)
+                )
+            return [0] * len(keys)
+
+        def get(self, key: str):
+            return self.objects.get(key)
+
+        def get_batch(self, keys):
+            return [self.objects.get(k) for k in keys]
+
+        def remove(self, key: str, _force: bool = False):
+            self.objects.pop(key, None)
+
+        def close(self) -> None:
+            pass
+
+    client = _MultiMRClient()
+    store = MooncakeAuxObjectStore(client, object())
+    store._supports_mr_put = True
+    store._supports_mr_multi_put = True
+    pool = _HostArrayPool(max_bytes=128 * 1024 * 1024)
+    pool.attach_mr_store(store)
+    writer = AuxObjectWriter(store, timeout_s=5.0, dedup_existing=False)
+    try:
+        # Verify defer_on_done: on_done MUST NOT fire before multi-buffer RDMA finishes.
+        done_before_rdma = [False]
+        on_done_event = threading.Event()
+        client.on_multi_put_hook = lambda: done_before_rdma.__setitem__(
+            0, on_done_event.is_set()
+        )
+
+        block_size = 16
+        tids = np.arange(block_size, dtype=np.int32)
+        hs = np.arange(block_size * 8, dtype=np.int16).reshape(block_size, 8)
+        run = _ObjectRun(block_size, array_pool=pool)
+        run.add(0, {"token_ids": tids, "hidden_states": hs})
+        run.writes.append(("job/g/b0", 0, block_size))
+        run.finished = True
+        recyclable: list[np.ndarray] = []
+        objs = run.take_ready(recyclable=recyclable)
+        # 1-block finished run must immediately evict and recycle block 0.
+        assert len(recyclable) == 2
+        assert not run.blocks
+
+        def _done():
+            pool.release(recyclable)
+            on_done_event.set()
+
+        writer.put(objs, on_done=_done)
+        wait_for_writer(writer)
+        assert on_done_event.wait(5.0)
+        assert not done_before_rdma[0], "on_done fired before RDMA multi-put completed!"
+        assert client.multi_put_calls == 1
+        assert client.put_from_calls == 0
+
+        # Roundtrip verification.
+        got, got_tids, got_pos = read_aux_spans(
+            store, [("job/g/b0", 0, block_size)], field="hidden_states"
+        )
+        np.testing.assert_array_equal(got, hs)
+        np.testing.assert_array_equal(got_tids, tids)
+        np.testing.assert_array_equal(got_pos, np.arange(block_size))
+
+        # Second 1-block run must reuse the exact pooled arena arrays (0 fresh allocs).
+        before_arenas = len(pool._arenas)
+        before_cursor = pool._arena_cursor
+        run2 = _ObjectRun(block_size, array_pool=pool)
+        run2.add(0, {"token_ids": tids, "hidden_states": hs})
+        assert len(pool._arenas) == before_arenas
+        assert pool._arena_cursor == before_cursor
+        run2.blocks.clear()
+
+        # Unfinished preempted run keeps its last written block so a later
+        # abort tail [16, 31) does not KeyError.
+        run3 = _ObjectRun(block_size, array_pool=pool)
+        tids32 = np.arange(32, dtype=np.int32)
+        hs32 = np.arange(32 * 8, dtype=np.int16).reshape(32, 8)
+        run3.add(0, {"token_ids": tids32, "hidden_states": hs32})
+        run3.writes.extend([("job/g/p0", 0, 16), ("job/g/p1", 16, 32)])
+        run3.take_ready()
+        assert 1 in run3.blocks and 0 not in run3.blocks
+        run3.writes.append(("job/g/tail-abort", 16, 31))
+        run3.finished = True
+        tail_objs = run3.take_ready()
+        assert len(tail_objs) == 1 and len(tail_objs[0][1]["token_ids"]) == 15
+        assert not run3.blocks
+    finally:
+        writer.close()
+        pool.clear()
+
+
+def test_sample_releaser_concurrent_shared_key_release_and_small_pool_budget():
+    from vllm.distributed.aux_output_connector._mooncake import MooncakeAuxObjectStore
+    from vllm.distributed.aux_output_connector.worker import _HostArrayPool
+
+    # Concurrent release of two samples sharing key K must still delete K.
+    store = DictObjectStore()
+    store.put_batch(["p/g/shared", "p/g/keep"], [b"x", b"y"])
+    releaser = AuxSampleReleaser(store, "p", "g", num_samples=3, num_shared_tokens=0)
+    releaser.add("s0", [("p/g/shared", 0, 16)])
+    releaser.add("s1", [("p/g/shared", 0, 16)])
+    releaser.add("s2", [("p/g/keep", 0, 16)])
+    barrier = threading.Barrier(2)
+
+    def _rel(sample: str) -> None:
+        barrier.wait()
+        releaser.release(sample)
+
+    t0 = threading.Thread(target=_rel, args=("s0",))
+    t1 = threading.Thread(target=_rel, args=("s1",))
+    t0.start()
+    t1.start()
+    t0.join(5.0)
+    t1.join(5.0)
+    assert "p/g/shared" not in store.objects
+    assert "p/g/keep" in store.objects
+
+    # _HostArrayPool with max_bytes < 64 MiB must not overshoot its budget.
+    class _RegClient:
+        def register_buffer(self, _ptr: int, _nbytes: int) -> int:
+            return 0
+
+        def unregister_buffer(self, _ptr: int) -> int:
+            return 0
+
+        def close(self) -> None:
+            pass
+
+    mc = MooncakeAuxObjectStore(_RegClient(), object())
+    mc._supports_mr_multi_put = True
+    small_pool = _HostArrayPool(max_bytes=1 * 1024 * 1024)
+    small_pool.attach_mr_store(mc)
+    try:
+        arr = small_pool.acquire((64, 64), np.dtype(np.int16))
+        assert small_pool._arena_total_bytes <= 1 * 1024 * 1024
+        del arr
+    finally:
+        small_pool.clear()
+        mc.close()
+
+
+def test_fast_safetensors_rejects_non_dict_metadata_and_bool_offsets():
+    from vllm.distributed.aux_output_connector._codec import _fast_safetensors_load
+
+    for bad_header in (
+        {"__metadata__": ["not", "a", "dict"]},
+        {"a": {"dtype": "I32", "shape": [1], "data_offsets": [False, True]}},
+    ):
+        hdr = json.dumps(bad_header).encode("utf-8")
+        payload = len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 4
+        with pytest.raises(ValueError):
+            _fast_safetensors_load(payload)

@@ -301,8 +301,13 @@ class AuxOutputSchedulerConnector(ABC):
 
     @abstractmethod
     def loads_failed(self, request_ids: set[str]) -> None:
-        """Note the requests about to end with an error because KV they hold
-        failed to load."""
+        """Note the requests about to end with an error or restart because KV
+        they hold failed to load."""
+
+    def is_waiting_for_teardown(self, request: Request) -> bool:
+        """Whether the worker must finish tearing down an earlier run of
+        `request` before it can be scheduled again."""
+        return False
 
     def reset(self, *, clear_dropped: bool = True) -> None:
         """Start a new auxiliary output namespace after a prefix-cache reset."""
@@ -363,7 +368,8 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._rowless: dict[ExternalBlockHash, BlockHash] = {}
         # First token each active request computes here.
         self._computed_from: dict[str, int] = {}
-        self._capacity = num_objects // (self._block_size // self._hash_block_size)
+        step = self._block_size // self._hash_block_size
+        self._capacity = max(1, num_objects // step) if num_objects > 0 else 0
         self._retained_hashes: list[bytes] = []
         self._released_hashes: list[bytes] = []
 
@@ -451,14 +457,16 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._loading[request.request_id] = {block for block, _ in blocks}
 
     def _release_unheld(self) -> None:
-        loading = set().union(*self._loading.values())
+        excess = len(self._kv_cached) - self._capacity
+        if len(self._rowless) <= self._capacity and excess <= 0:
+            return
+        loading = set().union(*self._loading.values()) if self._loading else set()
         if len(self._rowless) > self._capacity:
             self._rowless = {
                 block: block_hash
                 for block, block_hash in self._rowless.items()
                 if block in loading or self._gpu_cached(block_hash)
             }
-        excess = len(self._kv_cached) - self._capacity
         if excess <= 0:
             return
         victims = []
@@ -553,7 +561,13 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
     def loads_failed(self, request_ids: set[str]) -> None:
         """Rows computed over KV that failed to load are not returned: the
-        requests end with an error."""
+        requests end with an error or restart."""
+
+    def is_waiting_for_teardown(self, request: Request) -> bool:
+        return (
+            request.request_id in self._finished_requests
+            or request.num_stale_output_tokens > 0
+        )
 
     @staticmethod
     def _pack_hashes(hashes: Sequence[bytes]) -> PackedBlockHashes | None:
@@ -781,11 +795,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return request.num_tokens
 
     def loads_failed(self, request_ids: set[str]) -> None:
-        """Requests about to end with an error because KV they hold failed to
-        load: what their steps in flight compute is not written."""
+        """Requests about to end with an error or restart because KV they hold
+        failed to load: what their steps in flight compute is not written."""
         for request_id in request_ids:
             if (state := self._requests.get(request_id)) is not None:
                 state.running = False
+                state.computed = state.written
+                self._writes.pop(request_id, None)
 
     def request_finished(self, request: Request) -> None:
         """Write the full blocks a preempted request computed, which the
@@ -801,9 +817,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         num_computed = request.num_computed_tokens
         if not request.is_finished():
-            self._write_blocks(state, num_computed)
-            state.running = False
-            state.computed = num_computed
+            if state.running:
+                self._write_blocks(state, num_computed)
+                state.running = False
+                state.computed = num_computed
+            else:
+                state.computed = state.written
             return
         del self._requests[request_id]
         if state.in_worker:

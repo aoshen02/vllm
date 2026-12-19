@@ -1441,6 +1441,12 @@ class VllmConfig:
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
+        if self.cache_config.kv_sharing_fast_prefill:
+            raise ValueError(
+                "AuxOutput Connector is incompatible with "
+                "--kv-sharing-fast-prefill: fast prefill skips accurate "
+                "prompt computation."
+            )
         if (
             self.speculative_config is not None
             and self.speculative_config.enable_adaptive_verification

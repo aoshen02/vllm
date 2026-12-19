@@ -82,6 +82,7 @@ class BackgroundBlockObjectStore:
             return
         if self._closed:
             raise RuntimeError("auxiliary output store is closed")
+        self._raise_if_failed()
         self._queue.put((objects, retains, releases))
         self._raise_if_failed()
 
@@ -160,6 +161,13 @@ class BlockObjectStore:
         arena = self._arena
         if arena is None:
             raise RuntimeError("auxiliary output store is closed")
+        for obj in objects:
+            if len(obj.payload) != self.object_nbytes:
+                raise ValueError(
+                    f"auxiliary output object {obj.key!r} payload size "
+                    f"({len(obj.payload)}) does not match object_nbytes "
+                    f"({self.object_nbytes})"
+                )
         unique = {obj.key: obj for obj in objects}
         for key in unique.keys() & self._lru.keys():
             del self._lru[key]
@@ -183,10 +191,12 @@ class BlockObjectStore:
                 "Auxiliary output store grows to %d bytes: all objects are referenced.",
                 nbytes,
             )
+            old_arena = arena
             grown = mmap.mmap(-1, nbytes)
-            grown[: len(arena)] = arena
+            grown[: len(old_arena)] = old_arena
             self._arena = arena = grown
             self.num_slots = len(grown) // self.object_nbytes
+            old_arena.close()
         for object_id, obj in unique.items():
             if self._slots.get(object_id) != self._UNALLOCATED_SLOT:
                 continue

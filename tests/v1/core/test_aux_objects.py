@@ -880,3 +880,61 @@ def test_abort_outputs_carry_listings_per_client():
         (request.request_id, FinishReason.ABORT, request.aux_objects)
         for request in (listed[0], listed[2], listed[1])
     ]
+
+
+def test_failed_sync_load_recompute_does_not_poison_object_store():
+    """Preempting a request after loads_failed must not publish corrupted rows."""
+    engine = _Engine(block_size=_BLOCK, num_blocks=16)
+    (req,) = _requests(["r-bad"], 40, 4)
+    engine.scheduler.add_request(req)
+    # Run one step so the request has computed blocks in the connector.
+    out = engine.scheduler.schedule()
+    assert "r-bad" in out.num_scheduled_tokens
+    connector = engine.connector
+    state = connector._requests["r-bad"]
+    state.written = 0
+    # Simulate _restart_after_failed_sync_load: loads_failed then preemption.
+    connector.loads_failed({"r-bad"})
+    connector.request_finished(req)
+    assert "r-bad" not in connector._writes
+    assert state.computed == 0
+    # Even if aborted before resuming, corrupted rows must not be written or listed.
+    req.status = RequestStatus.FINISHED_ABORTED
+    connector.request_finished(req)
+    assert "r-bad" not in connector._writes
+    assert req.aux_objects is None
+    engine.worker.close()
+
+
+def test_verify_aux_output_rejects_kv_sharing_fast_prefill():
+    from vllm.config import VllmConfig
+
+    cfg = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
+        model_config=SimpleNamespace(runner_type="generate", is_moe=True),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, kv_sharing_fast_prefill=True
+        ),
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, prefill_context_parallel_size=1
+        ),
+    )
+    with pytest.raises(ValueError, match="kv-sharing-fast-prefill"):
+        VllmConfig._verify_aux_output_compatibility(cfg)  # type: ignore[arg-type]
+
+
+def test_attach_aux_dropped_objects_does_not_mutate_empty_singleton():
+    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner = SimpleNamespace(
+        aux_output_connector=SimpleNamespace(take_dropped_objects=lambda: ["job/g/k0"])
+    )
+    out = GPUModelRunner._attach_aux_dropped_objects(
+        runner,  # type: ignore[arg-type]
+        EMPTY_MODEL_RUNNER_OUTPUT,
+    )
+    assert out is not EMPTY_MODEL_RUNNER_OUTPUT
+    assert out.aux_dropped_objects == ["job/g/k0"]
+    assert EMPTY_MODEL_RUNNER_OUTPUT.aux_dropped_objects is None

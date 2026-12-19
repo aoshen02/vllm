@@ -2406,3 +2406,84 @@ def test_worker_retains_kv_cache_blocks_in_the_sending_generation():
     step.metadata.released_block_hashes = PackedBlockHashes(_HASHES[1], 32)
     _begin_step(worker, step)
     assert not store._references
+
+
+def test_block_object_store_rejects_mismatched_payload_and_closes_grown_arena():
+    store = BlockObjectStore(max_bytes=8, object_nbytes=8)
+    store.put([BlockObject("k0", b"12345678")], retain_keys=["k0"])
+    # Wrong payload length must fail before mutating _slots or _references.
+    with pytest.raises(ValueError, match="does not match object_nbytes"):
+        store.put([BlockObject("bad", b"short")], retain_keys=["bad"])
+    assert "bad" not in store._slots
+    assert "bad" not in store._references
+
+    # Arena growth must close the old mmap cleanly.
+    old_arena = store._arena
+    assert old_arena is not None
+    store.put([BlockObject("k1", b"abcdefgh")], retain_keys=["k1"])
+    assert old_arena.closed
+    assert store.get_concatenated(["k0", "k1"]) == b"12345678abcdefgh"
+    store.close()
+
+
+def test_background_store_put_fails_fast_after_worker_error():
+    import contextlib
+
+    base = BlockObjectStore(max_bytes=8, object_nbytes=8)
+    bg = BackgroundBlockObjectStore(base, max_pending_batches=1)
+    # Trigger a worker error via wrong payload size, wait for worker to record it.
+    with contextlib.suppress(BlockObjectStoreError):
+        bg.put([BlockObject("bad", b"short")])
+    bg._queue.join()
+    # Subsequent put must fail immediately without blocking on queue capacity.
+    with pytest.raises(BlockObjectStoreError, match="publication failed"):
+        bg.put([BlockObject("ok", b"12345678")])
+    with pytest.raises(BlockObjectStoreError, match="publication failed"):
+        bg.close()
+
+
+def test_routed_experts_buffer_empty_read_and_publish_error_releases_slots():
+    from vllm.distributed.aux_output_connector.worker import _WorkerRequestState
+
+    buf = RoutedExpertsBuffer(_DTYPE, _SHAPE, _BLOCK_SIZE, 1, 8, 2)
+    empty = buf.read("req", 4, 4, [])
+    assert empty.shape == (0, *_SHAPE)
+    assert empty.dtype == _DTYPE
+
+    # Verify _publish_blocks releases buffer-owned slots even when publish raises.
+    worker = _make_worker(1)
+    assert worker._buffer is not None
+    free_before = len(worker._buffer._free_slots)
+    block = worker._buffer.retain_block(np.zeros((_BLOCK_SIZE, *_SHAPE), dtype=_DTYPE))
+    assert len(worker._buffer._free_slots) == free_before - 1
+    state = _WorkerRequestState(aux_output_keys=["k0"])
+    with (
+        patch(
+            "vllm.distributed.aux_output_connector.worker.publish_routed_experts",
+            side_effect=RuntimeError("boom"),
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        worker._publish_blocks([(state, [(0, block)])])
+    assert len(worker._buffer._free_slots) == free_before
+    assert not worker._buffer._owned_slots
+    worker.close()
+
+
+def test_inline_connector_positive_capacity_floor_and_teardown_guard():
+    # block_size=8, hash_block_size=4 -> step=2; num_objects=1 must NOT floor to 0.
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager({}, 8, 4), 1)
+    assert connector._capacity == 1
+
+    # is_waiting_for_teardown blocks reschedule while finished or stale tokens exist.
+    req = _SchedulerRequest("r1", list(_HASHES[:2]), 8, num_computed_tokens=4)
+    connector.build_connector_meta(_step_output(["r1"], [0], [4]), {"r1": req})  # type: ignore[dict-item]
+    connector.request_finished(req)
+    teardown_probe = SimpleNamespace(request_id="r1", num_stale_output_tokens=0)
+    assert connector.is_waiting_for_teardown(teardown_probe)  # type: ignore[arg-type]
+    # After metadata flushes finished_requests, request can resume once stale==0.
+    meta = connector.build_connector_meta(_step_output([], [], []), {})
+    assert meta.finished_requests == ("r1",)
+    assert not connector.is_waiting_for_teardown(teardown_probe)  # type: ignore[arg-type]
+    teardown_probe.num_stale_output_tokens = 4
+    assert connector.is_waiting_for_teardown(teardown_probe)  # type: ignore[arg-type]
