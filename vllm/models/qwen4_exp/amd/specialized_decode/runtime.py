@@ -120,6 +120,8 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         reasons.append("sequence-parallel MoE / HC")
     if getattr(cc, "use_replayssm", False):
         reasons.append("ReplaySSM")
+    if vllm_config.aux_output_config.enable_return_routed_experts:
+        reasons.append("routed-expert capture")
     spec = vllm_config.speculative_config
     if spec is not None:
         if spec.method != "mtp":

@@ -346,6 +346,11 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
+            aux_connector.on_sleep()
+
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -413,6 +418,11 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        # Flush pending async auxiliary-output writes before suspending state.
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
+            aux_connector.on_sleep()
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()

@@ -170,6 +170,10 @@ def unsupported(vllm_config) -> str | None:
         ),
         (envs.VLLM_BATCH_INVARIANT, "batch invariance"),
         (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
+        (
+            vllm_config.aux_output_config.enable_return_routed_experts,
+            "routed-expert capture",
+        ),
         (vllm_config.lora_config is not None, "LoRA"),
         # The decode loop runs in forward; a compiled forward would trace it.
         (compilation.mode == CompilationMode.STOCK_TORCH_COMPILE, "torch.compile"),

@@ -216,9 +216,17 @@ class _Engine:
             rows.append(step_rows)
         pending = None
         if ids:
-            self.worker._capturer.snapshot_routing_data.return_value = torch.from_numpy(
-                np.concatenate(rows)
-            )
+            full_rows = torch.from_numpy(np.concatenate(rows))
+
+            def _snap(n, row_indices=None, _full=full_rows):
+                prefix = _full[:n]
+                if row_indices is None:
+                    return prefix
+                if isinstance(row_indices, slice):
+                    return prefix[row_indices]
+                return prefix.index_select(0, row_indices)
+
+            self.worker._capturer.snapshot_routing_data.side_effect = _snap
             pending = self.worker.prepare_output(_input_batch(ids, starts, counts))
         self._in_flight[id(out)] = (pending, scheduled)
         return out
@@ -938,3 +946,574 @@ def test_attach_aux_dropped_objects_does_not_mutate_empty_singleton():
     assert out is not EMPTY_MODEL_RUNNER_OUTPUT
     assert out.aux_dropped_objects == ["job/g/k0"]
     assert EMPTY_MODEL_RUNNER_OUTPUT.aux_dropped_objects is None
+
+
+def test_capture_from_prompt_start_config_validation():
+    cfg_default = AuxOutputConfig(
+        enable_return_routed_experts=True, object_key_prefix="job"
+    )
+    assert cfg_default.capture_from_prompt_start is False
+    cfg_on = AuxOutputConfig(
+        enable_return_routed_experts=True,
+        object_key_prefix="job",
+        capture_from_prompt_start=True,
+    )
+    assert cfg_on.compile_factors() == cfg_default.compile_factors()
+    with pytest.raises(ValueError, match="capture_from_prompt_start"):
+        AuxOutputConfig(
+            enable_return_routed_experts=True, capture_from_prompt_start=True
+        )
+
+
+def test_capture_from_prompt_start_chunked_prefill_and_prefix_cache_safety():
+    """`capture_from_prompt_start=True` skips prompt chunks before `prompt_start`
+    at GPU snapshot time, preserves prefix-cache hits for sibling requests with
+    the same `prompt_start`, and fail-closed recomputes for heterogeneous
+    requests needing earlier prompt blocks."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=_BLOCK,
+        num_blocks=64,
+        max_num_batched_tokens=32,
+    )
+    engine = _Engine(scheduler=scheduler)
+    engine.connector = ObjectAuxOutputSchedulerConnector(
+        scheduler.kv_cache_manager, _PREFIX, capture_from_prompt_start=True
+    )
+    scheduler.aux_output_connector = engine.connector
+
+    # Track exact row counts passed to snapshot_routing_data per step.
+    snapshot_calls: list[tuple[int, Any]] = []
+    prompt = list(range(10, 90))  # 80 tokens -> 5 blocks of 16
+
+    def _run_with_real_rows(req: Request) -> None:
+        engine.scheduler.add_request(req)
+        for _ in range(100):
+            if not engine.scheduler.has_requests():
+                return
+            out = engine._schedule()
+            meta = out.aux_output_connector_metadata
+            engine.worker.begin_step(meta)
+            ids, starts, counts, rows = [], [], [], []
+            scheduled = {}
+            for req_id, count in out.num_scheduled_tokens.items():
+                r = engine.scheduler.requests[req_id]
+                engine.requests[req_id] = r
+                start = r.num_computed_tokens - count
+                if meta is not None and req_id in (meta.object_runs or {}):
+                    engine.hits[req_id] = start
+                    engine.num_hits += start > 0
+                step_rows = np.zeros((count, 3, 2), dtype=np.uint8)
+                for offset, pos in enumerate(range(start, start + count)):
+                    step_rows[offset, 0] = [pos, engine.version % 256]
+                scheduled[req_id] = r
+                ids.append(req_id)
+                starts.append(start)
+                counts.append(count)
+                rows.append(step_rows)
+            pending = None
+            if ids:
+                full_rows = torch.from_numpy(np.concatenate(rows))
+
+                def _snap(n, row_indices=None, _full=full_rows):
+                    snapshot_calls.append((n, row_indices))
+                    if row_indices is None:
+                        return _full[:n]
+                    if isinstance(row_indices, slice):
+                        return _full[row_indices]
+                    return _full.index_select(0, row_indices)
+
+                engine.worker._capturer.snapshot_routing_data.side_effect = _snap
+                pending = engine.worker.prepare_output(
+                    _input_batch(ids, starts, counts)
+                )
+            engine._in_flight[id(out)] = (pending, scheduled)
+            engine.step(out, engine.complete(out))
+        raise AssertionError("did not converge")
+
+    # 1. Request r1: prompt_len=80, prompt_start=66 -> first=64.
+    # Chunks [0,32) and [32,64) must skip GPU snapshot completely!
+    (r1,) = _requests(["r1"], 80, 4, prompt=prompt, prompt_start=66)
+    _run_with_real_rows(r1)
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    engine.worker.flush(timeout_s=5.0)
+    # 0 snapshots during [0,32) and [32,64); only [64,80) + 3 decode steps = 4 calls.
+    assert len(snapshot_calls) == 4
+    # Only block 4 ([64,80)) + 1 tail ([80,83)) were written to Mooncake!
+    assert len(engine.client.objects) == 2
+    assert len(engine.listings["r1"]) == 2
+    assert engine.listings["r1"][0][1:] == (64, 80)
+    assert engine.listings["r1"][1][1:] == (80, 83)
+
+    # 2. Sibling r2 with SAME prompt_start=66 hits KV prefix cache cleanly
+    # through the unwritten prompt blocks [0,64) and writes 0 prompt blocks.
+    snapshot_calls.clear()
+    (r2,) = _requests(["r2"], 80, 4, prompt=prompt, prompt_start=66)
+    _run_with_real_rows(r2)
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    engine.worker.flush(timeout_s=5.0)
+    assert engine.hits["r2"] == 64
+    assert len(engine.listings["r2"]) == 2
+    assert engine.listings["r2"][0][0] == engine.listings["r1"][0][0]
+
+    # 3. Heterogeneous r3 wants earlier prompt_start=16 -> fail-closed capped
+    # at 16 (before unwritten block [16,32)), recomputes & writes [16,64).
+    (r3,) = _requests(["r3"], 80, 2, prompt=prompt, prompt_start=16)
+    _run_with_real_rows(r3)
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    engine.worker.flush(timeout_s=5.0)
+    assert engine.hits["r3"] == 16
+    assert engine.listings["r3"][0][1:] == (16, 32)
+    assert engine.listings["r3"][-1][2] == 81
+
+    # 4. Subsequent r4 with prompt_start=16 now gets full prefix hit (64)
+    # because r3 populated [16,64) and cleared them from `_unwritten`.
+    (r4,) = _requests(["r4"], 80, 2, prompt=prompt, prompt_start=16)
+    _run_with_real_rows(r4)
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    engine.worker.flush(timeout_s=5.0)
+    assert engine.hits["r4"] == 64
+
+    engine.worker.close()
+    _check(engine)
+
+
+def test_engine_core_and_gpu_worker_flush_aux_output_on_explicit_call_and_sleep(
+    monkeypatch,
+):
+    """`EngineCore.flush_aux_output()` sends pending metadata with `wait=True`,
+    propagates dropped keys, and `GPUWorker.sleep()` flushes before suspending."""
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    # 1. EngineCore.flush_aux_output() drains metadata + waits + forwards dropped.
+    core = object.__new__(EngineCore)
+    core.vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix="job"
+        )
+    )
+    meta = AuxOutputConnectorMetadata(0, {}, {}, (), object_block_size=_BLOCK)
+    aux_conn = Mock()
+    aux_conn.flush_metadata.return_value = meta
+    core.scheduler = SimpleNamespace(aux_output_connector=aux_conn)
+    rpc_calls: list[tuple[str, Any, Any, Any]] = []
+
+    def _fake_rpc(method, timeout=None, args=(), kwargs=None):
+        rpc_calls.append((method, timeout, args, kwargs))
+        return [(False, ["job/g/dropped-key"]), (False, None)]
+
+    core.batch_queue = None
+    core.deferred_step = None
+    core._checkpoint_state = CheckpointState.RUNNING
+    core.model_executor = SimpleNamespace(collective_rpc=_fake_rpc)
+    assert core.flush_aux_output(timeout_s=30.0) is True
+    assert rpc_calls == [
+        ("flush_aux_output", 35.0, (meta,), {"wait": True, "timeout_s": 30.0})
+    ]
+    aux_conn.objects_dropped.assert_called_once_with(["job/g/dropped-key"])
+
+    # 1b. Worker timeout returns False while still propagating dropped keys.
+    aux_conn.objects_dropped.reset_mock()
+    core.model_executor = SimpleNamespace(
+        collective_rpc=lambda *_a, **_kw: [(True, ["job/g/d-timeout"])]
+    )
+    assert core.flush_aux_output(timeout_s=1.0) is False
+    aux_conn.objects_dropped.assert_called_once_with(["job/g/d-timeout"])
+
+    # 2. WorkerBase.flush_aux_output() applies metadata, waits, returns status.
+    worker_base = object.__new__(WorkerBase)
+    conn = Mock()
+    conn.take_dropped_objects.return_value = ["job/g/d1"]
+    worker_base.model_runner = SimpleNamespace(aux_output_connector=conn)
+    timed_out, dropped = worker_base.flush_aux_output(meta, wait=True, timeout_s=12.0)
+    conn.begin_step.assert_called_once_with(meta)
+    conn.flush.assert_called_once_with(timeout_s=12.0)
+    assert timed_out is False and dropped == ["job/g/d1"]
+
+    # TimeoutError inside worker flush is captured cleanly without losing dropped keys.
+    conn.flush.side_effect = TimeoutError("slow")
+    timed_out2, dropped2 = worker_base.flush_aux_output(meta, wait=True, timeout_s=0.1)
+    assert timed_out2 is True and dropped2 == ["job/g/d1"]
+
+    # 3. GPUWorker.sleep() flushes & reclaims slabs BEFORE suspend().
+    events: list[str] = []
+    gpu_worker = object.__new__(GPUWorker)
+    aux_mock = Mock()
+    aux_mock.flush.side_effect = lambda: events.append("aux_flush")
+    aux_mock.on_sleep.side_effect = lambda: events.append("aux_sleep")
+    gpu_worker.model_runner = SimpleNamespace(
+        aux_output_connector=aux_mock, model=Mock(), extensible_kv_cache=None
+    )
+    gpu_worker._sleep_mode_backend = Mock()
+    gpu_worker._sleep_mode_backend.suspend.side_effect = lambda _d: events.append(
+        "suspend"
+    )
+    gpu_worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker._bound_model_loader", lambda _r: None
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.has_kv_transfer_group", lambda: False
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.torch.accelerator.synchronize", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.torch.accelerator.get_memory_info",
+        lambda: (1000, 2000),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.current_platform",
+        SimpleNamespace(is_rocm=lambda: False),
+    )
+    gpu_worker.sleep(level=1)
+    assert events == ["aux_flush", "aux_sleep", "suspend"]
+
+    # 4. GPUWorker.checkpoint_prepare() flushes aux_connector before suspending state.
+    events.clear()
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.checkpoint_prepare_distributed_state",
+        lambda: events.append("ckpt_dist"),
+    )
+    gpu_worker.checkpoint_prepare()
+    assert events == ["aux_flush", "aux_sleep", "ckpt_dist"]
+
+
+def test_capture_from_prompt_start_same_step_admission_and_preempted_decode_safety():
+    """Audit P0 regressions:
+    1. Same-step waiting siblings `[req1(prompt_start=64), req2(prompt_start=0)]`:
+       `req2` MUST NOT hit `req1`'s newly-admitted unwritten blocks `[0, 64)`.
+    2. Preempted decoding request (`num_output_tokens > 0`, `prompt_start=0`):
+       `_before_unavailable` uses `state.prompt_start`, not `_emit_start`.
+    3. Dropped early block `< emit_first` does not permanently bust cache for
+       later `prompt_start=64` requests.
+    """
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=_BLOCK,
+        num_blocks=64,
+        max_num_batched_tokens=256,
+    )
+    engine = _Engine(scheduler=scheduler)
+    engine.connector = ObjectAuxOutputSchedulerConnector(
+        scheduler.kv_cache_manager, _PREFIX, capture_from_prompt_start=True
+    )
+    scheduler.aux_output_connector = engine.connector
+    prompt = list(range(20, 100))  # 80 tokens -> 5 blocks of 16
+
+    # 1. Enqueue both siblings BEFORE a single schedule() call.
+    r1, r2 = _requests(["r1", "r2"], 80, 1, prompt=prompt, prompt_start=64)
+    assert r2.sampling_params is not None
+    r2.sampling_params.routed_experts_prompt_start = 0
+    engine.scheduler.add_request(r1)
+    engine.scheduler.add_request(r2)
+    out = engine.scheduler.schedule()
+    # r2 MUST recompute from 0 (NOT hit r1's unwritten [0, 64) blocks!).
+    assert engine.hits["r2"] == 0
+    assert out.num_scheduled_tokens["r2"] == 80
+    engine.step(out, engine.complete(out))
+    engine.run()
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    engine.worker.flush(timeout_s=5.0)
+    assert engine.listings["r2"][0][1:] == (0, 16)
+    assert engine.listings["r1"][0][1:] == (64, 80)
+
+    # 2. Preempted request with output tokens must still guard from state.prompt_start.
+    (r_dec,) = _requests(["r-dec"], 40, 20, prompt=prompt[:40], prompt_start=0)
+    engine.connector._requests["r-dec"] = SimpleNamespace(
+        request=r_dec, salt_dir="g_1", prompt_start=0
+    )
+    r_dec.append_output_token_ids([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    # Mark block 2 ([32, 48)) unwritten; _before_unavailable must stop at 32 (not 48).
+    blk2_hash = r_dec.block_hashes[2]
+    engine.connector._unwritten.add(blk2_hash)
+    assert engine.connector.max_cache_hit(r_dec) == 32
+
+    # 3. Dropped block at [0, 16) must not cache-bust a request with prompt_start=64.
+    (r_late,) = _requests(["r-late"], 80, 1, prompt=prompt, prompt_start=64)
+    engine.connector._dropped.add(r_late.block_hashes[0])
+    assert engine.connector.max_cache_hit(r_late) == 79
+
+    engine.worker.close()
+    _check(engine)
+
+
+def test_engine_core_flush_drains_async_batch_queue():
+    """`EngineCore.flush_aux_output()` drains already-queued async steps in
+    `batch_queue` before calling `flush_metadata()` and worker `flush`."""
+    from collections import deque
+    from concurrent.futures import Future
+
+    core = object.__new__(EngineCore)
+    core.vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix="job"
+        )
+    )
+    core._checkpoint_state = CheckpointState.RUNNING
+    core.deferred_step = None
+    core._weight_version = None
+    core.aborts_queue = queue.Queue()
+    core.output_queue = queue.Queue()
+
+    events: list[str] = []
+    meta = AuxOutputConnectorMetadata(0, {}, {}, (), object_block_size=_BLOCK)
+    aux_conn = Mock()
+    aux_conn.flush_metadata.side_effect = lambda: events.append("flush_meta") or meta
+
+    sched = Mock()
+    sched.aux_output_connector = aux_conn
+
+    def _update(so, mo):
+        events.append("update_from_output")
+        return {0: SimpleNamespace(outputs=["out"], finished_requests=set())}
+
+    sched.update_from_output.side_effect = _update
+    core.scheduler = sched
+    core._untimed_iteration_details = lambda _so: None
+    core._attach_iteration_details = lambda _o, _d: None
+    core._attach_weight_version = lambda _o: None
+    core.model_executor = SimpleNamespace(
+        collective_rpc=lambda *_a, **_kw: events.append("rpc_flush") or [(False, None)]
+    )
+
+    fut: Future[Any] = Future()
+    fut.set_result(Mock())
+    core.batch_queue = deque([(fut, Mock(), fut)])
+
+    assert core.flush_aux_output(timeout_s=5.0) is True
+    assert events == ["update_from_output", "flush_meta", "rpc_flush"]
+    assert not core.batch_queue
+    assert not core.output_queue.empty()
+
+    # InprocClient (no output_queue) buffers drained outputs for next step.
+    del core.output_queue
+    fut2: Future[Any] = Future()
+    fut2.set_result(Mock())
+    core.batch_queue = deque([(fut2, Mock(), fut2)])
+    assert core.flush_aux_output(timeout_s=5.0) is True
+    drained_out, executed = core.step_with_batch_queue()
+    assert drained_out is not None and 0 in drained_out and not executed
+
+
+def test_cow_rollback_of_sent_block_defers_mr_release():
+    """CoW rollback on a block already handed to the writer queues the old MR
+    buffer into `deferred_sent` rather than leaking arena memory."""
+    from vllm.distributed.aux_output_connector.worker import _HostArrayPool, _ObjectRun
+
+    pool = _HostArrayPool(max_bytes=1024 * 1024)
+    run = _ObjectRun(block_size=4, array_pool=pool)
+    run.add(
+        0,
+        {
+            "token_ids": np.arange(4, dtype=np.int32),
+            "routed_experts": np.zeros((4, 2), dtype=np.uint8),
+        },
+    )
+    old_arrays = list(run.blocks[0].values())
+    run.sent_blocks.add(0)
+    deferred_sent: list[np.ndarray] = []
+    run.add(
+        2,
+        {
+            "token_ids": np.arange(2, 4, dtype=np.int32),
+            "routed_experts": np.ones((2, 2), dtype=np.uint8),
+        },
+        deferred_sent=deferred_sent,
+    )
+    assert len(deferred_sent) == len(old_arrays)
+    assert {id(a) for a in deferred_sent} == {id(a) for a in old_arrays}
+    pool.release(deferred_sent)
+    pool.clear()
+
+
+def test_flush_aux_output_http_router():
+    """`POST /flush_aux_output` returns 200 on success, 422 on invalid
+    `timeout_s`, and 504 on `TimeoutError`."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm.entrypoints.serve.dev.cache.api_router import attach_router
+
+    seen: list[float | None] = []
+
+    class _FakeEngineClient:
+        def __init__(self) -> None:
+            self.fail_timeout = False
+
+        async def flush_aux_output(self, timeout_s: float | None = None) -> None:
+            seen.append(timeout_s)
+            if self.fail_timeout:
+                raise TimeoutError("flush timed out")
+
+    app = FastAPI()
+    client_stub = _FakeEngineClient()
+    app.state.engine_client = client_stub
+    attach_router(app)
+    http = TestClient(app)
+
+    r_ok = http.post("/flush_aux_output?timeout_s=12.5")
+    assert r_ok.status_code == 200
+    assert seen == [12.5]
+
+    for bad in ("inf", "nan", "-1"):
+        r_bad = http.post(f"/flush_aux_output?timeout_s={bad}")
+        assert r_bad.status_code == 422
+
+    client_stub.fail_timeout = True
+    r_to = http.post("/flush_aux_output?timeout_s=0.1")
+    assert r_to.status_code == 504
+    assert "timed out" in r_to.json()["detail"]
+
+
+def test_full_block_rollback_releases_mr_pool_without_leak():
+    """Full-block rollback in `_ObjectRun.add` drops and recycles the old
+    pooled block without a wasted CoW copy or arena leak."""
+    from vllm.distributed.aux_output_connector.worker import _HostArrayPool, _ObjectRun
+
+    pool = _HostArrayPool(max_bytes=1024 * 1024)
+    run = _ObjectRun(block_size=4, array_pool=pool)
+    run.add(
+        0,
+        {
+            "token_ids": np.arange(4, dtype=np.int32),
+            "routed_experts": np.zeros((4, 2), dtype=np.uint8),
+        },
+    )
+    first_ids = {id(a) for a in run.blocks[0].values()}
+    # Unsent full-block rollback must return arrays straight to `pool._free`.
+    run.add(
+        0,
+        {
+            "token_ids": np.arange(10, 14, dtype=np.int32),
+            "routed_experts": np.ones((4, 2), dtype=np.uint8),
+        },
+    )
+    # Reused immediately from pool._free — exact same array objects!
+    assert {id(a) for a in run.blocks[0].values()} == first_ids
+
+    # Sent full-block rollback defers old arrays without leaking new ones.
+    old_sent = {id(a) for a in run.blocks[0].values()}
+    run.sent_blocks.add(0)
+    deferred: list[np.ndarray] = []
+    run.add(
+        0,
+        {
+            "token_ids": np.arange(20, 24, dtype=np.int32),
+            "routed_experts": np.full((4, 2), 2, dtype=np.uint8),
+        },
+        deferred_sent=deferred,
+    )
+    assert {id(a) for a in deferred} == old_sent
+    assert {id(a) for a in run.blocks[0].values()}.isdisjoint(old_sent)
+    pool.release(deferred)
+    pool.clear()
+
+
+def test_hybrid_partial_hash_hits_lookahead_and_unwritten_pruning():
+    """Hybrid model fixes:
+    1. `num_hash_lookahead_tokens > 0`: delayed trailing prompt hash is marked
+       in `_unwritten` once available.
+    2. `enable_partial_hash_hits=True` (`_object_size < _block_size`): sub-block
+       `_unwritten` hashes stay protected while enclosing full block is cached,
+       and prune once evicted.
+    3. Non-downward-closed group (`_has_downward_closed_group=False`) skips
+       cache-based pruning.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    cached: set[bytes] = set()
+    kv_mgr = SimpleNamespace(
+        enable_caching=True,
+        enable_partial_hash_hits=True,
+        group_block_sizes=[32],
+        hash_block_size=16,
+        kv_cache_config=SimpleNamespace(
+            num_blocks=16,
+            kv_cache_groups=[
+                SimpleNamespace(
+                    manager_cls=FullAttentionManager,
+                    prefix_cacheable=True,
+                    prefix_replay_tokens=0,
+                )
+            ],
+        ),
+        has_cached_block=lambda h, gid: h in cached,
+    )
+    conn = ObjectAuxOutputSchedulerConnector(
+        kv_mgr, _PREFIX, capture_from_prompt_start=True
+    )
+    assert conn._has_downward_closed_group is True
+    assert conn._object_size == 16 and conn._block_size == 32
+
+    h0, h1, h2 = b"\x01" * 32, b"\x02" * 32, b"\x03" * 32
+    req = SimpleNamespace(
+        request_id="r1",
+        cache_salt=None,
+        num_prompt_tokens=32,
+        num_tokens=33,
+        num_computed_tokens=0,
+        num_in_flight_tokens=0,
+        num_stale_output_tokens=0,
+        block_hashes=[h0],  # h1 delayed by lookahead!
+        sampling_params=SimpleNamespace(routed_experts_prompt_start=32),
+        is_finished=lambda: False,
+    )
+    conn._start_run(req)
+    assert h0 in conn._unwritten and h1 not in conn._unwritten
+    assert conn._requests["r1"].unwritten_marked == 16
+    assert conn._requests["r1"].unwritten_end == 32
+
+    # Lookahead token arrives -> h1 now hashed -> _take_object_metadata marks h1!
+    req.block_hashes = [h0, h1]
+    conn._take_object_metadata()
+    assert h1 in conn._unwritten
+    assert conn._requests["r1"].unwritten_marked == 32
+
+    # Finish request so h0/h1 are no longer active; enclosing full block h1 is
+    # cached in GPU (h0 itself is NOT directly in FullAttentionManager cache!).
+    req.num_computed_tokens = 32
+    req.is_finished = lambda: True
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    conn.request_finished(req)
+    assert conn._unwritten_enclosing[h0] == h1
+    cached.add(h1)
+
+    # Force prune: h0 MUST be kept because its enclosing full block h1 is cached!
+    conn._unwritten.update((i + 10).to_bytes(32, "big") for i in range(9000))
+    dummy_req = SimpleNamespace(block_hashes=[h2])
+    conn._maybe_prune_unwritten(dummy_req)
+    assert h0 in conn._unwritten and h1 in conn._unwritten
+    assert len(conn._unwritten) == 2
+
+    # Once h1 is evicted from GPU cache, both h0 and h1 prune cleanly!
+    cached.clear()
+    conn._unwritten.update((i + 10000).to_bytes(32, "big") for i in range(9000))
+    conn._maybe_prune_unwritten(dummy_req)
+    assert h0 not in conn._unwritten and h1 not in conn._unwritten
+
+    # Non-downward-closed group (e.g. pure SWA / pure Mamba) must NOT prune.
+    conn._has_downward_closed_group = False
+    conn._unwritten.add(h0)
+    conn._unwritten.update((i + 20000).to_bytes(32, "big") for i in range(9000))
+    conn._maybe_prune_unwritten(dummy_req)
+    assert h0 in conn._unwritten
+
+
+def test_engine_core_flush_timeout_validation_and_checkpoint_skip():
+    core = object.__new__(EngineCore)
+    core.vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix="job"
+        )
+    )
+    core._checkpoint_state = CheckpointState.PREPARED
+    core.model_executor = SimpleNamespace(_checkpoint_active=False)
+
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            core.flush_aux_output(timeout_s=bad)
+    # Prepared checkpoint skips RPC cleanly.
+    assert core.flush_aux_output(timeout_s=1.0) is True

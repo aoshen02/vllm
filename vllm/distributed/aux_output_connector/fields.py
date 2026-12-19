@@ -31,6 +31,8 @@ class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
     hidden_states: torch.Tensor | None = None
+    row_indices: slice | torch.Tensor | None = None
+    hidden_states_detached: bool = False
 
 
 FieldSnapshot = Callable[
@@ -52,29 +54,57 @@ class FieldSpec:
         return self.bind(model, vllm_config)
 
 
-def snapshot_field_tensor(
+def _select_rows(
     field: str,
     tensor: torch.Tensor,
     num_rows: int,
-) -> tuple[torch.Tensor, dict[str, str]]:
-    """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
+    row_indices: slice | torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
+    """Select active rows of `tensor` before GPU cloning or LM-head compute.
 
-    NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
-    int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
-    restoration by `read_aux_tensors(_batch)`.
+    Returns `(selected, already_cloned)`.
     """
     if num_rows < 0 or num_rows > tensor.shape[0]:
         raise ValueError(
             f"aux field {field!r} requested {num_rows} rows, "
             f"but tensor only has {tensor.shape[0]} rows."
         )
-    rows = tensor[:num_rows]
+    prefix = tensor[:num_rows]
+    if row_indices is None:
+        return prefix, False
+    if isinstance(row_indices, slice):
+        return prefix[row_indices], False
+    idx = (
+        row_indices
+        if row_indices.device == prefix.device
+        else row_indices.to(device=prefix.device)
+    )
+    return prefix.index_select(0, idx), True
+
+
+def snapshot_field_tensor(
+    field: str,
+    tensor: torch.Tensor,
+    num_rows: int,
+    *,
+    row_indices: slice | torch.Tensor | None = None,
+    already_detached: bool = False,
+) -> tuple[torch.Tensor, dict[str, str]]:
+    """Copy the active rows of `tensor` into a contiguous GPU snapshot.
+
+    NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
+    int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
+    restoration by `read_aux_tensors(_batch)`.
+    """
+    rows, already_cloned = _select_rows(field, tensor, num_rows, row_indices)
     dtype_name = str(rows.dtype).removeprefix("torch.")
-    if rows.dtype == torch.bfloat16:
-        rows = rows.view(torch.int16)
-    return rows.clone(memory_format=torch.contiguous_format), {
-        f"{field}_dtype": dtype_name
-    }
+    if (already_cloned or already_detached) and rows.is_contiguous():
+        snapshot = rows
+    else:
+        snapshot = rows.clone(memory_format=torch.contiguous_format)
+    if snapshot.dtype == torch.bfloat16:
+        snapshot = snapshot.view(torch.int16)
+    return snapshot, {f"{field}_dtype": dtype_name}
 
 
 def _snapshot_hidden_states(
@@ -83,7 +113,14 @@ def _snapshot_hidden_states(
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
+    tensor, meta = snapshot_field_tensor(
+        HIDDEN_STATES,
+        ctx.hidden_states,
+        num_rows,
+        row_indices=ctx.row_indices,
+        already_detached=ctx.hidden_states_detached
+        and (ctx.row_indices is None or isinstance(ctx.row_indices, slice)),
+    )
     return {HIDDEN_STATES: tensor}, meta
 
 
@@ -194,15 +231,11 @@ def _bind_topk_logprobs(
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         if ctx.hidden_states is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
-        if num_rows < 0 or num_rows > ctx.hidden_states.shape[0]:
-            raise ValueError(
-                f"aux field {TOPK_LOGPROBS!r} requested {num_rows} rows, "
-                f"but hidden_states only has {ctx.hidden_states.shape[0]} rows."
-            )
+        rows, _ = _select_rows(
+            TOPK_LOGPROBS, ctx.hidden_states, num_rows, ctx.row_indices
+        )
         return (
-            _compute_topk_logprobs(
-                logits_processor, lm_head, ctx.hidden_states[:num_rows], k, chunk_size
-            ),
+            _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size),
             {},
         )
 
@@ -242,10 +275,29 @@ class AuxFieldCapturer:
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         """Capture stable GPU snapshots and metadata for all bound fields."""
         capture_ctx = ctx if ctx is not None else FieldCaptureContext()
+        effective_rows = num_rows
+        if (
+            len(self._snapshots) > 1
+            and self._snapshots.keys() <= {HIDDEN_STATES, TOPK_LOGPROBS}
+            and capture_ctx.hidden_states is not None
+            and isinstance(capture_ctx.row_indices, torch.Tensor)
+        ):
+            selected_hs, _ = _select_rows(
+                HIDDEN_STATES,
+                capture_ctx.hidden_states,
+                num_rows,
+                capture_ctx.row_indices,
+            )
+            capture_ctx = FieldCaptureContext(
+                hidden_states=selected_hs,
+                row_indices=None,
+                hidden_states_detached=True,
+            )
+            effective_rows = selected_hs.shape[0]
         tensors: dict[str, torch.Tensor] = {}
         metadata: dict[str, str] = {}
         for take in self._snapshots.values():
-            field_tensors, meta = take(num_rows, capture_ctx)
+            field_tensors, meta = take(effective_rows, capture_ctx)
             tensors.update(field_tensors)
             if meta:
                 metadata.update(meta)

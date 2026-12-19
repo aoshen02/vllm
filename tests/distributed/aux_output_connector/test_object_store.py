@@ -2150,6 +2150,8 @@ def test_fast_safetensors_rejects_non_dict_metadata_and_bool_offsets():
         payload = len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 4
         with pytest.raises(ValueError):
             _fast_safetensors_load(payload)
+
+
 def test_read_aux_fields_single_pass_cp_out_and_validation():
     import torch
 
@@ -2475,3 +2477,288 @@ def test_read_aux_fields_single_pass_cp_out_and_validation():
     mr_store.close()
 
     writer.close()
+
+
+@pytest.mark.parametrize("use_mr", [False, True], ids=["standard", "mr-pipeline"])
+def test_aux_object_writer_flush_drains_in_flight_writes_and_timeout(use_mr):
+    """`AuxObjectWriter.flush()` blocks until all prior async puts (including
+    Stage-2 MR RDMA sends) complete, returns immediately when idle, raises
+    `TimeoutError` on timeout, and handles closed writers cleanly."""
+    gate = threading.Event()
+    started = threading.Event()
+
+    if use_mr:
+        native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
+        orig_put = native.batch_put_from
+
+        def gated_put(keys, ptrs, sizes, config):
+            started.set()
+            assert gate.wait(5.0)
+            return orig_put(keys, ptrs, sizes, config)
+
+        native.batch_put_from = gated_put
+    else:
+        store = DictObjectStore()
+        orig_put_batch = store.put_batch
+
+        def gated_put_batch(keys, values):
+            started.set()
+            assert gate.wait(5.0)
+            return orig_put_batch(keys, values)
+
+        store.put_batch = gated_put_batch  # type: ignore[method-assign]
+
+    writer = AuxObjectWriter(store, timeout_s=10.0)
+    try:
+        # Idle flush returns immediately.
+        writer.flush(timeout_s=1.0)
+        with pytest.raises(ValueError, match="non-negative"):
+            writer.flush(timeout_s=-1.0)
+
+        done_cb = threading.Event()
+        writer.put(
+            [
+                (
+                    "job/g/flush-0",
+                    {
+                        "routed_experts": _rows(0, 4),
+                        "token_ids": np.arange(4, dtype=np.int32),
+                    },
+                    {"start": "0"},
+                )
+            ],
+            on_done=done_cb.set,
+        )
+        assert started.wait(2.0)
+
+        # While the put is blocked, a short flush times out cleanly.
+        with pytest.raises(TimeoutError):
+            writer.flush(timeout_s=0.05)
+
+        # Release the store asynchronously; flush() must block until the put
+        # and its on_done callback have both finished.
+        timer = threading.Timer(0.1, gate.set)
+        timer.start()
+        try:
+            writer.flush(timeout_s=5.0)
+        finally:
+            timer.cancel()
+        assert done_cb.is_set()
+        np.testing.assert_array_equal(
+            read_aux_rows(store, ["job/g/flush-0"], "routed_experts", timeout_s=0.0),
+            _rows(0, 4),
+        )
+    finally:
+        gate.set()
+        writer.close()
+
+    # Flushing an already-closed writer returns cleanly without hanging.
+    writer.flush(timeout_s=1.0)
+    if use_mr:
+        store.close()
+
+
+def test_writer_flush_idle_expire_past_barrier_sender_crash_and_hybrid_mr():
+    """Cover P0/P1 writer hardening:
+    1. `flush(timeout_s=0.0)` succeeds immediately when writer is idle.
+    2. `_expire()` expires stale data batches behind a callback-only barrier.
+    3. `_sender_thread` fatal crash wakes `flush()` with `RuntimeError`.
+    4. Hybrid zero-copy multi-MR keeps MR arrays zero-copy even if one array
+       spilled to heap, without promoting Write MR slabs to 64 MiB.
+    """
+    # 1. Idle flush(timeout_s=0.0) returns immediately.
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    try:
+        writer.flush(timeout_s=0.0)
+    finally:
+        writer.close()
+
+    # 2. _expire() scans past callback-only (deadline=inf) barriers without HOL block.
+    gate = threading.Event()
+    started = threading.Event()
+    slow_store = DictObjectStore()
+    orig_put = slow_store.put_batch
+
+    def _blocked_put(keys, values):
+        started.set()
+        gate.wait(5.0)
+        return orig_put(keys, values)
+
+    slow_store.put_batch = _blocked_put  # type: ignore[method-assign]
+    w_exp = AuxObjectWriter(slow_store, timeout_s=0.05)
+    try:
+        cb_done = threading.Event()
+        dropped_cb = threading.Event()
+        w_exp.put(
+            [
+                (
+                    "job/g/b0",
+                    {
+                        "routed_experts": _rows(0, 4),
+                        "token_ids": np.arange(4, dtype=np.int32),
+                    },
+                    {"start": "0"},
+                )
+            ]
+        )
+        assert started.wait(2.0)
+        # Queue a callback barrier BEFORE a second data batch.
+        w_exp.enqueue_callback(cb_done.set)
+        w_exp.put(
+            [
+                (
+                    "job/g/b1",
+                    {
+                        "routed_experts": _rows(4, 4),
+                        "token_ids": np.arange(4, 8, dtype=np.int32),
+                    },
+                    {"start": "4"},
+                )
+            ],
+            on_done=dropped_cb.set,
+        )
+        time.sleep(0.08)
+        # Trigger _expire under lock; b1 must expire even though cb_done sits ahead,
+        # while its on_done callback stays FIFO behind in-flight b0 (preventing
+        # premature release of RDMA buffers).
+        expired_cbs: list[object] = []
+        with w_exp._cond:
+            w_exp._expire(time.monotonic(), expired_cbs)
+        for cb in expired_cbs:
+            cb()
+        assert "job/g/b1" in w_exp.take_dropped()
+        assert not dropped_cb.is_set()
+        assert not cb_done.is_set()
+        gate.set()
+        w_exp.flush(timeout_s=5.0)
+        assert cb_done.is_set()
+        assert dropped_cb.is_set()
+    finally:
+        gate.set()
+        w_exp.close()
+
+    # 1b. Non-finite timeout_s raises ValueError in Python callers.
+    with pytest.raises(ValueError, match="finite"):
+        w_exp.flush(timeout_s=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        w_exp.flush(timeout_s=float("inf"))
+
+    # 3. _sender_thread fatal crash fails flush() loudly, fails-fast put(), and
+    #    exits _run() cleanly without deadlocking on _free_mr_slots.
+    native, mr_store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    w_crash = AuxObjectWriter(mr_store, timeout_s=5.0)
+    try:
+
+        def _boom():
+            raise RuntimeError("sender boom")
+
+        w_crash.enqueue_callback(_boom)
+        with pytest.raises(RuntimeError, match="background thread failed"):
+            w_crash.flush(timeout_s=5.0)
+        cb_ran = threading.Event()
+        w_crash.put(
+            [("job/g/after-crash", {"routed_experts": _rows(0, 4)}, {"start": "0"})],
+            on_done=cb_ran.set,
+        )
+        assert cb_ran.is_set()
+        assert "job/g/after-crash" in w_crash.take_dropped()
+        w_crash.close()
+        assert not w_crash.is_alive()
+    finally:
+        w_crash.close()
+        mr_store.close()
+
+    # 4. Hybrid zero-copy multi-MR: MR array + non-MR spillover array in one batch.
+    import ctypes
+
+    native2, mr_store2 = _make_fake_mr_store(mr_put=True, mr_get=True)
+    multi_calls = [0]
+
+    def _multi_put(keys, all_ptrs, all_sizes, _cfg):
+        multi_calls[0] += 1
+        for k, ptrs, sizes in zip(keys, all_ptrs, all_sizes, strict=True):
+            native2.objects[k] = b"".join(
+                ctypes.string_at(p, sz) for p, sz in zip(ptrs, sizes, strict=True)
+            )
+        return [0] * len(keys)
+
+    native2.batch_put_from_multi_buffers = _multi_put
+    mr_store2._supports_mr_multi_put = True
+    from vllm.distributed.aux_output_connector.object_store import (
+        _MR_HEADER_SLAB_FLOOR_BYTES,
+    )
+    from vllm.distributed.aux_output_connector.worker import _HostArrayPool
+
+    pool = _HostArrayPool(max_bytes=2 * 1024 * 1024)
+    pool.attach_mr_store(mr_store2)
+    w_hyb = AuxObjectWriter(mr_store2, timeout_s=5.0)
+    try:
+        mr_arr = pool.acquire((4, 2, 3), np.dtype(np.uint8))
+        np.copyto(mr_arr, _rows(0, 4))
+        heap_tids = np.arange(4, dtype=np.int32)  # NOT in MR arena
+        w_hyb.put(
+            [
+                (
+                    "job/g/hyb-0",
+                    {"routed_experts": mr_arr, "token_ids": heap_tids},
+                    {"start": "0"},
+                )
+            ]
+        )
+        w_hyb.flush(timeout_s=5.0)
+        assert multi_calls[0] == 1
+        assert native2.mr_put_calls == 0
+        # Write MR slab stayed small (header + small spillover), NOT 64 MiB!
+        assert all(
+            s.nbytes <= max(_MR_HEADER_SLAB_FLOOR_BYTES, 1024 * 1024)
+            for s in mr_store2._write_mr_slabs.values()
+        )
+        got, tids, pos = read_aux_spans(mr_store2, [("job/g/hyb-0", 0, 4)])
+        np.testing.assert_array_equal(got, _rows(0, 4))
+        np.testing.assert_array_equal(tids, heap_tids)
+        np.testing.assert_array_equal(pos, np.arange(4))
+
+        # 5. Accepting None elements in `out` matches read_aux_fields_batch.
+        from vllm.distributed.aux_output_connector.object_store import (
+            read_aux_spans_batch,
+        )
+
+        res_none = read_aux_spans_batch(
+            mr_store2, [[("job/g/hyb-0", 0, 4)]], field="routed_experts", out=[None]
+        )
+        np.testing.assert_array_equal(res_none[0][0], _rows(0, 4))
+    finally:
+        w_hyb.close()
+        pool.clear()
+        mr_store2.close()
+
+    # 6. Adaptive batch_is_exist backoff skips probes after 16 miss batches.
+    probe_calls = [0]
+
+    class _CountingStore(DictObjectStore):
+        def batch_is_exist(self, keys):
+            probe_calls[0] += 1
+            return [k in self.objects for k in keys]
+
+    c_store = _CountingStore()
+    w_dedup = AuxObjectWriter(c_store, timeout_s=5.0, dedup_existing=True)
+    try:
+        for i in range(25):
+            w_dedup.put(
+                [
+                    (
+                        f"job/g/uniq-{i}",
+                        {
+                            "routed_experts": _rows(0, 4),
+                            "token_ids": np.arange(4, dtype=np.int32),
+                        },
+                        {"start": "0"},
+                    )
+                ]
+            )
+            w_dedup.flush(timeout_s=5.0)
+        # First 16 miss batches probed, remaining 9 skipped via circuit-breaker.
+        assert probe_calls[0] == 16
+    finally:
+        w_dedup.close()

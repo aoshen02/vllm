@@ -317,7 +317,8 @@ class KVCacheManager:
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
-        return self.block_pool.get_cached_block(block_hash, [group_id]) is not None
+        pool = self.coordinator.single_type_managers[group_id].block_pool
+        return pool.get_cached_block(block_hash, [group_id]) is not None
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.

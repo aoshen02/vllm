@@ -760,3 +760,195 @@ def test_topk_tp_chunk_size_and_multi_step_rejection_with_all_fields(monkeypatch
         verify_aux_rows(tids_all[:8].numpy(), np.arange(8), got_tids, got_pos)
     finally:
         worker.close()
+
+
+def test_pre_snapshot_row_trimming_mixed_batch_and_tp_lockstep(monkeypatch):
+    """`capture_from_prompt_start` trims prompt rows BEFORE GPU snapshot and
+    LM-head top-k compute across chunked prefill, mixed batches (contiguous
+    slice and non-contiguous index_select), and non-owning TP ranks."""
+    store = DictObjectStore()
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.create_aux_object_store",
+        lambda _name, _extra: store,
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+
+    k = 3
+    vocab = 32
+    hidden_dim = 8
+    cfg = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        return_topk_logprobs=k,
+        object_key_prefix="trim-test",
+        capture_from_prompt_start=True,
+    )
+    model_tp0, lp_tp0, _ = _make_lm_model(
+        hidden_dim=hidden_dim, vocab_size=vocab, tp_size=2
+    )
+    model_tp1, lp_tp1, _ = _make_lm_model(
+        hidden_dim=hidden_dim, vocab_size=vocab, tp_size=2
+    )
+
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    w_tp0 = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(cfg),  # type: ignore[arg-type]
+        model=model_tp0,
+    )
+    w_tp0.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=False),
+    )
+    w_tp1 = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(cfg),  # type: ignore[arg-type]
+        model=model_tp1,
+    )
+    w_tp1.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+
+    try:
+        meta_start = AuxOutputConnectorMetadata(
+            generation=0,
+            requests={},
+            block_hashes={},
+            finished_requests=(),
+            object_runs=["req-a", "req-b", "req-c"],
+            object_block_size=4,
+            object_run_starts={"req-a": 8, "req-b": 12, "req-c": 4},
+        )
+        w_tp0.begin_step(meta_start)
+        w_tp1.begin_step(meta_start)
+
+        # Step 1: all tokens fall before capture_start -> 0 rows snapshotted
+        # on both TP ranks.
+        hs_skip = torch.randn((8, hidden_dim), dtype=torch.bfloat16)
+        batch_skip = SimpleNamespace(
+            req_ids=["req-a", "req-b"],
+            query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+            num_computed_tokens_np=np.array([0, 0], dtype=np.int32),
+            input_ids=torch.arange(8, dtype=torch.int32),
+        )
+        assert (
+            w_tp0.prepare_output(
+                batch_skip,  # type: ignore[arg-type]
+                FieldCaptureContext(hidden_states=hs_skip),
+            )
+            is None
+        )
+        assert (
+            w_tp1.prepare_output(
+                batch_skip,  # type: ignore[arg-type]
+                FieldCaptureContext(hidden_states=hs_skip),
+            )
+            is None
+        )
+        assert lp_tp0.call_row_counts == []
+        assert lp_tp1.call_row_counts == []
+
+        # Step 2: non-contiguous mixed batch:
+        # - req-a at [8, 12): KEEP all 4 rows (batch [0, 4))
+        # - req-b at [4, 12): SKIP all 8 rows (batch [4, 12), capture_start=12)
+        # - req-c at [2, 8):  KEEP trailing 4 rows [4, 8) (batch [14, 18))
+        # Total kept = 8 out of 18 rows!
+        hs_mix = torch.randn((18, hidden_dim), dtype=torch.bfloat16)
+        tids_mix = torch.arange(200, 218, dtype=torch.int32)
+        batch_mix = SimpleNamespace(
+            req_ids=["req-a", "req-b", "req-c"],
+            query_start_loc_np=np.array([0, 4, 12, 18], dtype=np.int32),
+            num_computed_tokens_np=np.array([8, 4, 2], dtype=np.int32),
+            input_ids=tids_mix,
+        )
+        p0 = w_tp0.prepare_output(
+            batch_mix,  # type: ignore[arg-type]
+            FieldCaptureContext(hidden_states=hs_mix),
+        )
+        p1 = w_tp1.prepare_output(
+            batch_mix,  # type: ignore[arg-type]
+            FieldCaptureContext(hidden_states=hs_mix),
+        )
+        assert p0 is not None and p1 is None
+        # Both TP ranks executed top-k on ONLY the 8 kept rows in lockstep!
+        assert lp_tp0.call_row_counts == [8]
+        assert lp_tp1.call_row_counts == [8]
+        assert p0.field_tensors_gpu[HIDDEN_STATES].shape == (8, hidden_dim)
+        assert p0.input_ids_gpu is not None and p0.input_ids_gpu.shape == (8,)
+
+        p0.enqueue_cpu_copy(
+            np.array([1, 0, 1], dtype=np.int32), np.array([0, 0, 0], dtype=np.int32)
+        )
+        w_tp0.process_output(p0)
+
+        spans_a = [("trim-test/g/a_b2", 8, 12)]
+        spans_c = [("trim-test/g/c_b1", 4, 8)]
+        meta_end = AuxOutputConnectorMetadata(
+            generation=0,
+            requests={},
+            block_hashes={},
+            finished_requests=("req-a", "req-b", "req-c"),
+            object_writes={"req-a": spans_a, "req-c": spans_c},
+        )
+        w_tp0.begin_step(meta_end)
+        w_tp1.begin_step(meta_end)
+        assert w_tp0._writer is not None
+        w_tp0.flush(timeout_s=5.0)
+        assert w_tp0._run_starts == {}
+        assert w_tp1._run_starts == {}
+
+        got_a, tids_a, pos_a = read_aux_tensors(store, spans_a, HIDDEN_STATES)
+        got_c, tids_c, pos_c = read_aux_tensors(store, spans_c, HIDDEN_STATES)
+        assert torch.equal(got_a, hs_mix[0:4])
+        assert torch.equal(got_c, hs_mix[14:18])
+        verify_aux_rows(tids_mix[0:4].numpy(), np.arange(8, 12), tids_a, pos_a)
+        verify_aux_rows(tids_mix[14:18].numpy(), np.arange(4, 8), tids_c, pos_c)
+    finally:
+        w_tp0.close()
+        w_tp1.close()
+
+
+def test_fields_non_contiguous_bf16_and_dedup_gather_with_bounds():
+    """`snapshot_field_tensor` handles non-contiguous bfloat16 rows and respects
+    `num_rows` bounds with `row_indices`; `AuxFieldCapturer.snapshot` gathers
+    `hidden_states` once when multiple fields share tensor `row_indices`."""
+    from vllm.distributed.aux_output_connector.fields import snapshot_field_tensor
+
+    # Non-contiguous bfloat16 tensor (transposed) must not fail `.view(int16)`.
+    base = torch.randn((8, 6), dtype=torch.bfloat16).t()  # shape (6, 8), non-contig
+    assert not base.is_contiguous()
+    snap, meta = snapshot_field_tensor(HIDDEN_STATES, base, 4, row_indices=slice(1, 4))
+    assert meta == {f"{HIDDEN_STATES}_dtype": "bfloat16"}
+    assert snap.dtype == torch.int16 and snap.is_contiguous()
+    assert torch.equal(snap.view(torch.bfloat16), base[1:4])
+
+    # Open-ended slice must still respect `num_rows` boundary (no stale padding).
+    padded = torch.arange(20, dtype=torch.float32).view(10, 2)
+    snap_bounded, _ = snapshot_field_tensor(
+        HIDDEN_STATES, padded, 4, row_indices=slice(2, None)
+    )
+    assert torch.equal(snap_bounded, padded[2:4])
+
+    # Multiple fields with tensor row_indices share one pre-gathered hidden_states.
+    model, lp, _ = _make_lm_model(hidden_dim=8, vocab_size=32, tp_size=1)
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            enable_return_hidden_states=True,
+            return_topk_logprobs=4,
+            object_key_prefix="dedup-test",
+        )
+    )
+    capturer = AuxFieldCapturer(model, cfg)  # type: ignore[arg-type]
+    hs = torch.randn((10, 8), dtype=torch.bfloat16)
+    idx = torch.tensor([1, 3, 7], dtype=torch.long)
+    tensors, meta2 = capturer.snapshot(
+        8, FieldCaptureContext(hidden_states=hs, row_indices=idx)
+    )
+    assert lp.call_row_counts == [3]
+    assert meta2 == {f"{HIDDEN_STATES}_dtype": "bfloat16"}
+    assert torch.equal(tensors[HIDDEN_STATES].view(torch.bfloat16), hs[idx])
+    assert tensors[TOPK_TOKEN_IDS].shape == (3, 4)
+    assert tensors[TOPK_LOGPROBS].shape == (3, 4)

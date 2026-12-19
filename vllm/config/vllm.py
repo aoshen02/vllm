@@ -1472,6 +1472,14 @@ class VllmConfig:
                 "prefill context parallelism (PCP > 1): auxiliary capture "
                 "does not gather PCP-sharded token rows."
             )
+        if (
+            self.aux_output_config.capture_from_prompt_start
+            and self.kv_transfer_config is not None
+        ):
+            raise ValueError(
+                "AuxOutputConfig.capture_from_prompt_start is incompatible with "
+                "an external KV connector (kv_transfer_config)."
+            )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""

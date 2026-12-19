@@ -302,13 +302,13 @@ class MooncakeAuxObjectStore:
         get_size = getattr(self._store, "get_size", None)
         max_sz = 0
         if callable(get_size):
-            # Probe at most 2 keys (first + last) to minimize master RTTs while
-            # avoiding latching on a single small tail-* object.
-            probe_keys = (
-                (sample_keys[0], sample_keys[-1])
-                if len(sample_keys) > 1
-                else (sample_keys[0],)
-            )
+            # Probe at most 2 keys, preferring full-block (non-tail) objects so
+            # chunk 0 does not latch on small tail-* sizes and fall back.
+            non_tail = [
+                k for k in sample_keys if not k.rpartition("/")[2].startswith("tail-")
+            ]
+            pool = non_tail or sample_keys
+            probe_keys = (pool[0], pool[-1]) if len(pool) > 1 else (pool[0],)
             for k in probe_keys:
                 try:
                     sz = int(get_size(k))

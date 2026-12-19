@@ -280,9 +280,10 @@ class BaseRouter(FusedMoERouter):
             hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids
         )
 
-        # Capture logical ids before EPLB mapping.
+        # Capture logical routed-expert ids before EPLB mapping, excluding any
+        # fused shared-expert columns appended by subclasses.
         if self.capture_fn is not None:
-            self.capture_fn(topk_ids)
+            self.capture_fn(topk_ids[:, : self.top_k])
 
         # Step 3: Apply EPLB mapping
         topk_ids = self._apply_eplb_mapping(topk_ids)

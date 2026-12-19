@@ -2509,9 +2509,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
-            pending_aux_output = self.aux_output_connector.prepare_output(
-                input_batch, FieldCaptureContext(hidden_states=hidden_states)
+            eager_only = (
+                self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
             )
+            pending_aux_output = self.aux_output_connector.prepare_output(
+                input_batch,
+                FieldCaptureContext(
+                    hidden_states=hidden_states,
+                    hidden_states_detached=eager_only,
+                ),
+            )
+            if pending_aux_output is None:
+                model_runner_output.aux_dropped_objects = (
+                    self.aux_output_connector.take_dropped_objects()
+                )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch)

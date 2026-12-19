@@ -46,6 +46,11 @@ class AuxOutputConfig:
     """Keyword arguments of the object store's `create`, e.g.
     `MooncakeAuxObjectStore.create`."""
 
+    capture_from_prompt_start: bool = False
+    """Only capture, copy D2H, and store auxiliary-output blocks starting from
+    each request's `routed_experts_prompt_start` (aligned down to the object
+    block boundary), skipping earlier prompt blocks before GPU snapshot."""
+
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
         prefix = self.object_key_prefix
@@ -56,6 +61,8 @@ class AuxOutputConfig:
                 f"Aux output fields {sorted(self.aux_fields)} "
                 "require object_key_prefix."
             )
+        if self.capture_from_prompt_start and prefix is None:
+            raise ValueError("capture_from_prompt_start requires object_key_prefix.")
         return self
 
     @property
@@ -84,5 +91,6 @@ class AuxOutputConfig:
             "object_key_prefix",
             "object_store",
             "object_store_extra_config",
+            "capture_from_prompt_start",
         }
         return get_compile_factors(self, ignored_factors)
