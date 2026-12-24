@@ -192,10 +192,18 @@ class CompletionRequest(OpenAIBaseModel):
             "Beam search does not return it."
         ),
     )
+    aux_prompt_start: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Skip capturing and returning auxiliary outputs for prompt tokens "
+            "before this position."
+        ),
+    )
     routed_experts_prompt_start: int = Field(
         default=0,
         ge=0,
-        description="Skip the first N prompt tokens from returned routed-expert data.",
+        description="Deprecated alias for aux_prompt_start.",
     )
     return_token_offsets: bool | None = Field(
         default=False,
@@ -443,6 +451,7 @@ class CompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
+            aux_prompt_start=self.aux_prompt_start,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 

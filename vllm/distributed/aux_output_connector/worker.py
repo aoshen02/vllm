@@ -8,7 +8,7 @@ import os
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
@@ -244,6 +244,8 @@ class PendingAuxOutput:
     num_rejected: np.ndarray | None = None
     # Object delivery: the run each request's rows go to.
     runs: dict[str, _ObjectRun] = field(default_factory=dict)
+    # True when prompt rows before `aux_prompt_start` were trimmed pre-D2H.
+    trimmed: bool = False
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -299,20 +301,26 @@ class PendingAuxOutput:
             strict=True,
         ):
             request_num_tokens = end - start
-            assert request_num_tokens > 0, (
-                "auxiliary output request token count must be positive"
-            )
-            # Capture precedes speculative acceptance, so discard the rejected
-            # suffix. Batch boundaries still span the full executed range.
-            assert 0 <= rejected <= request_num_tokens, (
-                "auxiliary output rejected-token count is invalid"
-            )
+            if self.trimmed:
+                assert request_num_tokens >= 0, (
+                    "auxiliary output request token count must be non-negative"
+                )
+                assert rejected >= 0, "auxiliary output rejected-token count is invalid"
+                kept_end = max(start, end - rejected)
+            else:
+                assert request_num_tokens > 0, (
+                    "auxiliary output request token count must be positive"
+                )
+                assert 0 <= rejected <= request_num_tokens, (
+                    "auxiliary output rejected-token count is invalid"
+                )
+                kept_end = end - rejected
             yield (
                 request_id,
                 token_start,
                 request_num_tokens,
                 sampled,
-                slice(start, end - rejected),
+                slice(start, kept_end),
             )
 
 
@@ -325,8 +333,13 @@ class AuxOutputWorkerConnector(ABC):
     # `object.__new__` safe without duplicating internal ring state.
     _d2h_slot_cursor: int = 0
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
+    _row_indices_ring: list[torch.Tensor | None] | None = None
+    _row_indices_events: list[Any] | None = None
+    _row_indices_cursor: int = 0
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
+    _run_starts: dict[str, int] | None = None
+    _run_starts_generation: int = 0
 
     def __init__(
         self,
@@ -363,6 +376,10 @@ class AuxOutputWorkerConnector(ABC):
         # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
         self._d2h_slot_cursor = 0
         self._pinned_slabs = {}
+        ring_size = max(self._max_concurrent_batches, 4)
+        self._row_indices_ring: list[torch.Tensor | None] = [None] * ring_size
+        self._row_indices_events: list[Any] = [None] * ring_size
+        self._row_indices_cursor = 0
 
     def _next_d2h_slot(self) -> int:
         slot = self._d2h_slot_cursor
@@ -426,6 +443,124 @@ class AuxOutputWorkerConnector(ABC):
     @abstractmethod
     def _close_output_storage(self) -> Callable[[], None] | None: ...
 
+    def _copy_row_indices_to_device(
+        self, row_indices: torch.Tensor, target_device: torch.device
+    ) -> torch.Tensor:
+        if target_device.type != "cuda":
+            return row_indices.to(device=target_device, non_blocking=True)
+        n = row_indices.shape[0]
+        ring = self._row_indices_ring
+        events = self._row_indices_events
+        if ring is None or events is None:
+            ring_size = max(getattr(self, "_max_concurrent_batches", 1), 4)
+            ring = self._row_indices_ring = [None] * ring_size
+            events = self._row_indices_events = [None] * ring_size
+            self._row_indices_cursor = 0
+        slot = self._row_indices_cursor
+        self._row_indices_cursor = (slot + 1) % len(ring)
+        ev = events[slot]
+        if ev is not None:
+            ev.synchronize()
+        buf = ring[slot]
+        if buf is None or buf.shape[0] < n:
+            cap = max(
+                n,
+                min(self._max_num_batched_tokens, 1024)
+                if self._max_num_batched_tokens > 0
+                else 256,
+                buf.shape[0] * 2 if buf is not None else 0,
+            )
+            buf = torch.empty((cap,), dtype=torch.int64, device="cpu", pin_memory=True)
+            ring[slot] = buf
+        view = buf[:n]
+        view.copy_(row_indices)
+        gpu_idx = view.to(device=target_device, non_blocking=True)
+        if ev is None:
+            ev = torch.cuda.Event()
+            events[slot] = ev
+        ev.record(torch.cuda.current_stream(target_device))
+        return gpu_idx
+
+    def _update_run_starts(self, metadata: AuxOutputConnectorMetadata) -> None:
+        run_starts = self._run_starts
+        if metadata.generation > self._run_starts_generation:
+            if run_starts is not None:
+                run_starts.clear()
+            self._run_starts_generation = metadata.generation
+        if run_starts:
+            for request_id in metadata.finished_requests:
+                run_starts.pop(request_id, None)
+        if metadata.object_runs:
+            starts = metadata.object_run_starts
+            for request_id in metadata.object_runs:
+                start = starts.get(request_id, 0) if starts is not None else 0
+                if start > 0:
+                    if run_starts is None:
+                        run_starts = self._run_starts = {}
+                    run_starts[request_id] = start
+                elif run_starts is not None:
+                    run_starts.pop(request_id, None)
+
+    def _plan_row_selection(
+        self,
+        request_ids: list[str],
+        token_starts: np.ndarray,
+        query_start_loc: np.ndarray,
+    ) -> tuple[slice | torch.Tensor | None, np.ndarray, np.ndarray, int]:
+        """Compute active batch row indices before GPU snapshot and D2H copy."""
+        total_rows = int(query_start_loc[-1])
+        run_starts = self._run_starts
+        if not run_starts or total_rows == 0:
+            return None, token_starts, query_start_loc, total_rows
+        starts_list = token_starts.tolist()
+        # Fast-path pre-scan: prune requests that have passed their capture start.
+        needs_trim = False
+        for req_id, tok_start in zip(request_ids, starts_list, strict=True):
+            capture_start = run_starts.get(req_id)
+            if capture_start is not None:
+                if tok_start < capture_start:
+                    needs_trim = True
+                else:
+                    del run_starts[req_id]
+        if not needs_trim:
+            return None, token_starts, query_start_loc, total_rows
+
+        qsl_list = query_start_loc.tolist()
+        spans: list[tuple[int, int]] = []
+        adj_starts: list[int] = []
+        adj_qsl: list[int] = [0]
+        kept_total = 0
+        for req_id, tok_start, lo, hi in zip(
+            request_ids, starts_list, qsl_list[:-1], qsl_list[1:], strict=True
+        ):
+            capture_start = run_starts.get(req_id, 0)
+            skip = max(capture_start - tok_start, 0)
+            kept_lo = min(lo + skip, hi)
+            kept_count = hi - kept_lo
+            adj_starts.append(tok_start + (kept_lo - lo))
+            kept_total += kept_count
+            adj_qsl.append(kept_total)
+            if kept_count > 0:
+                if spans and spans[-1][1] == kept_lo:
+                    spans[-1] = (spans[-1][0], hi)
+                else:
+                    spans.append((kept_lo, hi))
+        adj_token_starts = np.asarray(adj_starts, dtype=token_starts.dtype)
+        adj_qsl_arr = np.asarray(adj_qsl, dtype=query_start_loc.dtype)
+        if kept_total == 0:
+            return slice(0, 0), adj_token_starts, adj_qsl_arr, 0
+        if len(spans) == 1:
+            return (
+                slice(spans[0][0], spans[0][1]),
+                adj_token_starts,
+                adj_qsl_arr,
+                kept_total,
+            )
+        indices = np.concatenate(
+            [np.arange(lo, hi, dtype=np.int64) for lo, hi in spans]
+        )
+        return torch.from_numpy(indices), adj_token_starts, adj_qsl_arr, kept_total
+
     def prepare_output(
         self,
         input_batch: InputBatch,
@@ -445,27 +580,55 @@ class AuxOutputWorkerConnector(ABC):
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        row_indices, adj_token_starts, adj_qsl, kept_rows = self._plan_row_selection(
+            request_ids, input_batch.num_computed_tokens_np, query_start_loc
+        )
+        if kept_rows == 0:
+            return None
+        if isinstance(row_indices, torch.Tensor):
+            target_device: torch.device | None = None
+            if capture_ctx is not None and capture_ctx.hidden_states is not None:
+                target_device = capture_ctx.hidden_states.device
+            elif isinstance(input_batch.input_ids, torch.Tensor):
+                target_device = input_batch.input_ids.device
+            if target_device is not None and target_device.type != "cpu":
+                row_indices = self._copy_row_indices_to_device(
+                    row_indices, target_device
+                )
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
         if self._field_capturer is not None:
+            ctx = capture_ctx
+            if row_indices is not None:
+                ctx = (
+                    replace(capture_ctx, row_indices=row_indices)
+                    if capture_ctx is not None
+                    else FieldCaptureContext(row_indices=row_indices)
+                )
             field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
-                num_rows, capture_ctx
+                num_rows, ctx
             )
         if not self._owns_output():
             return None
-        routed_experts_gpu = (
-            self._capturer.snapshot_routing_data(num_rows)
-            if self._capturer is not None
-            else None
-        )
+        if self._capturer is not None:
+            routed_experts_gpu = (
+                self._capturer.snapshot_routing_data(num_rows)
+                if row_indices is None
+                else self._capturer.snapshot_routing_data(
+                    num_rows, row_indices=row_indices
+                )
+            )
+        else:
+            routed_experts_gpu = None
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
-            token_starts=input_batch.num_computed_tokens_np,
-            query_start_loc=query_start_loc,
+            token_starts=adj_token_starts,
+            query_start_loc=adj_qsl,
             routed_experts_gpu=routed_experts_gpu,
             field_tensors_gpu=field_tensors_gpu,
             extra_metadata=extra_metadata,
+            trimmed=row_indices is not None,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -476,7 +639,18 @@ class AuxOutputWorkerConnector(ABC):
         if pending_output.runs:
             # The next step overwrites the input buffer in stream order after
             # this copy.
-            pending_output.input_ids_gpu = input_batch.input_ids[:num_rows].clone()
+            prefix_ids = input_batch.input_ids[:num_rows]
+            if row_indices is None:
+                pending_output.input_ids_gpu = prefix_ids.clone()
+            elif isinstance(row_indices, slice):
+                pending_output.input_ids_gpu = prefix_ids[row_indices].clone()
+            else:
+                idx = (
+                    row_indices
+                    if row_indices.device == prefix_ids.device
+                    else row_indices.to(device=prefix_ids.device)
+                )
+                pending_output.input_ids_gpu = prefix_ids.index_select(0, idx)
         return pending_output
 
     def take_dropped_objects(self) -> list[str] | None:
@@ -486,6 +660,14 @@ class AuxOutputWorkerConnector(ABC):
     def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
         """Wait for all queued auxiliary-output writes to finish."""
 
+    def _clear_row_indices_ring_locked(self) -> None:
+        if self._row_indices_events is not None and self._row_indices_ring is not None:
+            for i, ev in enumerate(self._row_indices_events):
+                if ev is not None:
+                    ev.synchronize()
+                    self._row_indices_events[i] = None
+                self._row_indices_ring[i] = None
+
     def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
         """Apply one scheduler step's request and block-hash updates.
 
@@ -493,7 +675,11 @@ class AuxOutputWorkerConnector(ABC):
         deferred to that step's process_output.
         """
         self._step_metadata = metadata
-        if not self._owns_output() or metadata is None:
+        if metadata is None:
+            return
+        if self._owns_output() or self._field_capturer is not None:
+            self._update_run_starts(metadata)
+        if not self._owns_output():
             return
         assert not metadata.requests.keys() & metadata.finished_requests, (
             "auxiliary output request cannot run and finish in one step"
@@ -512,8 +698,11 @@ class AuxOutputWorkerConnector(ABC):
     def close(self) -> None:
         with self._lock:
             self._pending_outputs.clear()
+            if self._run_starts is not None:
+                self._run_starts.clear()
             if self._pinned_slabs is not None:
                 self._pinned_slabs.clear()
+            self._clear_row_indices_ring_locked()
             cleanup = self._close_output_storage()
         if cleanup is not None:
             cleanup()

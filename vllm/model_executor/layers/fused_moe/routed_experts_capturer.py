@@ -212,9 +212,25 @@ class RoutedExpertsCapturer:
             f"dp_rank={self.dp_rank}, tp_size={self.tp_size})"
         )
 
-    def snapshot_routing_data(self, num_tokens: int) -> torch.Tensor:
+    def snapshot_routing_data(
+        self,
+        num_tokens: int,
+        row_indices: slice | torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Return a stable snapshot of the current routing data."""
-        return self.device_buffer[:num_tokens].to(self.output_dtype)
+        prefix = self.device_buffer[:num_tokens]
+        if row_indices is None:
+            rows = prefix
+        elif isinstance(row_indices, slice):
+            rows = prefix[row_indices]
+        else:
+            idx = (
+                row_indices
+                if row_indices.device == prefix.device
+                else row_indices.to(device=prefix.device)
+            )
+            rows = prefix.index_select(0, idx)
+        return rows.to(self.output_dtype)
 
 
 class RoutedExpertsSink:

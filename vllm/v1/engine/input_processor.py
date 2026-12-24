@@ -498,12 +498,17 @@ class InputProcessor:
             prompt_len = length_from_prompt_token_ids_or_embeds(
                 prompt_token_ids, prompt_embeds
             )
-            if not 0 <= sampling_params.routed_experts_prompt_start <= prompt_len:
+            aux_start = (
+                sampling_params.aux_prompt_start
+                if sampling_params.aux_prompt_start is not None
+                else sampling_params.routed_experts_prompt_start
+            )
+            if not 0 <= aux_start <= prompt_len:
                 raise VLLMValidationError(
-                    f"routed_experts_prompt_start must be between 0 and "
+                    f"aux_prompt_start must be between 0 and "
                     f"the prompt length ({prompt_len}), inclusive.",
-                    parameter="routed_experts_prompt_start",
-                    value=sampling_params.routed_experts_prompt_start,
+                    parameter="aux_prompt_start",
+                    value=aux_start,
                 )
             if self.vllm_config.aux_output_config.object_key_prefix is not None:
                 check_object_request_n(self.vllm_config, sampling_params)

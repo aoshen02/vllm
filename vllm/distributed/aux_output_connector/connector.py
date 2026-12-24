@@ -191,7 +191,11 @@ def create_aux_output_scheduler_connector(
     `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
     key_prefix = vllm_config.aux_output_config.object_key_prefix
     if key_prefix is not None:
-        return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
+        return ObjectAuxOutputSchedulerConnector(
+            kv_cache_manager,
+            key_prefix,
+            has_external_kv=vllm_config.kv_transfer_config is not None,
+        )
     num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
     return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
 
@@ -227,6 +231,7 @@ class AuxOutputConnectorMetadata:
     object_runs: list[str] | None = None
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
+    object_run_starts: dict[str, int] | None = None
 
 
 @dataclass(slots=True)
@@ -245,16 +250,17 @@ class AuxOutputSchedulerConnector(ABC):
         self._finished_requests: dict[str, PackedBlockHashes | None] = {}
         self._generation = 0
         self._kv_cache_manager = kv_cache_manager
-        self._group_id = next(
+        groups = kv_cache_manager.kv_cache_config.kv_cache_groups
+        full_attn_idx = next(
             (
                 idx
-                for idx, group in enumerate(
-                    kv_cache_manager.kv_cache_config.kv_cache_groups
-                )
+                for idx, group in enumerate(groups)
                 if issubclass(group.manager_cls, FullAttentionManager)
             ),
-            0,
+            None,
         )
+        self._has_downward_closed_group = full_attn_idx is not None
+        self._group_id = full_attn_idx if full_attn_idx is not None else 0
         self._block_size = kv_cache_manager.group_block_sizes[self._group_id]
         self._hash_block_size = kv_cache_manager.hash_block_size
 
@@ -282,6 +288,9 @@ class AuxOutputSchedulerConnector(ABC):
 
     @abstractmethod
     def request_loading(self, request: Request, num_tokens: int) -> None: ...
+
+    def request_admitted(self, request: Request) -> None:  # noqa: B027
+        """Note a newly admitted request before sibling waiting checks."""
 
     @abstractmethod
     def take_output(
@@ -337,10 +346,11 @@ class AuxOutputSchedulerConnector(ABC):
             return request.num_tokens - 1
         assert request.sampling_params is not None
         # A P/D prefiller may cut the prompt short of the requested start.
-        return min(
-            request.sampling_params.routed_experts_prompt_start,
-            request.num_prompt_tokens,
-        )
+        sp = request.sampling_params
+        raw_start = getattr(sp, "aux_prompt_start", None)
+        if raw_start is None:
+            raw_start = sp.routed_experts_prompt_start
+        return min(raw_start, request.num_prompt_tokens)
 
 
 class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -594,6 +604,9 @@ class _ObjectRequest:
     start: int = 0
     written: int = 0
     computed: int = 0
+    # Deferred `_unwritten` range for `num_hash_lookahead_tokens > 0`.
+    unwritten_marked: int = 0
+    unwritten_end: int = 0
     running: bool = False
     in_worker: bool = False
 
@@ -603,7 +616,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     `<key_prefix>/<salt dir>/<block hash>` with the key directory of its client
     cache salt (`aux_salt_dir`), and list them in its final output."""
 
-    def __init__(self, kv_cache_manager: KVCacheManager, key_prefix: str) -> None:
+    def __init__(
+        self,
+        kv_cache_manager: KVCacheManager,
+        key_prefix: str,
+        *,
+        has_external_kv: bool = False,
+    ) -> None:
         super().__init__(kv_cache_manager)
         if not kv_cache_manager.enable_caching:
             raise ValueError("AuxOutputConfig.object_key_prefix needs prefix caching.")
@@ -623,10 +642,15 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             else self._block_size
         )
         self._key_prefix = key_prefix
+        self._has_external_kv = has_external_kv
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
+        self._run_starts: dict[str, int] = {}
         self._writes: dict[str, list[AuxObject]] = {}
         self._dropped: set[bytes] = set()
+        self._unwritten: set[bytes] = set()
+        self._unwritten_enclosing: dict[bytes, bytes | None] = {}
+        self._unwritten_prune_limit: int = 0
 
     def build_connector_meta(
         self,
@@ -644,6 +668,10 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     def _take_object_metadata(self) -> AuxOutputConnectorMetadata:
         size = self._object_size
         for state in self._requests.values():
+            if state.unwritten_marked < state.unwritten_end:
+                state.unwritten_marked = self._mark_unwritten(
+                    state.request, state.unwritten_marked, state.unwritten_end
+                )
             # Only settled steps publish; most steps complete no span.
             if (
                 state.running
@@ -656,30 +684,118 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             object_runs=self._runs or None,
             object_writes=self._writes or None,
             object_block_size=size,
+            object_run_starts=self._run_starts or None,
         )
-        self._runs, self._writes = [], {}
+        self._runs, self._run_starts, self._writes = [], {}, {}
         return metadata
 
+    def _prompt_start(self, request: Request) -> int:
+        if (state := self._requests.get(request.request_id)) is not None:
+            return state.prompt_start
+        assert request.sampling_params is not None
+        sp = request.sampling_params
+        raw_start = getattr(sp, "aux_prompt_start", None)
+        if raw_start is None:
+            raw_start = sp.routed_experts_prompt_start
+        return min(raw_start, request.num_prompt_tokens)
+
+    def request_admitted(self, request: Request) -> None:
+        """Mark prompt spans before `aux_prompt_start` immediately upon
+        admission so a sibling in the same scheduling step cannot hit them."""
+        base_start = round_up(request.num_computed_tokens, self._object_size)
+        prompt_start = self._prompt_start(request)
+        first = prompt_start - prompt_start % self._object_size
+        if first > base_start:
+            self._mark_unwritten(request, base_start, first)
+
     def _start_run(self, request: Request) -> None:
-        """Start a run of a scheduled request, in which the worker keeps the
-        rows it computes. A preempted request runs again from its
-        prefix-cache hit, a span boundary: the positions after it are
-        computed again, and their rows replace the earlier ones, as for inline
-        rows. The blocks before it were written at the preemption. A hit of
-        the whole prompt computes its last position again; the run starts at
-        the end of the hit, so that row is neither written nor listed."""
+        """Start a run of a scheduled request, in which the worker keeps rows
+        from `aux_prompt_start` (aligned down to `object_size`) onward."""
         state = self._requests.get(request.request_id)
         if state is None:
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
-            state = _ObjectRequest(request, salt_dir, self._emit_start(request))
+            state = _ObjectRequest(request, salt_dir, self._prompt_start(request))
             self._requests[request.request_id] = state
         if state.running:
             return
         state.running = state.in_worker = True
-        state.start = state.written = round_up(
-            request.num_computed_tokens, self._object_size
-        )
+        base_start = round_up(request.num_computed_tokens, self._object_size)
+        first = state.prompt_start - state.prompt_start % self._object_size
+        capture_start = max(base_start, first)
+        if capture_start > base_start:
+            state.unwritten_marked = self._mark_unwritten(
+                request, base_start, capture_start
+            )
+            state.unwritten_end = max(state.unwritten_end, capture_start)
+        state.start = state.written = capture_start
+        if capture_start > request.num_computed_tokens:
+            self._run_starts[request.request_id] = capture_start
         self._runs.append(request.request_id)
+
+    def _mark_unwritten(self, request: Request, start: int, end: int) -> int:
+        """Record spans skipped before `aux_prompt_start` so a later request
+        that needs them recomputes instead of hitting KV cache without objects."""
+        size = self._object_size
+        block_hashes = request.block_hashes
+        limit = min(end, len(block_hashes) * self._hash_block_size)
+        stop = limit - limit % size
+        if stop <= start:
+            return start
+        track_enclosing = size < self._block_size
+        full_bs = self._block_size
+        hash_bs = self._hash_block_size
+        for pos in range(start, stop, size):
+            idx = (pos + size) // hash_bs - 1
+            h = block_hashes[idx]
+            self._unwritten.add(h)
+            if track_enclosing:
+                enc_end = (pos // full_bs + 1) * full_bs
+                enc_idx = enc_end // hash_bs - 1
+                self._unwritten_enclosing[h] = (
+                    block_hashes[enc_idx] if enc_idx < len(block_hashes) else None
+                )
+        self._maybe_prune_unwritten(request)
+        return stop
+
+    def _maybe_prune_unwritten(self, current_request: Request) -> None:
+        """Keep `_unwritten` bounded when no external KV connector is active."""
+        if self._has_external_kv or not self._has_downward_closed_group:
+            return
+        kv_cfg = getattr(self._kv_cache_manager, "kv_cache_config", None)
+        num_blocks = getattr(kv_cfg, "num_blocks", 0)
+        base_limit = max(2 * int(num_blocks), 8192)
+        limit = max(base_limit, self._unwritten_prune_limit)
+        if len(self._unwritten) <= limit:
+            return
+        has_cached = getattr(self._kv_cache_manager, "has_cached_block", None)
+        if not callable(has_cached):
+            return
+        active_hashes: set[bytes] = set(current_request.block_hashes)
+        for state in self._requests.values():
+            active_hashes.update(state.request.block_hashes)
+        group_id = self._group_id
+        if self._object_size == self._block_size:
+            self._unwritten = {
+                h
+                for h in self._unwritten
+                if h in active_hashes or has_cached(h, group_id)
+            }
+        else:
+            enclosing = self._unwritten_enclosing
+            kept: set[bytes] = set()
+            for h in self._unwritten:
+                if h in active_hashes or has_cached(h, group_id):
+                    kept.add(h)
+                    continue
+                enc = enclosing.get(h)
+                if enc is not None and (
+                    enc in active_hashes or has_cached(enc, group_id)
+                ):
+                    kept.add(h)
+                else:
+                    enclosing.pop(h, None)
+            self._unwritten = kept
+        self._unwritten_prune_limit = max(base_limit, 2 * len(self._unwritten))
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
         block_hash = state.request.block_hashes[
@@ -700,10 +816,17 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if writes:
             self._writes.setdefault(request.request_id, []).extend(writes)
             state.written = writes[-1][2]
-            if self._dropped:
-                self._dropped.difference_update(
+            if self._dropped or self._unwritten:
+                written_hashes = [
                     bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes
-                )
+                ]
+                if self._dropped:
+                    self._dropped.difference_update(written_hashes)
+                if self._unwritten:
+                    self._unwritten.difference_update(written_hashes)
+                    if self._unwritten_enclosing:
+                        for h in written_hashes:
+                            self._unwritten_enclosing.pop(h, None)
 
     def _end_run(
         self, state: _ObjectRequest, end: int, limit: int, tail: bool = True
@@ -741,7 +864,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return request.num_computed_tokens - in_flight
 
     def max_cache_hit(self, request: Request) -> int:
-        return min(self._before_dropped(request), request.num_tokens - 1)
+        return min(self._before_unavailable(request), request.num_tokens - 1)
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
@@ -749,7 +872,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         num_hit = num_local + num_external
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(
-            hashed, self._before_dropped(request)
+            hashed, self._before_unavailable(request)
         )
         return num_external if usable else 0
 
@@ -771,13 +894,22 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             if not (name := key.rpartition("/")[2]).startswith("tail-"):
                 self._dropped.add(bytes.fromhex(name))
 
-    def _before_dropped(self, request: Request) -> int:
-        """Start of the first object of `request` that was dropped."""
-        if self._dropped:
-            step = self._object_size // self._hash_block_size
-            for end in range(step, len(request.block_hashes) + 1, step):
-                if request.block_hashes[end - 1] in self._dropped:
-                    return (end - step) * self._hash_block_size
+    def _before_unavailable(self, request: Request) -> int:
+        """Start of the first object of `request` (at or after `aux_prompt_start`)
+        that cannot be reused: either dropped or skipped by an earlier run."""
+        dropped = self._dropped
+        unwritten = self._unwritten
+        if not dropped and not unwritten:
+            return request.num_tokens
+        step = self._object_size // self._hash_block_size
+        prompt_start = self._prompt_start(request)
+        emit_first = prompt_start - prompt_start % self._object_size
+        first_end = emit_first // self._hash_block_size + step
+        block_hashes = request.block_hashes
+        for end in range(first_end, len(block_hashes) + 1, step):
+            block_hash = block_hashes[end - 1]
+            if block_hash in dropped or block_hash in unwritten:
+                return (end - step) * self._hash_block_size
         return request.num_tokens
 
     def loads_failed(self, request_ids: set[str]) -> None:
@@ -799,6 +931,33 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         state = self._requests.get(request_id)
         if state is None:
             return
+        if state.unwritten_marked < state.unwritten_end:
+            state.unwritten_marked = self._mark_unwritten(
+                request, state.unwritten_marked, state.unwritten_end
+            )
+        effective_unwritten_end = max(state.unwritten_end, state.unwritten_marked)
+        if (
+            self._object_size < self._block_size
+            and effective_unwritten_end > 0
+            and self._unwritten_enclosing
+        ):
+            size = self._object_size
+            full_bs = self._block_size
+            hash_bs = self._hash_block_size
+            block_hashes = request.block_hashes
+            tail_start = (effective_unwritten_end - 1) // full_bs * full_bs
+            enc_idx = (tail_start + full_bs) // hash_bs - 1
+            if enc_idx < len(block_hashes):
+                enc_hash = block_hashes[enc_idx]
+                for pos in range(tail_start, effective_unwritten_end, size):
+                    idx = (pos + size) // hash_bs - 1
+                    if idx < len(block_hashes):
+                        h = block_hashes[idx]
+                        if (
+                            h in self._unwritten_enclosing
+                            and self._unwritten_enclosing[h] is None
+                        ):
+                            self._unwritten_enclosing[h] = enc_hash
         num_computed = request.num_computed_tokens
         if not request.is_finished():
             self._write_blocks(state, num_computed)
@@ -838,3 +997,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.in_worker = False
         if clear_dropped:
             self._dropped.clear()
+            self._unwritten.clear()
+            for state in self._requests.values():
+                state.unwritten_marked = 0
+                state.unwritten_end = 0
+        self._unwritten_enclosing.clear()
+        self._unwritten_prune_limit = 0
