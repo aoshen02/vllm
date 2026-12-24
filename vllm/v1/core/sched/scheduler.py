@@ -1817,6 +1817,8 @@ class Scheduler(SchedulerInterface):
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                if self.aux_output_connector is not None:
+                    self.aux_output_connector.request_admitted(request)
                 self._set_kv_fetch_stage(request, None)
                 drafts_needed = drafts_needed or not self._drafts_unused(
                     request, num_computed_tokens, num_new_tokens

@@ -30,6 +30,7 @@ class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
     hidden_states: torch.Tensor | None = None
+    row_indices: slice | torch.Tensor | None = None
 
 
 FieldSnapshot = Callable[
@@ -51,24 +52,49 @@ class FieldSpec:
         return self.bind(model, vllm_config)
 
 
+def _select_rows(
+    name: str,
+    tensor: torch.Tensor,
+    num_rows: int,
+    row_indices: slice | torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
+    if tensor.ndim < 1 or tensor.shape[0] < num_rows:
+        raise ValueError(
+            f"Auxiliary output field {name!r} has shape {tuple(tensor.shape)}, "
+            f"expected at least {num_rows} leading rows."
+        )
+    prefix = tensor[:num_rows]
+    if row_indices is None:
+        return prefix, False
+    if isinstance(row_indices, slice):
+        return prefix[row_indices], False
+    idx = (
+        row_indices
+        if row_indices.device == prefix.device
+        else row_indices.to(device=prefix.device)
+    )
+    return prefix.index_select(0, idx), True
+
+
 def snapshot_field_tensor(
     field: str,
     tensor: torch.Tensor,
     num_rows: int,
+    *,
+    row_indices: slice | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, str]]:
-    """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
+    """Copy selected rows of `tensor[:num_rows]` into a contiguous GPU snapshot.
 
     NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
     int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
     restoration by `read_aux_tensors(_batch)`.
     """
-    rows = tensor[:num_rows]
+    rows, is_fresh = _select_rows(field, tensor, num_rows, row_indices)
     dtype_name = str(rows.dtype).removeprefix("torch.")
     if rows.dtype == torch.bfloat16:
         rows = rows.view(torch.int16)
-    return rows.clone(memory_format=torch.contiguous_format), {
-        f"{field}_dtype": dtype_name
-    }
+    out = rows if is_fresh else rows.clone(memory_format=torch.contiguous_format)
+    return out, {f"{field}_dtype": dtype_name}
 
 
 def _snapshot_hidden_states(
@@ -77,7 +103,9 @@ def _snapshot_hidden_states(
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
+    tensor, meta = snapshot_field_tensor(
+        HIDDEN_STATES, ctx.hidden_states, num_rows, row_indices=ctx.row_indices
+    )
     return {HIDDEN_STATES: tensor}, meta
 
 
@@ -173,10 +201,11 @@ def _bind_topk_logprobs(
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         if ctx.hidden_states is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
+        rows, _ = _select_rows(
+            TOPK_LOGPROBS, ctx.hidden_states, num_rows, ctx.row_indices
+        )
         return (
-            _compute_topk_logprobs(
-                logits_processor, lm_head, ctx.hidden_states[:num_rows], k, chunk_size
-            ),
+            _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size),
             {},
         )
 

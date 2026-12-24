@@ -452,13 +452,12 @@ class SamplingParams(
     and terminate early, saving time and tokens."""
 
     # Debugging / RL-specific parameters. Not intended for production serving.
+    aux_prompt_start: int | None = None
+    """Skip capturing and returning auxiliary outputs (routed experts, hidden
+    states, top-k logprobs) for prompt tokens before this position. Default 0
+    captures all prompt tokens."""
     routed_experts_prompt_start: int = 0
-    """When enable_return_routed_experts is active, skip the first
-    routed_experts_prompt_start prompt tokens from the returned routing
-    data. In multi-turn agent scenarios, set this to the length of the
-    already-returned prefix to avoid duplicating routing for prompt tokens
-    covered by earlier turns. Default 0 returns routing for all prompt
-    tokens."""
+    """Deprecated alias for `aux_prompt_start`."""
     trace_decode_token_ids: list[int] | None = None
     """If provided, forces the engine to emit this predetermined sequence of
     token IDs during decoding instead of sampling randomly. Real logprobs are
@@ -500,6 +499,7 @@ class SamplingParams(
         skip_clone: bool = False,
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
+        aux_prompt_start: int | None = None,
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
@@ -568,6 +568,7 @@ class SamplingParams(
             extra_args=extra_args,
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
+            aux_prompt_start=aux_prompt_start,
             routed_experts_prompt_start=routed_experts_prompt_start,
             trace_decode_token_ids=trace_decode_token_ids,
         )
@@ -788,6 +789,38 @@ class SamplingParams(
                 f"bad_words cannot contain an empty string. "
                 f"Got bad_words={self.bad_words}"
             )
+        if (
+            type(self.routed_experts_prompt_start) is not int
+            or self.routed_experts_prompt_start < 0
+        ):
+            raise VLLMValidationError(
+                "routed_experts_prompt_start must be a non-negative integer, "
+                f"got {self.routed_experts_prompt_start!r}.",
+                parameter="routed_experts_prompt_start",
+                value=self.routed_experts_prompt_start,
+            )
+        if self.aux_prompt_start is not None:
+            if type(self.aux_prompt_start) is not int or self.aux_prompt_start < 0:
+                raise VLLMValidationError(
+                    "aux_prompt_start must be a non-negative integer, "
+                    f"got {self.aux_prompt_start!r}.",
+                    parameter="aux_prompt_start",
+                    value=self.aux_prompt_start,
+                )
+            if (
+                self.routed_experts_prompt_start != 0
+                and self.routed_experts_prompt_start != self.aux_prompt_start
+            ):
+                raise VLLMValidationError(
+                    "aux_prompt_start and routed_experts_prompt_start must match "
+                    f"when both are set, got {self.aux_prompt_start} vs "
+                    f"{self.routed_experts_prompt_start}.",
+                    parameter="aux_prompt_start",
+                    value=self.aux_prompt_start,
+                )
+            self.routed_experts_prompt_start = self.aux_prompt_start
+        else:
+            self.aux_prompt_start = self.routed_experts_prompt_start
 
     def _verify_extra_args(self) -> None:
         # JSON accepts arbitrary integers, but the engine's MessagePack
