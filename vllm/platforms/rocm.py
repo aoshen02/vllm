@@ -1308,9 +1308,13 @@ class RocmPlatform(Platform):
         or with non-dict metadata (full cudagraph or the profile run), which
         has no eager breaks.
         """
-        return aux_stream_list is not None and (
-            torch.cuda.is_current_stream_capturing()
-            or not isinstance(attn_metadata, dict)
+        return (
+            not envs.VLLM_BATCH_INVARIANT
+            and aux_stream_list is not None
+            and (
+                torch.cuda.is_current_stream_capturing()
+                or not isinstance(attn_metadata, dict)
+            )
         )
 
     @classmethod

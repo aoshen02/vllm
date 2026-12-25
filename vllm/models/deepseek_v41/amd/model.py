@@ -367,6 +367,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.use_mega_mhc = (
             self.fuse_seam_norm
             and self.hc_mult == 4
+            and not envs.VLLM_BATCH_INVARIANT
             and not vllm_config.parallel_config.use_ubatching
             and bool(rocm_aiter_ops.is_mega_mhc_available())
         )
