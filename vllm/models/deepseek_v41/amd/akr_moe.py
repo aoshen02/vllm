@@ -79,9 +79,14 @@ def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool]
     ):
         return None
     pad = get_moe_padding_mask(x.shape[0])
-    # The router maps to EPLB replicas and records their load in its top-k
-    # kernel, which saves MegaMoE's separate placement launch per layer.
-    eplb = moe.experts.router_eplb_args() if getattr(router, "eplb", False) else None
+    # Skip router-fused EPLB when capturing logical ids for R3 routing replay.
+    eplb = (
+        None
+        if getattr(moe.experts, "capture_fn", None) is not None
+        else (
+            moe.experts.router_eplb_args() if getattr(router, "eplb", False) else None
+        )
+    )
     kwargs = {}
     if eplb is not None:
         kwargs["eplb"] = eplb
