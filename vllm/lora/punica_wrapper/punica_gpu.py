@@ -8,6 +8,7 @@ https://arxiv.org/abs/2310.18547
 
 from typing import Any, final
 
+import numpy as np
 import torch
 
 from vllm.lora.layers import LoRAMapping
@@ -15,7 +16,6 @@ from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_t
 from vllm.lora.utils import get_captured_lora_counts
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 
 if HAS_TRITON:
@@ -30,6 +30,38 @@ if HAS_TRITON:
 from vllm import _custom_ops as ops
 
 from .punica_base import PunicaWrapperBase
+
+_BASE_RING_SLOTS = 8
+
+
+def _map_lora_ids(
+    ids_arr: np.ndarray, lora_id_to_index: dict[int, int]
+) -> tuple[np.ndarray, bool]:
+    """Map positive LoRA request ids to active slot indices (-1 for base)."""
+    n = int(ids_arr.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.int32), True
+    first = int(ids_arr[0])
+    if bool((ids_arr == first).all()):
+        slot = lora_id_to_index[first] if first > 0 else -1
+        return np.full(n, slot, dtype=np.int32), True
+    mx = max(int(ids_arr.max()), 0)
+    if mx < 4096:
+        lut = np.full(mx + 1, -2, dtype=np.int32)
+        lut[0] = -1
+        for lid, idx in lora_id_to_index.items():
+            if 0 < lid <= mx:
+                lut[lid] = idx
+        out = lut[np.where(ids_arr > 0, ids_arr, 0)]
+        if bool((out == -2).any()):
+            bad = int(ids_arr[out == -2][0])
+            raise KeyError(bad)
+        return out, False
+    out = np.empty(n, dtype=np.int32)
+    for i in range(n):
+        v = int(ids_arr[i])
+        out[i] = lora_id_to_index[v] if v > 0 else -1
+    return out, False
 
 
 @final
@@ -77,6 +109,28 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             device=device,
             captured_lora_counts=captured_lora_counts,
         )
+        self._base_host_ring: list[tuple[torch.Tensor, ...]] = []
+        self._base_host_ring_idx = 0
+        self._base_host_ring_cap = 0
+
+    def _next_base_host_slot(self, min_cap: int) -> tuple[torch.Tensor, ...]:
+        cap = max(self._token_lora_indices.numel(), min_cap)
+        if not self._base_host_ring or self._base_host_ring_cap < cap:
+            pin = self._token_lora_indices.is_cuda
+            self._base_host_ring = [
+                (
+                    torch.empty(cap, dtype=torch.int64, pin_memory=pin),
+                    torch.empty(cap, dtype=torch.int64, pin_memory=pin),
+                    torch.empty(cap, dtype=torch.int64, pin_memory=pin),
+                    torch.empty(cap, dtype=torch.int64, pin_memory=pin),
+                )
+                for _ in range(_BASE_RING_SLOTS)
+            ]
+            self._base_host_ring_cap = cap
+            self._base_host_ring_idx = 0
+        buf = self._base_host_ring[self._base_host_ring_idx & (_BASE_RING_SLOTS - 1)]
+        self._base_host_ring_idx += 1
+        return buf
 
     def update_metadata(
         self,
@@ -87,13 +141,51 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
-        self._update_base_metadata(mapping, lora_index_to_id, max_loras)
+        lora_id_to_index = {
+            lid: idx for idx, lid in enumerate(lora_index_to_id) if lid is not None
+        }
+        idx_arr = np.asarray(mapping.index_mapping, dtype=np.int32)
+        prm_arr = np.asarray(mapping.prompt_mapping, dtype=np.int32)
+        n_tok = int(idx_arr.shape[0])
+        n_prm = int(prm_arr.shape[0])
+        pin = self._token_lora_indices.is_cuda
+        p_tok, p_prm, p_pad, p_emb = self._next_base_host_slot(max(n_tok, n_prm))
 
-        # TODO avoid gpu<->cpu sync here
-        with gpu_sync_allowed():
-            # Prepare cuda kernel metadata tensors
-            self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
-            self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+        tok_np, tok_unif = _map_lora_ids(idx_arr, lora_id_to_index)
+        tok_v = p_tok[:n_tok].numpy()
+        emb_v = p_emb[:n_tok].numpy()
+        if tok_unif:
+            slot = int(tok_np[0]) if n_tok > 0 else -1
+            tok_v.fill(slot)
+            emb_v.fill(max(slot, 0))
+        else:
+            tok_v[:] = tok_np
+            emb_v[:] = np.maximum(tok_np, 0)
+
+        prm_np, prm_unif = _map_lora_ids(prm_arr, lora_id_to_index)
+        prm_v = p_prm[:n_prm].numpy()
+        pad_v = p_pad[:n_prm].numpy()
+        if n_prm > 0:
+            if prm_unif:
+                slot = int(prm_np[0])
+                prm_v.fill(slot)
+                pad_slot = (max_loras - 1) if slot == -1 else slot
+                pad_v[:] = np.arange(n_prm, dtype=np.int64) + pad_slot * n_prm
+            else:
+                prm_v[:] = prm_np
+                pad_slots = np.where(prm_np == -1, max_loras - 1, prm_np).astype(
+                    np.int64
+                )
+                pad_v[:] = np.arange(n_prm, dtype=np.int64) + pad_slots * n_prm
+
+        self._token_lora_indices[:n_tok].copy_(p_tok[:n_tok], non_blocking=pin)
+        self._sampler_indices[:n_prm].copy_(p_prm[:n_prm], non_blocking=pin)
+        self._sampler_indices_padded[:n_prm].copy_(p_pad[:n_prm], non_blocking=pin)
+        self._embeddings_indices[:n_tok].copy_(p_emb[:n_tok], non_blocking=pin)
+        self.indices_len[:] = [n_tok, n_prm, n_prm, n_tok]
+
+        self.token_mapping_meta.prepare_from_cpu(tok_np, is_uniform=tok_unif)
+        self.prompt_mapping_meta.prepare_from_cpu(prm_np, is_uniform=prm_unif)
 
     def add_shrink(
         self,
@@ -252,6 +344,13 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             "To minimize overhead, the buffer should be created by "
             ".add_lora_linear() instead of being passed in."
         )
+        # Skip buffer allocation and kernel launches on pure-base eager steps.
+        if (
+            not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and self.token_mapping_meta.no_lora_flag_cpu.item()
+        ):
+            return
         r = lora_b_stacked[0].size(-1)
         # We set the buffer to be float32 by default, refer to:
         # https://github.com/triton-lang/triton/issues/1387

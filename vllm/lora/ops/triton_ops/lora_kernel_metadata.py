@@ -5,7 +5,18 @@
 import bisect
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
+
+_HOST_RING_SLOTS = 8
+_ARANGE_I32: np.ndarray | None = None
+
+
+def _arange_i32(n: int) -> np.ndarray:
+    global _ARANGE_I32
+    if _ARANGE_I32 is None or _ARANGE_I32.shape[0] < n:
+        _ARANGE_I32 = np.arange(max(n, 65536), dtype=np.int32)
+    return _ARANGE_I32[:n]
 
 
 @dataclass(slots=True)
@@ -43,6 +54,21 @@ class LoRAKernelMeta:
     # to the nearest value in this list to match cudagraph capture keys.
     # Empty list means no specialization (use actual count).
     captured_lora_counts: list[int] = field(default_factory=list)
+
+    # Host-tracked slot summary (-1: no LoRA, >=0: single slot, -2: multi-LoRA).
+    single_lora_slot: int = -1
+    # Non-negative only when every token in the batch belongs to that one slot.
+    uniform_lora_slot: int = -1
+    # CPU tensor mirror [single_lora_slot, uniform_lora_slot] for custom ops.
+    slot_info_cpu: torch.Tensor = field(
+        default_factory=lambda: torch.full((2,), -1, dtype=torch.int32, device="cpu")
+    )
+    # Last CPU int32 slot array prepared via prepare_from_cpu (for zero-sync slicing).
+    token_lora_slots_cpu: np.ndarray | None = None
+    # Ring of pinned host staging buffers protecting async H2D transfers.
+    _host_ring: list[tuple[torch.Tensor, ...]] = field(default_factory=list)
+    _host_ring_idx: int = 0
+    _host_ring_cap: int = 0
 
     @staticmethod
     def make(
@@ -103,6 +129,182 @@ class LoRAKernelMeta:
         self.lora_token_start_loc.fill_(0)
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
+        self.single_lora_slot = -1
+        self.uniform_lora_slot = -1
+        self.slot_info_cpu.fill_(-1)
+        self.token_lora_slots_cpu = None
+
+    def _next_host_slot(self, min_cap: int) -> tuple[torch.Tensor, ...]:
+        cap = max(self.token_lora_mapping.numel(), min_cap)
+        slots = self.active_lora_ids.numel()
+        if not self._host_ring or self._host_ring_cap < cap:
+            pin = self.token_lora_mapping.is_cuda
+            self._host_ring = [
+                (
+                    torch.empty(cap, dtype=torch.int32, pin_memory=pin),
+                    torch.empty(cap, dtype=torch.int32, pin_memory=pin),
+                    torch.empty(slots, dtype=torch.int32, pin_memory=pin),
+                    torch.empty(slots, dtype=torch.int32, pin_memory=pin),
+                    torch.empty(slots + 1, dtype=torch.int32, pin_memory=pin),
+                )
+                for _ in range(_HOST_RING_SLOTS)
+            ]
+            self._host_ring_cap = cap
+            self._host_ring_idx = 0
+        buf = self._host_ring[self._host_ring_idx & (_HOST_RING_SLOTS - 1)]
+        self._host_ring_idx += 1
+        return buf
+
+    def prepare_from_cpu(
+        self, token_lora_ids: np.ndarray, *, is_uniform: bool = False
+    ) -> None:
+        """Prepare kernel metadata from CPU int32 slot ids with zero D2H sync."""
+        arr = np.asarray(token_lora_ids, dtype=np.int32)
+        n = int(arr.shape[0])
+        pin = self.token_lora_mapping.is_cuda
+        p_map, p_ord, p_act, p_cnt, p_loc = self._next_host_slot(n)
+
+        act_v = p_act.numpy()
+        cnt_v = p_cnt.numpy()
+        loc_v = p_loc.numpy()
+        act_v.fill(-1)
+        cnt_v.fill(0)
+        loc_v.fill(0)
+
+        if n == 0:
+            self.no_lora_flag_cpu[0] = True
+            self.num_active_loras_cpu[0] = 0
+            self.single_lora_slot = -1
+            self.uniform_lora_slot = -1
+            self.slot_info_cpu.fill_(-1)
+            self.token_lora_slots_cpu = arr.copy()
+            self.active_lora_ids.copy_(p_act, non_blocking=pin)
+            self.num_tokens_per_lora.copy_(p_cnt, non_blocking=pin)
+            self.lora_token_start_loc.copy_(p_loc, non_blocking=pin)
+            return
+
+        first = int(arr[0])
+        uniform = is_uniform or bool((arr == first).all())
+        if uniform and first == -1:
+            self.no_lora_flag_cpu[0] = True
+            self.num_active_loras_cpu[0] = 0
+            self.single_lora_slot = -1
+            self.uniform_lora_slot = -1
+            self.slot_info_cpu.fill_(-1)
+            self.token_lora_slots_cpu = arr.copy()
+            p_map[:n].numpy().fill(-1)
+            self.token_lora_mapping[:n].copy_(p_map[:n], non_blocking=pin)
+            self.active_lora_ids.copy_(p_act, non_blocking=pin)
+            self.num_tokens_per_lora.copy_(p_cnt, non_blocking=pin)
+            self.lora_token_start_loc.copy_(p_loc, non_blocking=pin)
+            return
+
+        self.no_lora_flag_cpu[0] = False
+        if uniform:
+            order_np = _arange_i32(n)
+            uniq_np = np.array([first], dtype=np.int32)
+            counts_np = np.array([n], dtype=np.int32)
+            self.single_lora_slot = first
+            self.uniform_lora_slot = first
+        else:
+            order_np = np.argsort(arr, kind="stable").astype(np.int32, copy=False)
+            uniq_np, counts_np = np.unique(arr, return_counts=True)
+            uniq_np = uniq_np.astype(np.int32, copy=False)
+            counts_np = counts_np.astype(np.int32, copy=False)
+            non_neg = uniq_np[1:] if uniq_np[0] == -1 else uniq_np
+            self.single_lora_slot = (
+                int(non_neg[0])
+                if non_neg.size == 1
+                else (-1 if non_neg.size == 0 else -2)
+            )
+            self.uniform_lora_slot = -1
+        self.slot_info_cpu[0] = self.single_lora_slot
+        self.slot_info_cpu[1] = self.uniform_lora_slot
+        self.token_lora_slots_cpu = arr.copy()
+
+        k = int(uniq_np.shape[0])
+        num_active = k
+        if self.captured_lora_counts and num_active > 0:
+            idx = bisect.bisect_left(self.captured_lora_counts, num_active)
+            if idx < len(self.captured_lora_counts):
+                num_active = self.captured_lora_counts[idx]
+        self.num_active_loras_cpu[0] = num_active
+
+        p_map[:n].numpy()[:] = arr
+        p_ord[:n].numpy()[:] = order_np
+        act_v[:k] = uniq_np
+        cnt_v[:k] = counts_np
+        loc_v[1 : 1 + k] = np.cumsum(counts_np, dtype=np.int32)
+
+        self.token_lora_mapping[:n].copy_(p_map[:n], non_blocking=pin)
+        self.token_indices_sorted_by_lora_ids[:n].copy_(p_ord[:n], non_blocking=pin)
+        self.active_lora_ids.copy_(p_act, non_blocking=pin)
+        self.num_tokens_per_lora.copy_(p_cnt, non_blocking=pin)
+        self.lora_token_start_loc.copy_(p_loc, non_blocking=pin)
+
+    def slice_rows(
+        self,
+        token_lora_indices: torch.Tensor,
+        rows: torch.Tensor,
+        num_padded: int | None = None,
+        out: "LoRAKernelMeta | None" = None,
+        *,
+        rows_cpu: np.ndarray | None = None,
+        inplace: bool = False,
+    ) -> "LoRAKernelMeta":
+        """Build sub-batch metadata for selected rows (zero-sync with CPU slots)."""
+        n_rows = int(rows.numel())
+        need = max(n_rows, int(num_padded)) if num_padded is not None else n_rows
+        if inplace:
+            assert self.token_lora_mapping.numel() >= need
+            target = self
+        elif out is None or out.token_lora_mapping.numel() < need:
+            max_loras = self.active_lora_ids.numel() - 1
+            alloc = max(need, self.token_lora_mapping.numel())
+            target = LoRAKernelMeta.make(
+                max_loras,
+                alloc,
+                device=rows.device,
+                captured_lora_counts=self.captured_lora_counts,
+            )
+        else:
+            target = out
+
+        if bool(self.no_lora_flag_cpu.item()):
+            target.prepare_from_cpu(np.full(need, -1, dtype=np.int32), is_uniform=True)
+            return target
+        if self.uniform_lora_slot >= 0:
+            if need == n_rows:
+                target.prepare_from_cpu(
+                    np.full(need, self.uniform_lora_slot, dtype=np.int32),
+                    is_uniform=True,
+                )
+            else:
+                arr = np.full(need, -1, dtype=np.int32)
+                arr[:n_rows] = self.uniform_lora_slot
+                target.prepare_from_cpu(arr, is_uniform=False)
+            return target
+        if self.token_lora_slots_cpu is not None and rows_cpu is not None:
+            arr = np.full(need, -1, dtype=np.int32)
+            if n_rows > 0:
+                arr[:n_rows] = self.token_lora_slots_cpu[rows_cpu]
+            target.prepare_from_cpu(arr, is_uniform=False)
+            return target
+
+        sub_tok = token_lora_indices.index_select(0, rows)
+        if need > n_rows:
+            pad = torch.full(
+                (need - n_rows,), -1, dtype=sub_tok.dtype, device=sub_tok.device
+            )
+            sub_tok = torch.cat((sub_tok, pad), dim=0)
+        target.prepare_tensors(sub_tok)
+        target.single_lora_slot = (
+            -1 if bool(target.no_lora_flag_cpu.item()) else self.single_lora_slot
+        )
+        target.uniform_lora_slot = -1
+        target.slot_info_cpu[0] = target.single_lora_slot
+        target.slot_info_cpu[1] = -1
+        return target
 
     def prepare_tensors(self, token_lora_mapping: torch.Tensor) -> None:
         """Prepare kernel metadata tensors for the current forward pass.
