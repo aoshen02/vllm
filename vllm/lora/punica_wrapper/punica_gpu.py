@@ -102,6 +102,40 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             )
         )
 
+    def supports_lora_postmix_residual(
+        self, lora_b_stacked: tuple[torch.Tensor, ...]
+    ) -> bool:
+        return (
+            self._use_rocm_fused_lora
+            and len(lora_b_stacked) == 1
+            and lora_b_stacked[0].dtype == torch.bfloat16
+            and lora_b_stacked[0].shape[-1] in rfl.SUPPORTED_RANKS
+        )
+
+    def add_lora_postmix_residual(
+        self,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
+        lora_a_stacked: tuple[torch.Tensor, ...],
+        lora_b_stacked: tuple[torch.Tensor, ...],
+        scale: float,
+    ) -> None:
+        x_data, x_scale = (
+            (x.data, x.scale) if isinstance(x, QuantizedActivation) else (x, None)
+        )
+        rfl.rocm_fused_lora_postmix_residual_add(
+            residual,
+            post_mix,
+            x_data,
+            x_scale,
+            lora_a_stacked,
+            lora_b_stacked,
+            self.token_mapping_meta,
+            specialize_active_lora=self.lora_config.specialize_active_lora,
+            scaling=float(scale),
+        )
+
     def update_metadata(
         self,
         mapping: LoRAMapping,
