@@ -191,6 +191,36 @@ def _rocm_lora_reduce_kernel(
 
 
 @triton.jit
+def _reduce_split_k_and_dot(
+    in_base,
+    cur_lb,
+    lora_id,
+    lb_d0,
+    lb_d1,
+    in_s1,
+    scaling,
+    offs_r,
+    offs_n,
+    m_mask,
+    r_mask,
+    n_mask,
+    SPLIT_K: tl.constexpr,
+    FUSED_REDUCE: tl.constexpr = True,
+):
+    mr_mask = m_mask[:, None] & r_mask[None, :]
+    if FUSED_REDUCE:
+        h_acc = tl.load(in_base, mask=mr_mask, other=0.0)
+        for sk in tl.static_range(1, SPLIT_K):
+            h_acc += tl.load(in_base + sk * in_s1, mask=mr_mask, other=0.0)
+        h_bf16 = (h_acc * scaling).to(tl.bfloat16)
+    else:
+        h_bf16 = tl.load(in_base, mask=mr_mask, other=0.0)
+    b_off = lora_id.to(tl.int64) * lb_d0 + offs_n[None, :] * lb_d1 + offs_r[:, None]
+    b_t = tl.load(cur_lb + b_off, mask=r_mask[:, None] & n_mask[None, :], other=0.0)
+    return tl.dot(h_bf16, b_t)
+
+
+@triton.jit
 def _rocm_lora_expand_kernel(
     in_ptr,
     lb_ptrs,
@@ -240,26 +270,29 @@ def _rocm_lora_expand_kernel(
     tok_ids = tl.load(tok_idx_ptr + start + offs_m, mask=m_mask, other=0).to(tl.int64)
     offs_r, offs_n = tl.arange(0, RANK_TILE), cta_n + tl.arange(0, BLOCK_N)
     r_mask, n_mask = offs_r < RANK, offs_n < curr_n
-    mr_mask = m_mask[:, None] & r_mask[None, :]
-
     in_base = in_ptr + slice_id * in_s0 + tok_ids[:, None] * RANK + offs_r[None, :]
-    if FUSED_REDUCE:
-        h_acc = tl.load(in_base, mask=mr_mask, other=0.0)
-        for sk in tl.static_range(1, SPLIT_K):
-            h_acc += tl.load(in_base + sk * in_s1, mask=mr_mask, other=0.0)
-        h_bf16 = (h_acc * scaling).to(tl.bfloat16)
-    else:
-        h_bf16 = tl.load(in_base, mask=mr_mask, other=0.0)
-
     if SLICE_NUM == 1:
         cur_lb, lb_d0, lb_d1, slice_start = lb_ptrs, lb_d0_ptr, lb_d1_ptr, 0
     else:
         cur_lb = tl.load(lb_ptrs + slice_id).to(tl.pointer_type(tl.bfloat16))
         lb_d0, lb_d1 = tl.load(lb_d0_ptr + slice_id), tl.load(lb_d1_ptr + slice_id)
         slice_start = tl.load(slice_start_loc_ptr + slice_id)
-    b_off = lora_id.to(tl.int64) * lb_d0 + offs_n[None, :] * lb_d1 + offs_r[:, None]
-    b_t = tl.load(cur_lb + b_off, mask=r_mask[:, None] & n_mask[None, :], other=0.0)
-    acc_y = tl.dot(h_bf16, b_t)
+    acc_y = _reduce_split_k_and_dot(
+        in_base,
+        cur_lb,
+        lora_id,
+        lb_d0,
+        lb_d1,
+        in_s1,
+        scaling,
+        offs_r,
+        offs_n,
+        m_mask,
+        r_mask,
+        n_mask,
+        SPLIT_K=SPLIT_K,
+        FUSED_REDUCE=FUSED_REDUCE,
+    )
     out_ptrs = out_ptr + tok_ids[:, None] * out_d0 + (slice_start + offs_n[None, :])
     out_mask = m_mask[:, None] & n_mask[None, :]
     if ADD_INPUTS:
@@ -651,4 +684,192 @@ def rocm_fused_lora_dispatch(
         slot_info_cpu,
         float(scaling),
         add_inputs,
+    )
+
+
+@triton.jit
+def _rocm_lora_postmix_residual_add_kernel(
+    partials_ptr,
+    lb_ptr,
+    res_ptr,
+    post_ptr,
+    M,
+    H,
+    tok_idx_ptr,
+    num_tok_ptr,
+    start_loc_ptr,
+    lora_ids_ptr,
+    p_s1,
+    lb_d0,
+    lb_d1,
+    r_s0,
+    r_s1,
+    pm_s0,
+    pm_s1,
+    scaling,
+    RANK: tl.constexpr,
+    RANK_TILE: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HC_MULT: tl.constexpr,
+):
+    """Fused Split-K reduce + LoRA expand + multi-stream post_mix residual add."""
+    pid_mn, lora_idx = tl.program_id(0), tl.program_id(1)
+    lora_id = tl.load(lora_ids_ptr + lora_idx)
+    if lora_id == -1:
+        return
+    lora_m_size = tl.load(num_tok_ptr + lora_idx)
+    cta_m_num = tl.cdiv(M, BLOCK_M)
+    cta_m = (pid_mn % cta_m_num) * BLOCK_M
+    cta_n = (pid_mn // cta_m_num) * BLOCK_N
+    if cta_m >= lora_m_size or cta_n >= H:
+        return
+
+    offs_m = cta_m + tl.arange(0, BLOCK_M)
+    m_mask = offs_m < lora_m_size
+    start = tl.load(start_loc_ptr + lora_idx)
+    tok_ids = tl.load(tok_idx_ptr + start + offs_m, mask=m_mask, other=0).to(tl.int64)
+    offs_r, offs_n = tl.arange(0, RANK_TILE), cta_n + tl.arange(0, BLOCK_N)
+    r_mask, n_mask = offs_r < RANK, offs_n < H
+    in_base = partials_ptr + tok_ids[:, None] * RANK + offs_r[None, :]
+    dy = _reduce_split_k_and_dot(
+        in_base,
+        lb_ptr,
+        lora_id,
+        lb_d0,
+        lb_d1,
+        p_s1,
+        scaling,
+        offs_r,
+        offs_n,
+        m_mask,
+        r_mask,
+        n_mask,
+        SPLIT_K=SPLIT_K,
+    )
+    mask2 = m_mask[:, None] & n_mask[None, :]
+    for j in tl.static_range(0, HC_MULT):
+        pj = tl.load(post_ptr + tok_ids * pm_s0 + j * pm_s1, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        r_ptrs = res_ptr + tok_ids[:, None] * r_s0 + j * r_s1 + offs_n[None, :]
+        r_old = tl.load(r_ptrs, mask=mask2, other=0.0).to(tl.float32)
+        tl.store(
+            r_ptrs,
+            (r_old + pj[:, None] * dy).to(res_ptr.dtype.element_ty),
+            mask=mask2,
+        )
+
+
+def _rocm_fused_lora_postmix_residual_add_impl(
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    x_data: torch.Tensor,
+    x_scale: torch.Tensor | None,
+    lora_a_weights: list[torch.Tensor],
+    lora_b_weights: list[torch.Tensor],
+    tok_map: torch.Tensor,
+    tok_idx: torch.Tensor,
+    num_tok: torch.Tensor,
+    start_loc: torch.Tensor,
+    lora_ids: torch.Tensor,
+    no_lora: torch.Tensor,
+    num_active_t: torch.Tensor,
+    scaling: float,
+) -> None:
+    """Opaque custom-op body for R'[m, j, h] += post_mix[m, j] * lora(x)[m, h]."""
+    del tok_map
+    m = x_data.shape[0]
+    if m == 0 or (not torch.cuda.is_current_stream_capturing() and no_lora.item()):
+        return
+    num_active = int(num_active_t.item())
+    if num_active <= 0:
+        return
+    la, lb = tuple(lora_a_weights), tuple(lora_b_weights)
+    is_mxfp8 = x_scale is not None
+    if is_mxfp8 and x_scale.dtype != torch.uint8:
+        x_scale = x_scale.view(torch.uint8)
+    assert (
+        x_data.is_contiguous() and residual.is_contiguous() and post_mix.is_contiguous()
+    )
+    assert len(la) == 1 and residual.ndim == 3 and residual.dtype == torch.bfloat16
+    ab = _get_ab_meta(la, lb, residual.device)
+    assert ab.rank in SUPPORTED_RANKS
+    hc_mult, hidden = residual.shape[1], residual.shape[2]
+    assert post_mix.numel() == m * hc_mult
+    split_k = _choose_split_k(ab.k_dim, m, is_mxfp8, bool(envs.VLLM_BATCH_INVARIANT))
+    partials = _get_scratch(
+        "partials", (1, split_k, m, ab.rank), torch.float32, residual.device
+    )
+    meta_ptrs = (tok_idx, num_tok, start_loc, lora_ids)
+    _launch_shrink(x_data, x_scale, la, ab, partials, meta_ptrs, num_active, m, split_k)
+    pm_2d = post_mix.view(m, hc_mult)
+    bm = 16 if m <= 16 else (32 if m <= 32 else 64)
+    grid = (triton.cdiv(m, bm) * triton.cdiv(hidden, 128), num_active)
+    _rocm_lora_postmix_residual_add_kernel[grid](
+        partials,
+        ab.lb_arg,
+        residual,
+        pm_2d,
+        m,
+        hidden,
+        *meta_ptrs,
+        partials.stride(1),
+        ab.lb_d0,
+        ab.lb_d1,
+        residual.stride(0),
+        residual.stride(1),
+        pm_2d.stride(0),
+        pm_2d.stride(1),
+        scaling,
+        RANK=ab.rank,
+        RANK_TILE=max(16, ab.rank),
+        SPLIT_K=split_k,
+        BLOCK_M=bm,
+        BLOCK_N=128,
+        HC_MULT=hc_mult,
+        num_warps=4,
+        num_stages=2,
+        matrix_instr_nonkdim=16,
+    )
+
+
+try:
+    direct_register_custom_op(
+        op_name="rocm_fused_lora_postmix_residual_add",
+        op_func=_rocm_fused_lora_postmix_residual_add_impl,
+        mutates_args=["residual"],
+        fake_impl=lambda *_, **__: None,
+    )
+    _rocm_postmix_op = eager_bypass_custom_op(
+        "rocm_fused_lora_postmix_residual_add",
+        _rocm_fused_lora_postmix_residual_add_impl,
+    )
+except AttributeError:
+    _rocm_postmix_op = _rocm_fused_lora_postmix_residual_add_impl
+
+
+def rocm_fused_lora_postmix_residual_add(
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    x_data: torch.Tensor,
+    x_scale: torch.Tensor | None,
+    lora_a_weights: tuple[torch.Tensor, ...],
+    lora_b_weights: tuple[torch.Tensor, ...],
+    kernel_meta: LoRAKernelMeta,
+    *,
+    specialize_active_lora: bool = False,
+    scaling: float = 1.0,
+) -> None:
+    """In-place update R'[m, j, h] += post_mix[m, j] * lora(x)[m, h]."""
+    _rocm_postmix_op(
+        residual,
+        post_mix,
+        x_data,
+        x_scale,
+        list(lora_a_weights),
+        list(lora_b_weights),
+        *kernel_meta.meta_args(x_data.shape[0], specialize_active_lora),
+        float(scaling),
     )
