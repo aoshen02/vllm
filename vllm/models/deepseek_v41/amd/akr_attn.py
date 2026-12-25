@@ -31,6 +31,7 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
+    apply_lora_if_wrapped,
     decode_rows,
     linear_call,
     mxfp8_linear,
@@ -115,7 +116,10 @@ def dense_gemm(layer, hidden: torch.Tensor) -> torch.Tensor | None:
     gemm = layer.akr.dense_gemm
     if gemm is None or mxfp8_input(hidden) is not None:
         return None
-    return linear_call(gemm, hidden)
+    out = linear_call(gemm, hidden)
+    return (
+        None if out is None else apply_lora_if_wrapped(layer.fused_wqa_wkv, hidden, out)
+    )
 
 
 def indexer_wq_b(indexer, qr) -> torch.Tensor | None:
@@ -123,7 +127,8 @@ def indexer_wq_b(indexer, qr) -> torch.Tensor | None:
     gemm = indexer.akr_dense_gemm
     if gemm is None or not isinstance(qr, QuantizedActivation):
         return None
-    return linear_call(gemm, qr)
+    out = linear_call(gemm, qr)
+    return None if out is None else apply_lora_if_wrapped(indexer.wq_b, qr, out)
 
 
 def wq_b(layer, qr) -> torch.Tensor | None:
@@ -132,7 +137,8 @@ def wq_b(layer, qr) -> torch.Tensor | None:
     gemm = layer.akr.wq_b
     if gemm is None or not isinstance(qr, QuantizedActivation):
         return None
-    return linear_call(gemm, qr)
+    out = linear_call(gemm, qr)
+    return None if out is None else apply_lora_if_wrapped(layer.wq_b, qr, out)
 
 
 # ---------------------------------------------------------------- norm_dual
@@ -180,8 +186,15 @@ def kv_score_serves(layer, hidden: torch.Tensor) -> bool:
 
     st = layer.akr
     m = hidden.shape[0]
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
     if (
         st.kv_score is None
+        or isinstance(layer.indexer.weights_proj, BaseLayerWithLoRA)
+        or (
+            layer.compressor is not None
+            and isinstance(layer.compressor.fused_wkv_wgate, BaseLayerWithLoRA)
+        )
         or hidden.dim() != 2
         or hidden.dtype != torch.bfloat16
         or not hidden.is_contiguous()
@@ -229,7 +242,9 @@ def compress_insert(compressor, kv_score, positions, md) -> bool:
     layer = st.layer
     indexer = layer.indexer
     n = kv_score.shape[0]
-    if st.wk is None or not decode_rows(n):
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
+    if st.wk is None or isinstance(indexer.wk, BaseLayerWithLoRA) or not decode_rows(n):
         return False
     main_md = md[compressor.k_cache_prefix]
     idx_md = md[indexer.k_cache.prefix]
