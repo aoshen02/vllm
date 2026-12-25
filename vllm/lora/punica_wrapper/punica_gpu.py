@@ -112,10 +112,16 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             device=device,
             captured_lora_counts=captured_lora_counts,
         )
-<<<<<<< HEAD
         self._base_host_ring: list[tuple[torch.Tensor, ...]] = []
         self._base_host_ring_idx = 0
         self._base_host_ring_cap = 0
+        self._use_rocm_fused_lora = (
+            HAS_TRITON and current_platform.is_rocm() and current_platform.supports_mx()
+        )
+        if self._use_rocm_fused_lora:
+            rfl.preallocate_scratch(
+                max_num_batched_tokens, self.lora_config.max_lora_rank, device
+            )
 
     def _next_base_host_slot(self, min_cap: int) -> tuple[torch.Tensor, ...]:
         cap = max(self._token_lora_indices.numel(), min_cap)
@@ -135,14 +141,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         buf = self._base_host_ring[self._base_host_ring_idx & (_BASE_RING_SLOTS - 1)]
         self._base_host_ring_idx += 1
         return buf
-=======
-        self._use_rocm_fused_lora = (
-            HAS_TRITON and current_platform.is_rocm() and current_platform.supports_mx()
-        )
-        if self._use_rocm_fused_lora:
-            rfl.preallocate_scratch(
-                max_num_batched_tokens, self.lora_config.max_lora_rank, device
-            )
 
     def supports_quantized_input(
         self,
@@ -157,7 +155,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
                 None, x.data, x.scale, lora_a_stacked, lora_b_stacked
             )
         )
->>>>>>> pr/p1-2b-rocm-lora-large-m-hybrid
 
     def supports_lora_postmix_residual(
         self, lora_b_stacked: tuple[torch.Tensor, ...]
