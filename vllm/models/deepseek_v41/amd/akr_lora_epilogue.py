@@ -45,10 +45,13 @@ _SITE_MIN_M: dict[str, int] = {
     "fused_wqa_wkv": 1280,
 }
 
-_H_SCRATCH: dict[tuple[int | None, int], torch.Tensor] = {}
+_H_SCRATCH_POOLS: dict[tuple[int | None, int], list[torch.Tensor]] = {}
+_H_STREAM_SLOTS: dict[tuple[int | None, int], dict[int, int]] = {}
 _H_SCRATCH_HISTORY: list[torch.Tensor] = []
 _SCALE_IDX_CACHE: dict[tuple[int | None, int], torch.Tensor] = {}
-_SCALE_PAD_BUF: dict[tuple[int | None, int], torch.Tensor] = {}
+_SCALE_PAD_POOLS: dict[tuple[int | None, int], list[torch.Tensor]] = {}
+_SCALE_STREAM_SLOTS: dict[tuple[int | None, int], dict[int, int]] = {}
+_NUM_EPILOGUE_STREAMS = 6
 _FIRED_SITES: set[tuple[str, bool]] = set()
 _MAX_SCALE_ROWS = 4096
 
@@ -77,17 +80,29 @@ def _site_min_m(site: str) -> int:
 
 def _get_h_scratch(device: torch.device, m: int, rank: int) -> torch.Tensor:
     key = (device.index, rank)
-    buf = _H_SCRATCH.get(key)
+    pool = _H_SCRATCH_POOLS.setdefault(key, [])
+    smap = _H_STREAM_SLOTS.setdefault(key, {})
+    sid = torch.cuda.current_stream(device).cuda_stream
+    slot = smap.get(sid)
+    if slot is None:
+        slot = len(smap)
+        smap[sid] = slot
+    buf = pool[slot] if slot < len(pool) else None
     if buf is None or buf.shape[1] < m:
         assert not torch.cuda.is_current_stream_capturing(), (
-            f"track_b h_bf16 scratch (m={m}, r={rank}) must be "
+            f"track_b h_bf16 scratch (slot={slot}, m={m}, r={rank}) must be "
             "preallocated before capture"
         )
         if buf is not None:
             _H_SCRATCH_HISTORY.append(buf)
         cap = max(m, EPILOGUE_MAX_ROWS)
+        target_len = max(slot + 1, _NUM_EPILOGUE_STREAMS)
+        while len(pool) < target_len:
+            pool.append(
+                torch.empty((2, cap, rank), dtype=torch.bfloat16, device=device)
+            )
         buf = torch.empty((2, cap, rank), dtype=torch.bfloat16, device=device)
-        _H_SCRATCH[key] = buf
+        pool[slot] = buf
     return buf[:, :m, :]
 
 
@@ -104,9 +119,10 @@ def _get_scale_shuffle_index(device: torch.device, k: int) -> torch.Tensor | Non
         idx = _SCALE_IDX_CACHE[key] = (
             shuffle_scale_a16w4(base, 1, False).reshape(-1).to(device)
         )
-        _SCALE_PAD_BUF[key] = torch.full(
-            (_MAX_SCALE_ROWS, sc), 127, dtype=torch.uint8, device=device
-        )
+        _SCALE_PAD_POOLS[key] = [
+            torch.full((_MAX_SCALE_ROWS, sc), 127, dtype=torch.uint8, device=device)
+            for _ in range(_NUM_EPILOGUE_STREAMS)
+        ]
     return idx
 
 
@@ -119,20 +135,32 @@ def shuffle_activation_scale_for_k(scale: torch.Tensor, k: int) -> torch.Tensor:
     m, sc = scale.shape
     padded = (m + 31) // 32 * 32
     idx = (
-        _get_scale_shuffle_index(scale.device, k)
-        if padded <= _MAX_SCALE_ROWS
-        else None
+        _get_scale_shuffle_index(scale.device, k) if padded <= _MAX_SCALE_ROWS else None
     )
     if idx is None:
         return _common._preshuffle_activation_scale(scale)
     room = (
-        scale.untyped_storage().nbytes()
-        - scale.storage_offset() * scale.element_size()
+        scale.untyped_storage().nbytes() - scale.storage_offset() * scale.element_size()
     )
     if room >= padded * sc and scale.is_contiguous():
         src = torch.as_strided(scale, (padded * sc,), (1,), scale.storage_offset())
     else:
-        pad = _SCALE_PAD_BUF[(scale.device.index, k)][:padded]
+        key = (scale.device.index, k)
+        smap = _SCALE_STREAM_SLOTS.setdefault(key, {})
+        sid = torch.cuda.current_stream(scale.device).cuda_stream
+        slot = smap.get(sid)
+        if slot is None:
+            slot = len(smap)
+            smap[sid] = slot
+        pool = _SCALE_PAD_POOLS[key]
+        if slot >= len(pool):
+            assert not torch.cuda.is_current_stream_capturing()
+            pool.append(
+                torch.full(
+                    (_MAX_SCALE_ROWS, sc), 127, dtype=torch.uint8, device=scale.device
+                )
+            )
+        pad = pool[slot][:padded]
         pad[:m].copy_(scale)
         src = pad.reshape(-1)
     return torch.index_select(src, 0, idx[: padded * sc]).view(padded, sc)
@@ -152,10 +180,7 @@ def _lora_weights_compatible(linear: Any, n: int, k: int) -> bool:
     rank = la[0].shape[-2]
     if rank not in SUPPORTED_RANKS:
         return False
-    if any(
-        w.dtype != torch.bfloat16 or not w.is_contiguous()
-        for w in (*la, *lb)
-    ):
+    if any(w.dtype != torch.bfloat16 or not w.is_contiguous() for w in (*la, *lb)):
         return False
     if any(a.shape[-1] != k or a.shape[-2] != rank for a in la):
         return False
@@ -481,8 +506,18 @@ def _warmup_all(
             if cfg not in seen_q:
                 seen_q.add(cfg)
                 lora_shrink_to_h(
-                    xc_q, xs_q, a_q, None, h_dummy[0], None, tmap_dummy, 0, 1.0,
-                    nw=cfg[0], mt=cfg[1], ksp=cfg[2],
+                    xc_q,
+                    xs_q,
+                    a_q,
+                    None,
+                    h_dummy[0],
+                    None,
+                    tmap_dummy,
+                    0,
+                    1.0,
+                    nw=cfg[0],
+                    mt=cfg[1],
+                    ksp=cfg[2],
                 )
 
     for _site, (h, n_slices, slice0_n, allow_mx_shrink) in site_handles.items():
@@ -586,9 +621,7 @@ def post_load(model: torch.nn.Module, draft: bool) -> None:
                 refill_handle(st, "ep_wqa_wkv", h)
                 n_wqa += 1
                 device = device or h.weight.device
-                site_handles.setdefault(
-                    "fused_wqa_wkv", (st.ep_wqa_wkv, 2, 1280, True)
-                )
+                site_handles.setdefault("fused_wqa_wkv", (st.ep_wqa_wkv, 2, 1280, True))
             h = prepare_epilogue_handle(mod.wo_b)
             if h is not None:
                 refill_handle(st, "ep_wo_b", h)

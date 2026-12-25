@@ -80,6 +80,13 @@ def _rocm_lora_shrink_kernel(
     lid_off = lora_id.to(tl.int64) * la_s0
     if MERGED2:
         la0_base, la1_base = la_ptr + lid_off, la1_ptr + lid_off
+    elif SLICE_NUM == 2:
+        cur = tl.where(
+            slice_id == 0,
+            la_ptr.to(tl.int64),
+            la1_ptr.to(tl.int64),
+        ).to(tl.pointer_type(tl.bfloat16))
+        la0_base = cur + lid_off
     else:
         cur = (
             la_ptr
@@ -224,6 +231,7 @@ def _reduce_split_k_and_dot(
 def _rocm_lora_expand_kernel(
     in_ptr,
     lb_ptrs,
+    lb1_ptr,
     out_ptr,
     M,
     MAX_N,
@@ -237,6 +245,10 @@ def _rocm_lora_expand_kernel(
     in_s1,
     lb_d0_ptr,
     lb_d1_ptr,
+    lb1_d0,
+    lb1_d1,
+    slice0_n,
+    slice1_n,
     out_d0,
     scaling,
     RANK: tl.constexpr,
@@ -259,7 +271,12 @@ def _rocm_lora_expand_kernel(
     cta_m = (pid_mn % cta_m_num) * BLOCK_M
     if cta_m >= lora_m_size:
         return
-    curr_n = MAX_N if SAME_STRIDE else tl.load(output_hs_ptr + slice_id)
+    if SLICE_NUM == 1:
+        curr_n = MAX_N
+    elif SLICE_NUM == 2:
+        curr_n = MAX_N if SAME_STRIDE else tl.where(slice_id == 0, slice0_n, slice1_n)
+    else:
+        curr_n = MAX_N if SAME_STRIDE else tl.load(output_hs_ptr + slice_id)
     cta_n = (pid_mn // cta_m_num) * BLOCK_N
     if cta_n >= curr_n:
         return
@@ -273,6 +290,15 @@ def _rocm_lora_expand_kernel(
     in_base = in_ptr + slice_id * in_s0 + tok_ids[:, None] * RANK + offs_r[None, :]
     if SLICE_NUM == 1:
         cur_lb, lb_d0, lb_d1, slice_start = lb_ptrs, lb_d0_ptr, lb_d1_ptr, 0
+    elif SLICE_NUM == 2:
+        cur_lb = tl.where(
+            slice_id == 0,
+            lb_ptrs.to(tl.int64),
+            lb1_ptr.to(tl.int64),
+        ).to(tl.pointer_type(tl.bfloat16))
+        lb_d0 = tl.where(slice_id == 0, lb_d0_ptr, lb1_d0)
+        lb_d1 = tl.where(slice_id == 0, lb_d1_ptr, lb1_d1)
+        slice_start = tl.where(slice_id == 0, 0, slice0_n)
     else:
         cur_lb = tl.load(lb_ptrs + slice_id).to(tl.pointer_type(tl.bfloat16))
         lb_d0, lb_d1 = tl.load(lb_d0_ptr + slice_id), tl.load(lb_d1_ptr + slice_id)
@@ -301,38 +327,85 @@ def _rocm_lora_expand_kernel(
 
 
 _PTR_CACHE: dict[tuple, _ABMeta] = {}
-_SCRATCH_CACHE: dict[tuple[str, int | None, int], torch.Tensor] = {}
+_SCRATCH_POOLS: dict[tuple[str, int | None, int], list[torch.Tensor]] = {}
+_SCRATCH_STREAM_SLOTS: dict[tuple[str, int | None, int], dict[int, int]] = {}
+_NUM_SCRATCH_STREAMS = 6
 # Retain replaced scratch tensors so captured HIP graphs never dereference freed HBM.
 _PINNED_SCRATCH_HISTORY: list[torch.Tensor] = []
+
+
+def _alloc_scratch_buf(
+    kind: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    cap: int,
+) -> torch.Tensor:
+    alloc = (
+        (max(shape[0], 2), max(shape[1], 16), max(shape[2], cap), shape[3])
+        if kind == "partials"
+        else (max(shape[0], 2), max(shape[1], cap), shape[2])
+    )
+    return torch.empty(alloc, dtype=dtype, device=device)
 
 
 def _get_scratch(
     kind: str, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
     key = (kind, device.index, shape[-1])
-    buf = _SCRATCH_CACHE.get(key)
+    pool = _SCRATCH_POOLS.setdefault(key, [])
+    smap = _SCRATCH_STREAM_SLOTS.setdefault(key, {})
+    smap.setdefault(torch.cuda.default_stream(device).cuda_stream, 0)
+    sid = torch.cuda.current_stream(device).cuda_stream
+    slot = smap.get(sid)
+    if slot is None:
+        slot = len(smap)
+        smap[sid] = slot
+    buf = pool[slot] if slot < len(pool) else None
     if buf is None or any(b < s for b, s in zip(buf.shape, shape, strict=True)):
         assert not torch.cuda.is_current_stream_capturing(), (
-            f"rocm_fused_lora {kind} scratch must be pre-sized before graph capture"
+            f"rocm_fused_lora {kind} scratch slot={slot} must be preallocated"
         )
         if buf is not None:
             _PINNED_SCRATCH_HISTORY.append(buf)
-        alloc = (
-            (max(shape[0], 2), max(shape[1], 16), max(shape[2], 32768), shape[3])
-            if kind == "partials"
-            else (max(shape[0], 2), max(shape[1], 32768), shape[2])
-        )
-        buf = torch.empty(alloc, dtype=dtype, device=device)
-        _SCRATCH_CACHE[key] = buf
+        cap = 32768 if slot == 0 else 4096
+        while len(pool) <= slot:
+            pool.append(_alloc_scratch_buf(kind, shape, dtype, device, cap))
+        buf = _alloc_scratch_buf(kind, shape, dtype, device, cap)
+        pool[slot] = buf
     return buf[tuple(slice(0, s) for s in shape)]
 
 
 def preallocate_scratch(max_tokens: int, max_rank: int, device: torch.device) -> None:
-    """Eagerly allocate scratch outside capture so graph capture never asserts."""
+    """Eagerly allocate per-stream scratch pool outside graph capture."""
     if max_rank in SUPPORTED_RANKS and device.type == "cuda":
         mt = max(max_tokens, 1)
-        _get_scratch("partials", (2, 16, mt, max_rank), torch.float32, device)
-        _get_scratch("h", (2, mt, max_rank), torch.bfloat16, device)
+        aux_mt = min(max(mt, 4096), 4096)
+        default_sid = torch.cuda.default_stream(device).cuda_stream
+        for kind, dtype, full_shape, aux_shape in (
+            (
+                "partials",
+                torch.float32,
+                (2, 16, mt, max_rank),
+                (2, 16, aux_mt, max_rank),
+            ),
+            ("h", torch.bfloat16, (2, mt, max_rank), (2, aux_mt, max_rank)),
+        ):
+            key = (kind, device.index, max_rank)
+            _SCRATCH_STREAM_SLOTS.setdefault(key, {}).setdefault(default_sid, 0)
+            pool = _SCRATCH_POOLS.setdefault(key, [])
+            if not pool or any(
+                b < s for b, s in zip(pool[0].shape, full_shape, strict=True)
+            ):
+                if pool:
+                    _PINNED_SCRATCH_HISTORY.append(pool[0])
+                buf0 = _alloc_scratch_buf(kind, full_shape, dtype, device, 32768)
+                if pool:
+                    pool[0] = buf0
+                else:
+                    pool.append(buf0)
+            while len(pool) < _NUM_SCRATCH_STREAMS:
+                pool.append(_alloc_scratch_buf(kind, aux_shape, dtype, device, 4096))
 
 
 def _get_ab_meta(
@@ -342,9 +415,13 @@ def _get_ab_meta(
     if (cached := _PTR_CACHE.get(key)) is not None:
         return cached
     la0, lb0, hs = la[0], lb[0], tuple(w.shape[-2] for w in lb)
-    if len(la) == 1:
+    if len(la) <= 2:
+        # 1- and 2-slice layers pass pointers/strides directly (graph-capture safe).
         la_a, lb_a, d0, d1, ss, oh = la0, lb0, lb0.stride(0), lb0.stride(-2), None, None
     else:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "rocm_fused_lora >2-slice pointer tables must be cached before capture"
+        )
         i64 = lambda v: torch.tensor(v, dtype=torch.int64, device=device)  # noqa: E731
         la_a, lb_a = i64([w.data_ptr() for w in la]), i64([w.data_ptr() for w in lb])
         d0, d1 = i64([w.stride(0) for w in lb]), i64([w.stride(-2) for w in lb])
@@ -456,8 +533,8 @@ def _launch_shrink(
     _rocm_lora_shrink_kernel[grid](
         x_data,
         x_scale if is_mxfp8 else x_data,
-        la[0] if merged2 else ab.la_arg,
-        la[1] if merged2 else la[0],
+        la[0] if (merged2 or n_slices == 2) else ab.la_arg,
+        la[1] if (merged2 or n_slices == 2) else la[0],
         partials,
         ab.k_dim,
         *meta_ptrs,
@@ -616,19 +693,25 @@ def _rocm_fused_lora_dispatch_impl(
         )
 
     grid = (triton.cdiv(m, bm_e) * triton.cdiv(max_n, bn_e), n_slices, num_active)
+    lb1 = lb[1] if n_slices == 2 else lb[0]
     _rocm_lora_expand_kernel[grid](
         in_buf,
-        ab.lb_arg,
+        lb[0] if n_slices == 2 else ab.lb_arg,
+        lb1,
         y,
         m,
         max_n,
         *meta_ptrs,
-        ab.slice_starts if n_slices > 1 else y,
-        ab.output_hs if n_slices > 1 else y,
+        ab.slice_starts if n_slices > 2 else y,
+        ab.output_hs if n_slices > 2 else y,
         in_buf.stride(0),
         in_s1,
-        ab.lb_d0,
-        ab.lb_d1,
+        lb[0].stride(0) if n_slices == 2 else ab.lb_d0,
+        lb[0].stride(-2) if n_slices == 2 else ab.lb_d1,
+        lb1.stride(0),
+        lb1.stride(-2),
+        ab.hs_list[0],
+        ab.hs_list[1] if n_slices == 2 else ab.hs_list[0],
         y.stride(0),
         scaling,
         RANK=ab.rank,
