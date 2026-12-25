@@ -201,10 +201,13 @@ def fused_embedding(layer, input_ids: torch.Tensor) -> torch.Tensor | None:
     """`layer(input_ids)` of a TP-sharded bf16 `VocabParallelEmbedding` with one
     gather launch, or None when unsupported."""
     from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.lora.layers import BaseLayerWithLoRA
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
 
+    if isinstance(layer, BaseLayerWithLoRA):
+        return None
     idx = layer.shard_indices
     weight = layer.weight
     if (
