@@ -12,6 +12,9 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 SUPPORTED_RANKS = frozenset({8, 16, 32, 64})
+_ADDMM_WORK_THRESHOLD = 3_500_000
+_WIDE_N_THRESHOLD = 16384
+_DEFAULT_SLOT_INFO_CPU = torch.full((2,), -1, dtype=torch.int32)
 
 
 class _ABMeta(NamedTuple):
@@ -24,6 +27,9 @@ class _ABMeta(NamedTuple):
     hs_list: tuple[int, ...]
     rank: int
     k_dim: int
+    max_loras: int
+    la_t: tuple[torch.Tensor, ...]
+    lb_t: tuple[torch.Tensor, ...]
 
 
 @triton.jit
@@ -119,6 +125,72 @@ def _rocm_lora_shrink_kernel(
 
 
 @triton.jit
+def _rocm_lora_reduce_kernel(
+    partials_ptr,
+    h_ptr,
+    tok_lora_map_ptr,
+    tok_idx_ptr,
+    num_tok_ptr,
+    start_loc_ptr,
+    lora_ids_ptr,
+    M,
+    target_slot,
+    p_s0,
+    p_s1,
+    h_s0,
+    scaling,
+    RANK: tl.constexpr,
+    RANK_TILE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    MASK_SLOT: tl.constexpr,
+):
+    """Deterministic Split-K reduction partials -> h_bf16 (masked or multi-LoRA)."""
+    pid_m, slice_id = tl.program_id(0), tl.program_id(1)
+    cta_m = pid_m * BLOCK_M
+    offs_r = tl.arange(0, RANK_TILE)
+    r_mask = offs_r < RANK
+
+    if MASK_SLOT:
+        if cta_m >= M:
+            return
+        offs_m = cta_m + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < M
+        tok_ids = offs_m.to(tl.int64)
+        row_lids = tl.load(tok_lora_map_ptr + offs_m, mask=m_mask, other=-1)
+        load_mask = (m_mask & (row_lids == target_slot))[:, None] & r_mask[None, :]
+    else:
+        lora_idx = tl.program_id(2)
+        if tl.load(lora_ids_ptr + lora_idx) == -1:
+            return
+        lora_m_size = tl.load(num_tok_ptr + lora_idx)
+        if cta_m >= lora_m_size:
+            return
+        offs_m = cta_m + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < lora_m_size
+        start = tl.load(start_loc_ptr + lora_idx)
+        tok_ids = tl.load(tok_idx_ptr + start + offs_m, mask=m_mask, other=0).to(
+            tl.int64
+        )
+        load_mask = m_mask[:, None] & r_mask[None, :]
+
+    p_base = partials_ptr + slice_id * p_s0 + tok_ids[:, None] * RANK + offs_r[None, :]
+    acc = tl.load(p_base, mask=load_mask, other=0.0)
+    for sk in tl.static_range(1, SPLIT_K):
+        acc += tl.load(p_base + sk * p_s1, mask=load_mask, other=0.0)
+    out = (acc * scaling).to(tl.bfloat16)
+    if MASK_SLOT:
+        out = tl.where(
+            load_mask, out, tl.zeros((BLOCK_M, RANK_TILE), dtype=tl.bfloat16)
+        )
+    tl.store(
+        h_ptr + slice_id * h_s0 + tok_ids[:, None] * RANK + offs_r[None, :],
+        out,
+        mask=m_mask[:, None] & r_mask[None, :],
+    )
+
+
+@triton.jit
 def _rocm_lora_expand_kernel(
     in_ptr,
     lb_ptrs,
@@ -142,11 +214,12 @@ def _rocm_lora_expand_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SPLIT_K: tl.constexpr,
+    FUSED_REDUCE: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
     SAME_STRIDE: tl.constexpr,
     SLICE_NUM: tl.constexpr,
 ):
-    """Fused Split-K reduce + LoRA expand."""
+    """LoRA expand from either Split-K partials (fused reduce) or h_bf16."""
     pid_mn, slice_id, lora_idx = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     lora_id = tl.load(lora_ids_ptr + lora_idx)
     if lora_id == -1:
@@ -170,10 +243,13 @@ def _rocm_lora_expand_kernel(
     mr_mask = m_mask[:, None] & r_mask[None, :]
 
     in_base = in_ptr + slice_id * in_s0 + tok_ids[:, None] * RANK + offs_r[None, :]
-    h_acc = tl.load(in_base, mask=mr_mask, other=0.0)
-    for sk in tl.static_range(1, SPLIT_K):
-        h_acc += tl.load(in_base + sk * in_s1, mask=mr_mask, other=0.0)
-    h_bf16 = (h_acc * scaling).to(tl.bfloat16)
+    if FUSED_REDUCE:
+        h_acc = tl.load(in_base, mask=mr_mask, other=0.0)
+        for sk in tl.static_range(1, SPLIT_K):
+            h_acc += tl.load(in_base + sk * in_s1, mask=mr_mask, other=0.0)
+        h_bf16 = (h_acc * scaling).to(tl.bfloat16)
+    else:
+        h_bf16 = tl.load(in_base, mask=mr_mask, other=0.0)
 
     if SLICE_NUM == 1:
         cur_lb, lb_d0, lb_d1, slice_start = lb_ptrs, lb_d0_ptr, lb_d1_ptr, 0
@@ -208,7 +284,11 @@ def _get_scratch(
         )
         if buf is not None:
             _PINNED_SCRATCH_HISTORY.append(buf)
-        alloc = (max(shape[0], 2), max(shape[1], 16), max(shape[2], 32768), shape[3])
+        alloc = (
+            (max(shape[0], 2), max(shape[1], 16), max(shape[2], 32768), shape[3])
+            if kind == "partials"
+            else (max(shape[0], 2), max(shape[1], 32768), shape[2])
+        )
         buf = torch.empty(alloc, dtype=dtype, device=device)
         _SCRATCH_CACHE[key] = buf
     return buf[tuple(slice(0, s) for s in shape)]
@@ -217,9 +297,9 @@ def _get_scratch(
 def preallocate_scratch(max_tokens: int, max_rank: int, device: torch.device) -> None:
     """Eagerly allocate scratch outside capture so graph capture never asserts."""
     if max_rank in SUPPORTED_RANKS and device.type == "cuda":
-        _get_scratch(
-            "partials", (2, 16, max(max_tokens, 1), max_rank), torch.float32, device
-        )
+        mt = max(max_tokens, 1)
+        _get_scratch("partials", (2, 16, mt, max_rank), torch.float32, device)
+        _get_scratch("h", (2, mt, max_rank), torch.bfloat16, device)
 
 
 def _get_ab_meta(
@@ -236,7 +316,22 @@ def _get_ab_meta(
         la_a, lb_a = i64([w.data_ptr() for w in la]), i64([w.data_ptr() for w in lb])
         d0, d1 = i64([w.stride(0) for w in lb]), i64([w.stride(-2) for w in lb])
         ss, oh = i64([sum(hs[:i]) for i in range(len(hs))]), i64(hs)
-    meta = _ABMeta(la_a, lb_a, d0, d1, ss, oh, hs, la0.shape[-2], la0.shape[-1])
+    la_t = tuple((w.squeeze(1) if w.ndim == 4 else w).transpose(-2, -1) for w in la)
+    lb_t = tuple((w.squeeze(1) if w.ndim == 4 else w).transpose(-2, -1) for w in lb)
+    meta = _ABMeta(
+        la_a,
+        lb_a,
+        d0,
+        d1,
+        ss,
+        oh,
+        hs,
+        la0.shape[-2],
+        la0.shape[-1],
+        lb0.shape[0],
+        la_t,
+        lb_t,
+    )
     _PTR_CACHE[key] = meta
     return meta
 
@@ -255,6 +350,26 @@ def _choose_split_k(k_dim: int, m: int, is_mxfp8: bool, bi_mode: bool) -> int:
     return next(
         (sk for sk in (16, 8, 4, 2, 1) if sk <= target and k_dim % (sk * unit) == 0), 1
     )
+
+
+def _resolve_addmm_slot(
+    m: int,
+    total_n: int,
+    max_n: int,
+    n_slices: int,
+    max_loras: int,
+    bi_mode: bool,
+    add_inputs: bool,
+    single_slot_id: int,
+) -> int:
+    """Return slot >= 0 when hipBLASLt addmm is both safe and faster, else -1."""
+    if bi_mode or not add_inputs or m < 256 or m * total_n < _ADDMM_WORK_THRESHOLD:
+        return -1
+    if max_n < _WIDE_N_THRESHOLD and n_slices < 2 and m < 6144:
+        return -1
+    if torch.cuda.is_current_stream_capturing():
+        return 0 if max_loras == 1 else -1
+    return single_slot_id if single_slot_id >= 0 else (0 if max_loras == 1 else -1)
 
 
 def can_use_rocm_fused_lora(
@@ -346,13 +461,14 @@ def _rocm_fused_lora_dispatch_impl(
     lora_ids: torch.Tensor,
     no_lora: torch.Tensor,
     num_active_t: torch.Tensor,
+    slot_info_cpu: torch.Tensor,
     scaling: float,
     add_inputs: bool,
 ) -> None:
-    """Opaque custom-op body for ROCm CDNA4 Split-K shrink + fused expand."""
-    del tok_map
+    """Opaque custom-op body for ROCm CDNA4 Split-K + hipBLASLt hybrid LoRA."""
     m = x_data.shape[0]
-    if m == 0 or (not torch.cuda.is_current_stream_capturing() and no_lora.item()):
+    capturing = torch.cuda.is_current_stream_capturing()
+    if m == 0 or (not capturing and no_lora.item()):
         return
     num_active = int(num_active_t.item())
     if num_active <= 0:
@@ -363,22 +479,112 @@ def _rocm_fused_lora_dispatch_impl(
     if is_mxfp8 and x_scale.dtype != torch.uint8:
         x_scale = x_scale.view(torch.uint8)
     ab = _get_ab_meta(la, lb, y.device)
-    n_slices, max_n = len(la), max(ab.hs_list)
+    rank_tile, n_slices = max(16, ab.rank), len(la)
+    max_n, total_n = max(ab.hs_list), sum(ab.hs_list)
     bi_mode = bool(envs.VLLM_BATCH_INVARIANT)
+    single_slot = int(slot_info_cpu[0].item())
+    uniform_slot = int(slot_info_cpu[1].item())
+
+    # Large uniform BF16 prefill: direct hipBLASLt mm + addmm avoids partials traffic.
+    if (
+        not is_mxfp8
+        and not bi_mode
+        and add_inputs
+        and m >= 4096
+        and uniform_slot >= 0
+        and not capturing
+    ):
+        h_buf = _get_scratch("h", (n_slices, m, ab.rank), torch.bfloat16, y.device)
+        off = 0
+        for si, n_sl in enumerate(ab.hs_list):
+            torch.mm(x_data, ab.la_t[si][uniform_slot], out=h_buf[si])
+            y_sl = y[:, off : off + n_sl]
+            torch.addmm(
+                y_sl,
+                h_buf[si],
+                ab.lb_t[si][uniform_slot],
+                beta=1.0,
+                alpha=float(scaling),
+                out=y_sl,
+            )
+            off += n_sl
+        return
+
     split_k = _choose_split_k(ab.k_dim, m, is_mxfp8, bi_mode)
     partials = _get_scratch(
         "partials", (n_slices, split_k, m, ab.rank), torch.float32, y.device
     )
     _launch_shrink(x_data, x_scale, la, ab, partials, meta_ptrs, num_active, m, split_k)
-    bm_e = 16 if m <= 16 else (32 if m <= 32 else 64)
-    bn_e = (
-        256
-        if (not bi_mode and max_n >= 2304 and m >= 768)
-        else (128 if max_n >= 1024 else 64)
+
+    target_slot = _resolve_addmm_slot(
+        m, total_n, max_n, n_slices, ab.max_loras, bi_mode, add_inputs, single_slot
     )
+    if target_slot >= 0:
+        h_buf = _get_scratch("h", (n_slices, m, ab.rank), torch.bfloat16, y.device)
+        _rocm_lora_reduce_kernel[(triton.cdiv(m, 64), n_slices)](
+            partials,
+            h_buf,
+            tok_map,
+            *meta_ptrs,
+            m,
+            target_slot,
+            partials.stride(0),
+            partials.stride(1),
+            h_buf.stride(0),
+            scaling,
+            RANK=ab.rank,
+            RANK_TILE=rank_tile,
+            BLOCK_M=64,
+            SPLIT_K=split_k,
+            MASK_SLOT=True,
+            num_warps=4,
+            num_stages=1,
+        )
+        off = 0
+        for si, n_sl in enumerate(ab.hs_list):
+            y_sl = y[:, off : off + n_sl]
+            torch.addmm(
+                y_sl, h_buf[si], ab.lb_t[si][target_slot], beta=1.0, alpha=1.0, out=y_sl
+            )
+            off += n_sl
+        return
+
+    use_two_stage = not bi_mode and max_n >= _WIDE_N_THRESHOLD and m >= 512
+    if use_two_stage:
+        h_buf = _get_scratch("h", (n_slices, m, ab.rank), torch.bfloat16, y.device)
+        _rocm_lora_reduce_kernel[(triton.cdiv(m, 64), n_slices, num_active)](
+            partials,
+            h_buf,
+            lora_ids,
+            *meta_ptrs,
+            m,
+            0,
+            partials.stride(0),
+            partials.stride(1),
+            h_buf.stride(0),
+            scaling,
+            RANK=ab.rank,
+            RANK_TILE=rank_tile,
+            BLOCK_M=64,
+            SPLIT_K=split_k,
+            MASK_SLOT=False,
+            num_warps=4,
+            num_stages=1,
+        )
+        in_buf, in_s1 = h_buf, 0
+        bm_e, bn_e = (128 if m >= 6144 else 64), (256 if m >= 1024 else 128)
+    else:
+        in_buf, in_s1 = partials, partials.stride(1)
+        bm_e = 16 if m <= 16 else (32 if m <= 32 else 64)
+        bn_e = (
+            256
+            if (not bi_mode and max_n >= 2304 and m >= 768)
+            else (128 if max_n >= 1024 else 64)
+        )
+
     grid = (triton.cdiv(m, bm_e) * triton.cdiv(max_n, bn_e), n_slices, num_active)
     _rocm_lora_expand_kernel[grid](
-        partials,
+        in_buf,
         ab.lb_arg,
         y,
         m,
@@ -386,17 +592,18 @@ def _rocm_fused_lora_dispatch_impl(
         *meta_ptrs,
         ab.slice_starts if n_slices > 1 else y,
         ab.output_hs if n_slices > 1 else y,
-        partials.stride(0),
-        partials.stride(1),
+        in_buf.stride(0),
+        in_s1,
         ab.lb_d0,
         ab.lb_d1,
         y.stride(0),
         scaling,
         RANK=ab.rank,
-        RANK_TILE=max(16, ab.rank),
+        RANK_TILE=rank_tile,
         BLOCK_M=bm_e,
         BLOCK_N=bn_e,
         SPLIT_K=split_k,
+        FUSED_REDUCE=not use_two_stage,
         ADD_INPUTS=add_inputs,
         SAME_STRIDE=all(h == ab.hs_list[0] for h in ab.hs_list),
         SLICE_NUM=n_slices,
@@ -432,7 +639,8 @@ def rocm_fused_lora_dispatch(
     scaling: float = 1.0,
     add_inputs: bool = True,
 ) -> None:
-    """ROCm CDNA4 Split-K Shrink + Fused Reduce-Expand LoRA dispatch."""
+    """ROCm CDNA4 Split-K Shrink + Fused Reduce-Expand / hipBLASLt LoRA dispatch."""
+    slot_info_cpu = getattr(kernel_meta, "slot_info_cpu", _DEFAULT_SLOT_INFO_CPU)
     _rocm_fused_lora_dispatch_op(
         y,
         x_data,
@@ -440,6 +648,7 @@ def rocm_fused_lora_dispatch(
         list(lora_a_weights),
         list(lora_b_weights),
         *kernel_meta.meta_args(x_data.shape[0], specialize_active_lora),
+        slot_info_cpu,
         float(scaling),
         add_inputs,
     )

@@ -22,6 +22,24 @@ def test_split_k_bi1_invariants() -> None:
         assert k % (sk * 64) == 0
 
 
+def test_resolve_addmm_slot_guards_bi1_and_multilora() -> None:
+    assert rfl._resolve_addmm_slot(2048, 32768, 32768, 1, 1, True, True, 0) == -1
+    assert rfl._resolve_addmm_slot(2048, 32768, 32768, 1, 4, False, True, -2) == -1
+    assert rfl._resolve_addmm_slot(256, 32768, 32768, 1, 4, False, True, 2) == 2
+    assert rfl._resolve_addmm_slot(768, 4608, 2304, 2, 1, False, True, 0) == 0
+    assert rfl._resolve_addmm_slot(768, 5120, 5120, 1, 1, False, True, 0) == -1
+
+
+def test_h_scratch_growth_retains_replaced_buffer() -> None:
+    rfl._SCRATCH_CACHE.clear()
+    rfl._PINNED_SCRATCH_HISTORY.clear()
+    h1 = rfl._get_scratch("h", (1, 16, 32), torch.bfloat16, torch.device("cpu"))
+    ptr1 = h1.data_ptr()
+    h2 = rfl._get_scratch("h", (3, 16, 32), torch.bfloat16, torch.device("cpu"))
+    assert h2.data_ptr() != ptr1
+    assert any(t.data_ptr() == ptr1 for t in rfl._PINNED_SCRATCH_HISTORY)
+
+
 def _fp32_ref_lora(
     y0: torch.Tensor,
     x: torch.Tensor,
