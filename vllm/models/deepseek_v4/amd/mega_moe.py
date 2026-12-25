@@ -3,6 +3,7 @@
 """AITER MegaMoE experts (fused dispatch, MXFP4 GEMMs, combine) for DeepSeek V4."""
 
 import dataclasses
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -237,6 +238,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
         self.prefix = prefix
         self.eplb_state = EplbLayerState()
+        self.capture_fn: Callable[[torch.Tensor], None] | None = None
         # This layer's slot within the group of layers that share its runtime
         # shape; the group's running count is also its `large_m_state_slots`.
         key = self._slot_group_key()
@@ -609,6 +611,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         """`placed`: `topk_ids` are already EPLB physical slots (the router
         applied `router_eplb_args`)."""
         assert self._capacities, "finalize_weights() must run before forward()"
+        if self.capture_fn is not None:
+            assert not placed, "routed-experts capture requires logical expert ids"
+            self.capture_fn(topk_ids)
         if self._count_experts:
             from vllm.models.deepseek_v41.amd import expert_counts
 
