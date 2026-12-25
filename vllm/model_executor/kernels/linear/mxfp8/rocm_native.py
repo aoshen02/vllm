@@ -34,7 +34,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
@@ -537,8 +537,8 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
             weight = dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale)
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale)
-        layer.weight_preshuffled = None
         if block_scale is None or not self.flydsl_enabled:
+            layer.weight_preshuffled = None
             return
         why = self._flydsl_fallback(layer)
         logger.info_once(
@@ -552,8 +552,11 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
             shuffled = rocm_aiter_ops.shuffle_weight(layer.weight.data, (16, 16))
             if not getattr(layer, "keep_row_major_weight", False):
                 replace_parameter(layer, "weight", shuffled)
-                shuffled = layer.weight.data
-            layer.weight_preshuffled = shuffled
+                layer.weight_preshuffled = layer.weight.data
+            else:
+                refill_derived(layer, "weight_preshuffled", shuffled)
+        else:
+            layer.weight_preshuffled = None
 
     def input_quant_key(self) -> QuantKey:
         # Row-major [M, K // 32] E8M0 scales, unlike FlashInfer's swizzled ones

@@ -662,9 +662,16 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return loaded_params
 
     def process_weights_after_loading(self) -> None:
+        from vllm.models.deepseek_v41.amd.mono import draft_ctx
+
         if self.use_mega_moe:
             finalize_mega_moe_weights(self)
         akr_hooks.run_post_load(self)
+        draft_ctx.refresh_kv_stacks()
+        for layer in getattr(self.model, "layers", ()):
+            mono = getattr(layer, "mono", None)
+            if mono is not None:
+                mono.refresh_after_reload(layer)
 
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.

@@ -401,6 +401,7 @@ class DeepseekV4DecoderLayer(nn.Module):
     def process_weights_after_loading(self) -> None:
         if self.mono is not None:
             self.mono.build_runner(self.attn_norm.weight.device, self)
+            self.mono.refresh_after_reload(self)
         if not self.use_mega_mhc or not self.hc_attn_fn.is_cuda:
             return
         # Reloads and in-place updates end here too; refilled in place, so
@@ -1819,6 +1820,11 @@ class DeepseekV41LLMForCausalLM(
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
+        embed = getattr(self.model, "embed_tokens", None)
+        embed = getattr(embed, "base_layer", embed)
+        embed_gather = getattr(embed, "_embed_gather", None)
+        if embed_gather is not None:
+            embed_gather.refresh()
         akr_hooks.run_post_load(self)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

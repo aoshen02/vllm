@@ -192,6 +192,45 @@ def plain_layers(attns: list[nn.Module]) -> bool:
     return len(attns) == 3 and all(_plain_layer(a) for a in attns)
 
 
+def _build_kv_stack(linears: list[nn.Module]):
+    n, k = linears[0].weight_preshuffled.shape
+    q_lora_rank, pad = n - KV_DIM, n - 3 * KV_DIM
+    ok = pad >= 0 and q_lora_rank % 32 == 0 and pad % 32 == 0 and k % 32 == 0
+    ok = ok and all(
+        type(getattr(getattr(m, "quant_method", None), "kernel", None)).__name__
+        == "RocmDotScaledMxfp8LinearKernel"
+        and m.weight_preshuffled.dtype == torch.float8_e4m3fn
+        and m.weight_preshuffled.shape == (n, k)
+        and m.weight_preshuffled.is_contiguous()
+        and m.weight_scale.shape == (n // 32, k // 32)
+        and m.weight_scale.dtype == linears[0].weight_scale.dtype
+        and m.weight_scale.is_contiguous()
+        for m in linears
+    )
+    if not ok:
+        return None
+    w = [m.weight_preshuffled.data.view(n // 16, 16 * k) for m in linears]
+    ws = [m.weight_scale.data for m in linears]
+    return (
+        torch.cat([x[q_lora_rank // 16 :] for x in w] + [w[0][: pad // 16]]).view(n, k),
+        torch.cat([x[q_lora_rank // 32 :] for x in ws] + [ws[0][: pad // 32]]),
+    )
+
+
+def refresh_kv_stacks() -> None:
+    """Refill cached stacked wkv tensors in place after direct weight reload."""
+    for entry_key, (_ptr_key, stack, linears) in list(_STACKS.items()):
+        if stack is None:
+            _STACKS.pop(entry_key, None)
+            continue
+        rebuilt = _build_kv_stack(linears)
+        if rebuilt is None:
+            _STACKS.pop(entry_key, None)
+            continue
+        stack[0].copy_(rebuilt[0])
+        stack[1].copy_(rebuilt[1])
+
+
 def _kv_stack(linears: list[nn.Module]):
     """The layers' kv weight rows and scales stacked into one [N, K] weight of
     the layers' own shape (3 * 512 kv rows, then padding), or None if the layers
@@ -208,34 +247,10 @@ def _kv_stack(linears: list[nn.Module]):
         return cached[1]
     if torch.cuda.is_current_stream_capturing():
         return None
-    stack = None
-    if None not in key:
-        n, k = linears[0].weight_preshuffled.shape
-        q_lora_rank, pad = n - KV_DIM, n - 3 * KV_DIM
-        ok = pad >= 0 and q_lora_rank % 32 == 0 and pad % 32 == 0 and k % 32 == 0
-        ok = ok and all(
-            type(getattr(getattr(m, "quant_method", None), "kernel", None)).__name__
-            == "RocmDotScaledMxfp8LinearKernel"
-            and m.weight_preshuffled.dtype == torch.float8_e4m3fn
-            and m.weight_preshuffled.shape == (n, k)
-            and m.weight_preshuffled.is_contiguous()
-            and m.weight_scale.shape == (n // 32, k // 32)
-            and m.weight_scale.dtype == linears[0].weight_scale.dtype
-            and m.weight_scale.is_contiguous()
-            for m in linears
-        )
-        if ok:
-            w = [m.weight_preshuffled.data.view(n // 16, 16 * k) for m in linears]
-            ws = [m.weight_scale.data for m in linears]
-            stack = (
-                torch.cat(
-                    [x[q_lora_rank // 16 :] for x in w] + [w[0][: pad // 16]]
-                ).view(n, k),
-                torch.cat([x[q_lora_rank // 32 :] for x in ws] + [ws[0][: pad // 32]]),
-            )
+    stack = None if None in key else _build_kv_stack(linears)
     if stack is None:
         logger.info_once("DSpark draft context: the layers' wkv stay separate GEMMs")
-    _STACKS[id(linears[0])] = (key, stack)
+    _STACKS[id(linears[0])] = (key, stack, list(linears))
     return stack
 
 
