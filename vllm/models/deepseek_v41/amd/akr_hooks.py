@@ -10,6 +10,7 @@ run.
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd import (
     akr_attn,
@@ -40,6 +41,16 @@ def run_post_load(model: torch.nn.Module) -> None:
     if not ROUTES.routes():
         return
     loaded = True
+    from amd_kernels import routes as ak_routes
+
+    bi = bool(envs.VLLM_BATCH_INVARIANT)
+    if hasattr(ak_routes, "set_batch_invariant"):
+        ak_routes.set_batch_invariant(bi)
+    if bi:
+        # Bounded/M-varying amd_kernels routes switch across M; stay on BI stock.
+        for r in tuple(ROUTES.routes()):
+            ROUTES.fail(r, "VLLM_BATCH_INVARIANT")
+        return
     draft = is_draft(model)
     # (load function, the routes it binds), in dependency order
     steps = (

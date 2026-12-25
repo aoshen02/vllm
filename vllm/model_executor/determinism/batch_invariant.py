@@ -753,36 +753,33 @@ def mean_kernel(
     """Kernel for computing mean along a single dimension.
     Input is viewed as (M, N, K) where N is the dimension being reduced.
     """
-    # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
+    # 1D bounded persistent grid with int64 stride avoids HIP uint32 grid overflow.
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0).to(tl.int64)
+    k_i64 = tl.cast(K, tl.int64)
+    total = tl.cast(M, tl.int64) * k_i64
+    s0 = tl.cast(input_stride0, tl.int64)
+    s1 = tl.cast(input_stride1, tl.int64)
+    s2 = tl.cast(input_stride2, tl.int64)
+    os0 = tl.cast(output_stride0, tl.int64)
+    os1 = tl.cast(output_stride1, tl.int64)
 
-    # Compute output indices
-    m_idx = pid // K
-    k_idx = pid % K
+    elem = pid
+    while elem < total:
+        m_idx = elem // k_i64
+        k_idx = elem % k_i64
 
-    # Bounds check
-    if m_idx >= M or k_idx >= K:
-        return
+        acc = 0.0
+        for n_start in range(0, N, BLOCK_SIZE):
+            n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+            mask = n_offsets < N
+            input_idx = m_idx * s0 + n_offsets.to(tl.int64) * s1 + k_idx * s2
+            vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
+            acc += tl.sum(vals)
 
-    # Accumulate sum across reduction dimension
-    acc = 0.0
-    for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
-        mask = n_offsets < N
-
-        # Calculate input indices
-        input_idx = (
-            m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
-        )
-
-        # Load and accumulate
-        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        acc += tl.sum(vals)
-
-    # Compute mean and store
-    mean_val = acc / N
-    output_idx = m_idx * output_stride0 + k_idx * output_stride1
-    tl.store(output_ptr + output_idx, mean_val)
+        mean_val = acc / N
+        tl.store(output_ptr + m_idx * os0 + k_idx * os1, mean_val)
+        elem += step
 
 
 def mean_dim(
@@ -854,8 +851,15 @@ def mean_dim(
     # Reshape output for kernel
     output_2d = output.reshape(M, 1, K).squeeze(1) if keepdim else output.reshape(M, K)
 
-    # Launch kernel
-    grid = (M * K,)
+    total = M * K
+    if total == 0:
+        return output
+    if N == 0:
+        output.fill_(float("nan"))
+        return output
+
+    # Cap 1D grid at 65535 so gridDimX * blockDimX fits in uint32 on ROCm/HIP.
+    grid = (min(total, 65535),)
     BLOCK_SIZE = 1024
 
     mean_kernel[grid](

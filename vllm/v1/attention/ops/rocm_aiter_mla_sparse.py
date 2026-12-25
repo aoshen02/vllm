@@ -2397,6 +2397,10 @@ def _mxfp8_wo_a_bmm_config(num_tokens: int, n_groups: int) -> tuple[int, ...]:
     This will be replaced after new GEMM kernel from AITER with proper 32x32 scale
     shape GEMM fp8 enabled.
     """
+    if envs.VLLM_BATCH_INVARIANT:
+        bm = 16 if num_tokens <= 16 else (32 if num_tokens <= 64 else 64)
+        warps = 2 if num_tokens <= 16 else 4
+        return bm, 32, 256, warps, 2
     work = num_tokens * n_groups
     if work <= 64:
         return 16, 16, 1024, 2, 3
@@ -2534,7 +2538,9 @@ def rocm_mxfp8_wo_a_bmm(
         wo_a.weight_scale,
         n_groups,
         o_lora_rank,
-        getattr(wo_a, "weight_preshuffled", None),
+        None
+        if envs.VLLM_BATCH_INVARIANT
+        else getattr(wo_a, "weight_preshuffled", None),
     )
 
 
@@ -4403,6 +4409,8 @@ def _decode_num_splits(
     in one wave, so s8 is strictly better). Snapping needs the average segment
     lengths, which the caller derives sync-free from the ragged index sizes.
     """
+    if envs.VLLM_BATCH_INVARIANT:
+        return 1
     base = max(1, num_queries * heads_blocks)
     # Target ~1 workgroup per CU: enough to fill the device while keeping the
     # reduce cost (which grows with split count) small. Tuned on gfx950.
@@ -4441,6 +4449,8 @@ def _decode_gfx950_num_splits(
     avg_extra_len: float = 0.0,
     block_k: int = 32,
 ) -> int:
+    if envs.VLLM_BATCH_INVARIANT:
+        return 1
     base = max(1, num_queries * heads_blocks)
     cu = max(1, _decode_cu_count())
     target_workgroups = 2 * cu
@@ -4498,7 +4508,7 @@ def rocm_sparse_decode_bf16_num_splits(
         The split count, or 1 when the caller should use the single-pass kernel.
 
     """
-    if sparse_len < _SPARSE_DECODE_BF16_MIN_SPLIT_LEN:
+    if envs.VLLM_BATCH_INVARIANT or sparse_len < _SPARSE_DECODE_BF16_MIN_SPLIT_LEN:
         return 1
     block_k = _SPARSE_DECODE_BF16_BLOCK_K
     heads_blocks = triton.cdiv(num_heads, _SPARSE_DECODE_BF16_BLOCK_H)
@@ -4850,7 +4860,11 @@ def _rocm_sparse_attn_decode_ragged_triton(
 
     base_workgroups = num_queries * heads_blocks
     adaptive_splits = (
-        _ON_GFX950 and adaptive_splits and base_workgroups >= 16 and num_splits > 4
+        not envs.VLLM_BATCH_INVARIANT
+        and _ON_GFX950
+        and adaptive_splits
+        and base_workgroups >= 16
+        and num_splits > 4
     )
     one_wave_splits = (
         max(1, _decode_cu_count() // base_workgroups)

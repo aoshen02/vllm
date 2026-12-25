@@ -4681,6 +4681,7 @@ class rocm_aiter_ops:
             and out_mxfp8 is None
             and inv_rope_positions is None
             and inv_rope_cos_sin_cache is None
+            and not envs.VLLM_BATCH_INVARIANT
         )
         if flydsl_eligible:
             handled, lse = rocm_aiter_ops._flydsl_sparse_mla_fwd(
@@ -4728,6 +4729,7 @@ class rocm_aiter_ops:
             inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
             out_mxfp8=out_mxfp8,
             return_lse=return_lse,
+            **({"kv_splits": 1} if envs.VLLM_BATCH_INVARIANT else {}),
         )
         return lse
 
