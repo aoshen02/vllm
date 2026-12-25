@@ -23,8 +23,9 @@ def get_lora_capture_cases(
 ) -> list[int]:
     """Return num_active_loras values for cudagraph capture.
 
-    When cudagraph_specialize_lora=True: powers of 2 up to max_loras, plus
-    max_loras+1. When False: [0, max_loras+1]. When LoRA disabled: [0].
+    When cudagraph_specialize_lora=True: 0 plus powers of 2 up to max_loras
+    and max_loras+1. When False: [max_loras+1] (single graph serves base and
+    LoRA steps). When LoRA disabled: [0].
     """
     if lora_config is None:
         return [0]
@@ -32,7 +33,7 @@ def get_lora_capture_cases(
         specialize = getattr(lora_config, "specialize_active_lora", False)
         captured = get_captured_lora_counts(lora_config.max_loras, specialize)
         return [0] + [c for c in captured if c > 0]
-    return [0, lora_config.max_loras + 1]
+    return [lora_config.max_loras + 1]
 
 
 def get_num_active_loras_for_dispatch(

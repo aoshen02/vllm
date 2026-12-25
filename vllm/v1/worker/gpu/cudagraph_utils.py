@@ -269,7 +269,11 @@ class CudaGraphManager:
 
     def _resolve_effective_loras(self, num_active_loras: int) -> int:
         """Map an actual active-LoRA count to its captured graph case."""
-        if num_active_loras <= 0 or not self._lora_dispatch_map:
+        if num_active_loras <= 0:
+            if self._max_lora_case > 0 and 0 not in self.lora_capture_cases:
+                return self._max_lora_case
+            return num_active_loras
+        if not self._lora_dispatch_map:
             return num_active_loras
         # Counts above the largest captured case clamp to it.
         return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
@@ -576,9 +580,7 @@ class CudaGraphManager:
 
     def captured_token_counts(self) -> list[int]:
         """Sorted token counts with a captured graph, ignoring LoRA variants."""
-        return sorted(
-            {desc.num_tokens for desc in self.graphs if desc.num_active_loras == 0}
-        )
+        return sorted({desc.num_tokens for desc in self.graphs})
 
     def dispatch(
         self,
