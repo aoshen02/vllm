@@ -36,6 +36,8 @@ logger = init_logger(__name__)
 # epilogue + AITER's wo_b on its codes (the entry's own rows compare against
 # the stock wo_b on bf16 input, which is not the pair this route replaces).
 WO_B_MIN_ROWS = 769
+# High-concurrency decode steps (c1280-c2048) reach 2048 rows without growing fused_ep8.
+SPARSE_MLA_MAX_ROWS = 2048
 
 
 def _cache_ok(cache: torch.Tensor) -> bool:
@@ -68,7 +70,7 @@ def sparse_mla_decode(
     from amd_kernels.attention import sparse_mla_decode, sparse_mla_decode_blocker
 
     st = layer.akr
-    if not st.sparse_mla or not decode_rows(q.shape[0]):
+    if not st.sparse_mla or not 1 <= q.shape[0] <= SPARSE_MLA_MAX_ROWS:
         return False
     if st.mla_caches_ok is None:
         # the caches are bound once; checked on the first (eager) call

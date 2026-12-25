@@ -36,14 +36,14 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
 logger = init_logger(__name__)
 
 
-# (largest row count, gate_up plan) for the `mhc_ffn` epilogue (up to its 192
-# rows), from a graph-replay benchmark of the shared-expert chain on MI355X:
+# (largest row count, gate_up plan) for the `mhc_ffn` epilogue (up to its 512
+# rows), from a graph-replay benchmark of the shared-expert chain on MI35x:
 # "swiglu": amd_kernels gate_up with the clamped SiLU-mul + MXFP8 epilogue
 # "stock":  the stock gate_up, then the amd_kernels clamped SiLU-mul + MXFP8
 # The stock down projection reads the MXFP8 activation in every plan.
 SHARED_PLAN: tuple[tuple[int, str], ...] = (
     (16, "swiglu"),
-    (192, "stock"),
+    (512, "stock"),
 )
 # the gate_up epilogue reads MXFP8 input codes only up to this row count
 SWIGLU_CODES_MAX_ROWS = 16

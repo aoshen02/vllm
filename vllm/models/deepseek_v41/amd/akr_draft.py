@@ -11,14 +11,17 @@ main_proj: the draft's MXFP8 input projection of the concatenated target
 
 import torch
 
+from vllm import envs
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
-    decode_rows,
     linear_call,
     mxfp8_linear,
     prepared,
 )
+
+LM_HEAD_CHUNK_ROWS = 2048
 
 
 def lm_head_logits(processor, lm_head, hidden: torch.Tensor) -> torch.Tensor | None:
@@ -27,6 +30,9 @@ def lm_head_logits(processor, lm_head, hidden: torch.Tensor) -> torch.Tensor | N
     head = getattr(lm_head, "akr_lm_head", None)
     if (
         head is None
+        or envs.VLLM_BATCH_INVARIANT
+        or isinstance(processor, BaseLayerWithLoRA)
+        or isinstance(lm_head, BaseLayerWithLoRA)
         or lm_head.tp_size != 1
         or processor.logits_as_input
         or processor.soft_cap is not None
@@ -35,8 +41,18 @@ def lm_head_logits(processor, lm_head, hidden: torch.Tensor) -> torch.Tensor | N
         or hidden.dim() != 2
         or hidden.dtype != torch.bfloat16
         or not hidden.is_contiguous()
-        or not decode_rows(hidden.shape[0])
-        or not covered(head.op, head.blocker(hidden))
+    ):
+        return None
+    m = hidden.shape[0]
+    if m == 0:
+        return None
+    # Delegate >2048 slicing to amd_kernels (one output allocation, zero temp copies).
+    probe = hidden if m <= LM_HEAD_CHUNK_ROWS else hidden[:LM_HEAD_CHUNK_ROWS]
+    rem = m % LM_HEAD_CHUNK_ROWS
+    if not covered(head.op, head.blocker(probe)) or (
+        m > LM_HEAD_CHUNK_ROWS
+        and rem
+        and not covered(head.op, head.blocker(hidden[m - rem :]))
     ):
         return None
     return head(hidden)[..., : processor.org_vocab_size]
@@ -45,7 +61,11 @@ def lm_head_logits(processor, lm_head, hidden: torch.Tensor) -> torch.Tensor | N
 def main_proj(model, x: torch.Tensor) -> torch.Tensor | None:
     """`model.main_proj(x)` on amd_kernels, or None for the stock linear."""
     gemm = getattr(model, "akr_main_proj", None)
-    if gemm is None or not x.is_contiguous():
+    if (
+        gemm is None
+        or isinstance(getattr(model, "main_proj", None), BaseLayerWithLoRA)
+        or not x.is_contiguous()
+    ):
         return None
     return linear_call(gemm, x)
 
@@ -65,6 +85,9 @@ def post_load(model, draft: bool) -> None:
         return
     w = head.weight
     if w.dtype == torch.bfloat16 and w.is_cuda and head.tp_size == 1:
-        head.akr_lm_head = prepared("lm_head", prepare_bf16_gemm(w.data, shuffle=False))
+        # Clone before in-place shuffle so lm_head.weight stays row-major.
+        head.akr_lm_head = prepared(
+            "lm_head", prepare_bf16_gemm(w.data.clone(), shuffle=True)
+        )
     if getattr(head, "akr_lm_head", None) is None:
         ROUTES.fail("lm_head", "lm_head is not one rank's bf16 weight")
