@@ -33,7 +33,7 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
 logger = init_logger(__name__)
 
 TOPK = 512
-INDEXER_MAX_ROWS = 2048
+INDEXER_MAX_ROWS = 4096
 
 
 class IndexerState:
@@ -234,3 +234,4 @@ def post_load(model, draft: bool) -> None:
         # allocate the shared workspace before graph capture
         buffers.scores_for(layer.akr.indexer.bound)
     logger.info("amd_kernels indexer on %d of %d index layers", len(on), len(layers))
+

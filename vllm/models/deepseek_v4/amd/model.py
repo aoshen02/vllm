@@ -268,12 +268,24 @@ class DeepseekV4MLP(nn.Module):
         else:
             # The fused mHC seam may hand over x already quantized to MXFP8.
             qa = mxfp8_input(x)
-            if qa is not None:
-                if self._gateup_takes_mxfp8 is None:
-                    self._gateup_takes_mxfp8 = takes_rocm_mxfp8_input(self.gate_up_proj)
-                gate_up, _ = self.gate_up_proj(qa if self._gateup_takes_mxfp8 else x)
-            else:
-                gate_up, _ = self.gate_up_proj(x)
+            gate_up = None
+            if getattr(self, "_akr_ep_gate_up", None) is not None:
+                from vllm.models.deepseek_v41.amd import akr_lora_epilogue
+
+                gate_up = akr_lora_epilogue.mxfp8_linear_epilogue_lora(
+                    "gate_up_proj", self._akr_ep_gate_up, self.gate_up_proj, x, qa
+                )
+            if gate_up is None:
+                if qa is not None:
+                    if self._gateup_takes_mxfp8 is None:
+                        self._gateup_takes_mxfp8 = takes_rocm_mxfp8_input(
+                            self.gate_up_proj
+                        )
+                    gate_up, _ = self.gate_up_proj(
+                        qa if self._gateup_takes_mxfp8 else x
+                    )
+                else:
+                    gate_up, _ = self.gate_up_proj(x)
         if self._down_takes_mxfp8 is None:
             self._down_takes_mxfp8 = (
                 self.down_proj.input_is_parallel
@@ -289,6 +301,18 @@ class DeepseekV4MLP(nn.Module):
             )
         else:
             x = self.act_fn(gate_up)
+        if getattr(self, "_akr_ep_down", None) is not None:
+            from vllm.models.deepseek_v41.amd import akr_lora_epilogue
+
+            down_out = akr_lora_epilogue.mxfp8_linear_epilogue_lora(
+                "down_proj",
+                self._akr_ep_down,
+                self.down_proj,
+                None if isinstance(x, QuantizedActivation) else x,
+                x if isinstance(x, QuantizedActivation) else None,
+            )
+            if down_out is not None:
+                return down_out
         x, _ = self.down_proj(x)
         return x
 

@@ -17,6 +17,7 @@ from vllm.models.deepseek_v41.amd import (
     akr_draft,
     akr_experts,
     akr_indexer,
+    akr_lora_epilogue,
     akr_mhc,
     akr_mla,
     akr_moe,
@@ -77,6 +78,7 @@ def run_post_load(model: torch.nn.Module) -> None:
                 logger.exception("amd_kernels post_load of %s failed", routes)
                 for r in routes:
                     ROUTES.fail(r, f"post_load: {type(e).__name__}: {e}")
+        akr_lora_epilogue.post_load(model, draft)
         model._akr_post_load_done = True
     finally:
         torch.set_default_dtype(prev)

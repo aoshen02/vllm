@@ -33,7 +33,12 @@ from vllm.models.deepseek_v4.amd.rocm import (
     _plain_fp8_sparse_mla,
     _register_plain_fp8_kv_scales,
 )
-from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
+from vllm.models.deepseek_v41.amd import (
+    akr_attn,
+    akr_indexer,
+    akr_lora_epilogue,
+    akr_mla,
+)
 from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
@@ -908,6 +913,16 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.akr is not None:
+            if self.akr.ep_wqa_wkv is not None:
+                out = akr_lora_epilogue.mxfp8_linear_epilogue_lora(
+                    "fused_wqa_wkv",
+                    self.akr.ep_wqa_wkv,
+                    self.fused_wqa_wkv,
+                    hidden_states,
+                    mxfp8_input(hidden_states),
+                )
+                if out is not None:
+                    return out
             # amd_kernels route `dense_gemm` (gemm.mxfp8_linear)
             out = akr_attn.dense_gemm(self, hidden_states)
             if out is not None:
@@ -1028,11 +1043,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         def default_chain():
             qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
-            )
             return (
-                self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata),
+                self._project_query_and_cache_kv(
+                    qr, qr_scale, kv, positions, attn_metadata
+                ),
                 qr,
                 qr_scale,
                 kv,
@@ -1124,10 +1138,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
         def swa_q_chain():
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
+            return self._project_query_and_cache_kv(
+                qr, qr_scale, kv, positions, attn_metadata
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         def indexer_q_chain():
             return indexer.forward_q(
@@ -1344,6 +1357,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 if self.akr.want_codes:
                     self.akr.codes = z_quant
                     return z_quant.data
+                if self.gemm_rs is None and self.akr.ep_wo_b is not None:
+                    out = akr_lora_epilogue.mxfp8_linear_epilogue_lora(
+                        "wo_b", self.akr.ep_wo_b, self.wo_b, None, z_quant
+                    )
+                    if out is not None:
+                        return out
                 return self._wo_b_proj(z_quant)
             assert not self.akr.want_codes
         wo_a_base = getattr(self.wo_a, "base_layer", self.wo_a)
@@ -1400,7 +1419,36 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 return q
         return super()._wq_b_proj(qr, qr_scale)
 
+    def _project_query_and_cache_kv(
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: (
+            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
+        ),
+    ) -> torch.Tensor:
+        if self.akr is not None and isinstance(attn_metadata, dict):
+            # amd_kernels route `wq_b_rope` (Base or Track B register-epilogue LoRA)
+            q_fp8 = akr_attn.wq_b_rope(self, qr, kv, positions, attn_metadata)
+            if q_fp8 is not None:
+                return q_fp8
+        return super()._project_query_and_cache_kv(
+            qr, qr_scale, kv, positions, attn_metadata
+        )
+
     def _wo_b_after_wo_a(self, zf: torch.Tensor) -> torch.Tensor:
+        if (
+            self.akr is not None
+            and self.gemm_rs is None
+            and self.akr.ep_wo_b is not None
+        ):
+            out = akr_lora_epilogue.mxfp8_linear_epilogue_lora(
+                "wo_b", self.akr.ep_wo_b, self.wo_b, zf, None
+            )
+            if out is not None:
+                return out
         if (
             self._wo_b_scale is not None
             and zf.dim() == 2

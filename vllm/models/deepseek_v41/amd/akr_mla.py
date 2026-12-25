@@ -39,7 +39,7 @@ logger = init_logger(__name__)
 # the stock wo_b on bf16 input, which is not the pair this route replaces).
 WO_B_MIN_ROWS = 769
 # High-concurrency decode steps (c1280-c2048) reach 2048 rows without growing fused_ep8.
-SPARSE_MLA_MAX_ROWS = 2048
+SPARSE_MLA_MAX_ROWS = 4096
 
 
 def _cache_ok(cache: torch.Tensor) -> bool:
@@ -149,12 +149,17 @@ def wo_a_wo_b(layer, attn_out: QuantizedActivation) -> torch.Tensor | None:
     (its quantizer launch + GEMM), where that beats wo_a's MXFP8 epilogue +
     AITER's wo_b on the codes; None, having launched nothing, elsewhere."""
     st = layer.akr
+    from vllm.models.deepseek_v41.amd import akr_lora_epilogue
+
     if (
         st.wo_b is None
         or st.want_codes
         or layer.gemm_rs is not None
         or attn_out.data.shape[0] < WO_B_MIN_ROWS
         or not wo_a_serves(layer, attn_out)
+        or akr_lora_epilogue.would_handle(
+            "wo_b", st.ep_wo_b, layer.wo_b, attn_out.data.shape[0]
+        )
     ):
         return None
     # the entry decides on the row count, which wo_a's bf16 output shares

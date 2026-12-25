@@ -25,11 +25,15 @@ from typing import Any
 
 import torch
 
+from vllm import envs
+from vllm.logger import init_logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
+    MAX_ROWS,
     ROUTES,
     apply_lora_if_wrapped,
     decode_rows,
@@ -38,7 +42,13 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     prepared,
     quant_activation,
     refill_handle,
+    stock_mxfp8,
 )
+
+logger = init_logger(__name__)
+
+# Fused query projection + RoPE + fp8 KV insert serves up to 4096 rows.
+WQ_B_ROPE_MAX_ROWS = 4096
 
 # the routes this module binds; `create` also serves akr_indexer's and akr_mla's
 INPUT_ROUTES = (
@@ -48,6 +58,7 @@ INPUT_ROUTES = (
     "kv_score",
     "dense_gemm",
     "wq_b",
+    "wq_b_rope",
 )
 _ROUTES = (*INPUT_ROUTES, "indexer", "sparse_mla", "wo_a", "wo_b")
 
@@ -64,6 +75,11 @@ class LayerState:
         self.norm_dual: bool | None = None
         self.dense_gemm: Any = None  # fused wq_a + wkv
         self.wq_b: Any = None
+        self.wq_b_rope: Any = None
+        self.qr_scale_shuffled: torch.Tensor | None = None
+        self.qr_scale_shuffled_src: torch.Tensor | None = None
+        self.ep_wqa_wkv: Any = None  # Track B 4-wave LoRA epilogue handle
+        self.ep_wo_b: Any = None  # Track B 4-wave LoRA epilogue handle
         self.kv_score: torch.Tensor | None = None
         self.kv_score_n = 0
         self.indexer: Any = None  # akr_indexer
@@ -155,27 +171,123 @@ def norm_dual(layer, qr_kv: torch.Tensor):
             takes_rocm_mxfp8_input(lin) for lin in linears
         )
     m = qr_kv.shape[0]
+    from vllm.models.deepseek_v41.amd import akr_lora_epilogue
+
+    want_shuffled = (
+        st.wq_b_rope is not None
+        and not envs.VLLM_BATCH_INVARIANT
+        and (
+            not isinstance(layer.wq_b, BaseLayerWithLoRA)
+            or akr_lora_epilogue.is_enabled()
+        )
+    )
+    max_m = WQ_B_ROPE_MAX_ROWS if want_shuffled else MAX_ROWS
     if (
         not st.norm_dual
         or qr_kv.dim() != 2
         or qr_kv.dtype != torch.bfloat16
         or qr_kv.stride(1) != 1
-        or not decode_rows(m)
+        or not 1 <= m <= max_m
     ):
+        st.qr_scale_shuffled = None
+        st.qr_scale_shuffled_src = None
         return None
     qr, kv = qr_kv.split([layer.q_lora_rank, layer.head_dim], dim=-1)
     args = (qr, kv, layer.q_norm.weight.data, layer.kv_norm.weight.data, layer.eps)
     if not covered("rmsnorm_dual_mxfp8", rmsnorm_dual_mxfp8_blocker(*args)):
+        st.qr_scale_shuffled = None
+        st.qr_scale_shuffled_src = None
         return None
     # The scales as the first rows of a buffer with a multiple of 32 rows, which
     # the wq_b entry moves to its layout in one launch.
+    pad_m = (m + 31) // 32 * 32
     scale = torch.empty(
-        ((m + 31) // 32 * 32, layer.q_lora_rank // 32),
+        (pad_m, layer.q_lora_rank // 32),
         dtype=torch.uint8,
         device=qr_kv.device,
     )[:m]
-    codes, scale, kv_out = rmsnorm_dual_mxfp8(*args, scale=scale)
+    if want_shuffled:
+        scale_shuffled = torch.empty(
+            (pad_m, layer.q_lora_rank // 32),
+            dtype=torch.uint8,
+            device=qr_kv.device,
+        )
+        codes, scale, kv_out = rmsnorm_dual_mxfp8(
+            *args, scale=scale, scale_shuffled=scale_shuffled
+        )
+        st.qr_scale_shuffled = scale_shuffled
+        st.qr_scale_shuffled_src = codes
+    else:
+        codes, scale, kv_out = rmsnorm_dual_mxfp8(*args, scale=scale)
+        st.qr_scale_shuffled = None
+        st.qr_scale_shuffled_src = None
     return quant_activation(codes, scale, qr_kv.dtype), kv_out
+
+
+# ---------------------------------------------------------------- wq_b_rope
+
+
+def wq_b_rope(layer, qr, kv, positions, attn_metadata) -> torch.Tensor | None:
+    """Fused wq_b MXFP8 GEMM (+ register-level LoRA) + RoPE/fp8 + KV insert."""
+    st = layer.akr
+    handle = st.wq_b_rope
+    scale_sh = st.qr_scale_shuffled
+    scale_src = st.qr_scale_shuffled_src
+    st.qr_scale_shuffled = None
+    st.qr_scale_shuffled_src = None
+    if (
+        handle is None
+        or scale_sh is None
+        or envs.VLLM_BATCH_INVARIANT
+        or not isinstance(qr, QuantizedActivation)
+        or scale_src is not qr.data
+        or len(qr.orig_shape) != 2
+    ):
+        return None
+    if isinstance(layer.wq_b, BaseLayerWithLoRA):
+        from vllm.models.deepseek_v41.amd import akr_lora_epilogue
+
+        return akr_lora_epilogue.wq_b_rope_lora(
+            layer, handle, qr, scale_sh, kv, positions, attn_metadata
+        )
+    m = qr.data.shape[0]
+    if not 1 <= m <= WQ_B_ROPE_MAX_ROWS:
+        return None
+    swa_md = attn_metadata.get(layer.swa_cache_layer.prefix)
+    cache = layer.swa_cache_layer.kv_cache
+    if (
+        swa_md is None
+        or cache.dtype != torch.float8_e4m3fn
+        or not qr.data.is_contiguous()
+        or not kv.is_contiguous()
+        or positions.dtype != torch.int64
+        or not positions.is_contiguous()
+        or swa_md.slot_mapping.numel() < m
+        or swa_md.slot_mapping.dtype != torch.int64
+        or not swa_md.slot_mapping.is_contiguous()
+    ):
+        return None
+    q_fp8 = torch.empty(
+        (m, layer.n_local_heads, layer.head_dim),
+        dtype=torch.float8_e4m3fn,
+        device=qr.data.device,
+    )
+    args = (
+        qr.data,
+        scale_sh,
+        kv,
+        q_fp8,
+        cache,
+        swa_md.slot_mapping,
+        positions,
+        layer.rotary_emb.cos_sin_cache,
+        layer._flashinfer_fp8_kv_scale,
+        layer._flashinfer_fp8_q_scale_inv,
+    )
+    if not covered(handle.op, handle.blocker(*args)):
+        return None
+    handle(*args)
+    return q_fp8
 
 
 # ---------------------------------------------------------------- kv_score
@@ -336,7 +448,10 @@ def rope_insert(layer, q, kv, positions, attn_metadata) -> torch.Tensor | None:
 
 
 def post_load(model, draft: bool) -> None:
-    from amd_kernels.attention import compressor_shuffle_wk
+    from amd_kernels.attention import (
+        compressor_shuffle_wk,
+        prepare_mxfp8_q_rope_fp8_kv_insert,
+    )
     from amd_kernels.gemm import (
         bf16_gemm_f32_bf16_shapes,
         bf16_gemm_f32_bf16_shuffle_weight,
@@ -355,6 +470,24 @@ def post_load(model, draft: bool) -> None:
         st, ind, comp = layer.akr, layer.indexer, layer.compressor
         if ROUTES.on("wq_b"):
             refill_handle(st, "wq_b", prepared("wq_b", mxfp8_linear(layer.wq_b)))
+        if ROUTES.on("wq_b_rope") and layer._plain_fp8_kv and not layer.use_pcp:
+            stock = stock_mxfp8(layer.wq_b)
+            if stock is not None:
+                w, w_scale, shuffled = stock
+                refill_handle(
+                    st,
+                    "wq_b_rope",
+                    prepared(
+                        "wq_b_rope",
+                        prepare_mxfp8_q_rope_fp8_kv_insert(
+                            w,
+                            w_scale,
+                            heads=layer.n_local_heads,
+                            rotary_dim=layer.rotary_emb.cos_sin_cache.shape[1],
+                            weight_preshuffled=shuffled,
+                        ),
+                    ),
+                )
         if ROUTES.on("dense_gemm"):
             refill_handle(
                 st,
@@ -389,8 +522,62 @@ def post_load(model, draft: bool) -> None:
         if comp is not None and comp.akr is not None:
             wk_mod = getattr(ind.wk, "base_layer", ind.wk)
             refill_derived(comp.akr, "wk", compressor_shuffle_wk(wk_mod.weight.data))
-    if layers and ROUTES.on("norm_dual") and not is_reload:
-        layer = layers[0]
-        warmup_rmsnorm_dual_mxfp8(
-            layer.q_lora_rank, layer.head_dim, layer.q_norm.weight.device
-        )
+    if layers:
+        qrope_layers = [lyr for lyr in layers if lyr.akr.wq_b_rope is not None]
+        if qrope_layers:
+            logger.info(
+                "amd_kernels wq_b_rope on %d of %d layers",
+                len(qrope_layers),
+                len(layers),
+            )
+            if not is_reload:
+                # Eagerly compile Base q_rope tiles before HIP Graph capture.
+                first = qrope_layers[0]
+                h = first.akr.wq_b_rope
+                dev = h.weight.device
+                bs = int(first.swa_cache_layer.block_size)
+                d_kv = torch.zeros(
+                    (2, bs, first.head_dim), dtype=torch.float8_e4m3fn, device=dev
+                )
+                d_cs = torch.zeros(
+                    (64, first.rotary_emb.cos_sin_cache.shape[1]),
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                one = torch.ones((1,), dtype=torch.float32, device=dev)
+                h(
+                    torch.zeros(
+                        (128, first.q_lora_rank),
+                        dtype=torch.float8_e4m3fn,
+                        device=dev,
+                    ),
+                    torch.full(
+                        (128, first.q_lora_rank // 32),
+                        127,
+                        dtype=torch.uint8,
+                        device=dev,
+                    ),
+                    torch.zeros(
+                        (128, first.head_dim), dtype=torch.bfloat16, device=dev
+                    ),
+                    torch.empty(
+                        (128, first.n_local_heads, first.head_dim),
+                        dtype=torch.float8_e4m3fn,
+                        device=dev,
+                    ),
+                    d_kv,
+                    torch.full((128,), -1, dtype=torch.int64, device=dev),
+                    torch.zeros((128,), dtype=torch.int64, device=dev),
+                    d_cs,
+                    one,
+                    one,
+                )
+                torch.accelerator.synchronize(dev)
+        if ROUTES.on("norm_dual") and not is_reload:
+            layer = layers[0]
+            warmup_rmsnorm_dual_mxfp8(
+                layer.q_lora_rank,
+                layer.head_dim,
+                layer.q_norm.weight.device,
+                shuffled=bool(qrope_layers),
+            )

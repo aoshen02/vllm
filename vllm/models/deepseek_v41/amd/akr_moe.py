@@ -149,12 +149,27 @@ class SharedExpert:
             if covered(gate_up.op, gate_up.blocker(*args)):
                 out = gate_up(*args)
         if out is None:
-            use_quant = x_quant is not None and getattr(
-                mlp.gate_up_proj, "supports_direct_lora_apply", True
-            )
-            if use_quant and x_quant.source is None:
-                x_quant.source = x
-            gate_up, _ = mlp.gate_up_proj(x_quant if use_quant else x)
+            gate_up = None
+            if (
+                not self._in_warmup
+                and getattr(mlp, "_akr_ep_gate_up", None) is not None
+            ):
+                from vllm.models.deepseek_v41.amd import akr_lora_epilogue
+
+                gate_up = akr_lora_epilogue.mxfp8_linear_epilogue_lora(
+                    "gate_up_proj",
+                    mlp._akr_ep_gate_up,
+                    mlp.gate_up_proj,
+                    x,
+                    x_quant,
+                )
+            if gate_up is None:
+                use_quant = x_quant is not None and getattr(
+                    mlp.gate_up_proj, "supports_direct_lora_apply", True
+                )
+                if use_quant and x_quant.source is None:
+                    x_quant.source = x
+                gate_up, _ = mlp.gate_up_proj(x_quant if use_quant else x)
             if not covered(
                 "clamp_silu_mul_mxfp8", clamp_silu_mul_mxfp8_blocker(gate_up)
             ):
