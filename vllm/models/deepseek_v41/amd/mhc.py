@@ -14,6 +14,7 @@ import functools
 
 import torch
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.model_executor.kernels.mhc.triton import mhc_post_collapse_rms_norm_triton
@@ -39,6 +40,7 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
         and HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM
         and config.hc_mult == 4
         and not vllm_config.parallel_config.use_ubatching
+        and not envs.VLLM_BATCH_INVARIANT
     )
 
 

@@ -376,6 +376,13 @@ def _select_cfg(M, N, K):
     (the K-loop is unmasked), so every BLOCK_K below is guarded to be K-divisible
     (served K: 384/768/1024/2048/6144).
     """
+    if envs.VLLM_BATCH_INVARIANT:
+        # Fixed BLOCK_K and k_warps=1 (warps=2 for 16x32) keep K-reduction M-invariant.
+        bk = 256 if K % 256 == 0 else 128
+        bm = 16 if M <= 64 else (64 if M <= 256 else 128)
+        bn = 32 if M <= 64 else (64 if M <= 256 else 128)
+        warps = 2 if M <= 64 else 8
+        return bm, bn, bk, warps, _BK256_STAGES if bk == 256 else 3
     if _ON_CDNA4:
         cfg = _select_m31_cfg(M, N, K)
         if cfg is not None:

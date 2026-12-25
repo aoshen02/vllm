@@ -159,6 +159,16 @@ def fused_save_compress_norm(
     )
 
 
+@triton.jit
+def _pool_two(kv_prev, score_prev, kv_current, score_current):
+    peak = tl.maximum(score_prev, score_current)
+    weight_prev = tl.exp(score_prev - peak)
+    weight_current = tl.exp(score_current - peak)
+    return (kv_prev * weight_prev + kv_current * weight_current) / (
+        weight_prev + weight_current
+    )
+
+
 @triton.jit(do_not_specialize=["num_cache_tokens", "num_tokens", "num_reqs"])
 def _fused_save_compress_norm_kernel(
     raw,
@@ -238,12 +248,7 @@ def _fused_save_compress_norm_kernel(
                     # Every lane has read the ring before the tail store below
                     # writes it.
                     tl.debug_barrier()
-                    peak = tl.maximum(score_prev, score_current)
-                    weight_prev = tl.exp(score_prev - peak)
-                    weight_current = tl.exp(score_current - peak)
-                    pooled = (kv_prev * weight_prev + kv_current * weight_current) / (
-                        weight_prev + weight_current
-                    )
+                    pooled = _pool_two(kv_prev, score_prev, kv_current, score_current)
                 row = _store_latent(pooled, start, norm_weight, latent, EPS)
                 if INSERT_CACHE:
                     _insert_latent(
@@ -289,10 +294,21 @@ def _fused_save_compress_norm_kernel(
     else:
         if t == tl.load(query_start_loc + tl.load(req_ids + t)):
             return
-        rows = raw + (t.to(tl.int64) - 1 + tl.arange(0, 2)[:, None]) * RAW_STRIDE
-        kv = tl.load(rows + d[None, :])
-        score = tl.load(rows + 512 + d[None, :])
-        pooled = tl.sum(kv * tl.softmax(score, 0), 0)
+        if JOIN_ROW_PTRS:
+            rows = raw + (t.to(tl.int64) - 1 + tl.arange(0, 2)[:, None]) * RAW_STRIDE
+            kv = tl.load(rows + d[None, :])
+            score = tl.load(rows + 512 + d[None, :])
+            pooled = tl.sum(kv * tl.softmax(score, 0), 0)
+        else:
+            # Match Request program on ROCm so q_len=1 and q_len>1 stay bit-exact.
+            prev = raw + (t.to(tl.int64) - 1) * RAW_STRIDE
+            current = raw + t.to(tl.int64) * RAW_STRIDE
+            pooled = _pool_two(
+                tl.load(prev + d),
+                tl.load(prev + 512 + d),
+                tl.load(current + d),
+                tl.load(current + 512 + d),
+            )
     row = _store_latent(pooled, t, norm_weight, latent, EPS)
     if INSERT_CACHE:
         _insert_latent(
