@@ -704,7 +704,11 @@ def _compact_topk(
 ) -> None:
     rows, k = out.shape
     kernel_rows = rows if step_rows is None else step_rows
-    if k == 512 and _vllm_topk(kernel_rows, k):
+    if (
+        k == 512
+        and _vllm_topk(kernel_rows, k)
+        and hasattr(torch.ops._C, "top_k_per_row_decode_remap")
+    ):
         torch.ops._C.top_k_per_row_decode_remap(
             compact, slot_ends, out, positions, block
         )

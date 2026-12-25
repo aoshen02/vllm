@@ -986,6 +986,10 @@ class AiterMxfp4Experts(AiterExperts):
         return True
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
