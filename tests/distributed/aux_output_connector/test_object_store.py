@@ -1386,6 +1386,106 @@ def test_read_aux_spans_batch_pipelined_mr_get_into_and_oversized_fallback():
     assert not native.registered
 
 
+def test_get_batch_into_mr_retries_replica_not_ready_and_raises_unexpected():
+    from vllm.distributed.aux_output_connector.object_store import (
+        read_aux_spans_batch,
+    )
+
+    native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    n_blocks, rows_per_block = 4, 4
+    tids = np.arange(n_blocks * rows_per_block, dtype=np.int32)
+    hs_blocks = [
+        np.full((rows_per_block, 8), i + 1, dtype=np.int16) for i in range(n_blocks)
+    ]
+    writer.put(
+        [
+            (
+                f"job/g/b{i}",
+                {
+                    "token_ids": tids[i * rows_per_block : (i + 1) * rows_per_block],
+                    "hidden_states": hs_blocks[i],
+                },
+                {"start": str(i * rows_per_block)},
+            )
+            for i in range(n_blocks)
+        ]
+    )
+    wait_for_writer(writer)
+
+    # 1. -703 (REPLICA_IS_NOT_READY) returns None; unexpected errors (-701) raise.
+    orig_get_into = native.batch_get_into
+    injected_rcs: dict[str, int] = {"job/g/inflight": -703}
+
+    def _patched_get_into(
+        keys: list[str], ptrs: list[int], sizes: list[int]
+    ) -> list[int]:
+        rcs = orig_get_into(keys, ptrs, sizes)
+        return [injected_rcs.get(k, rc) for k, rc in zip(keys, rcs, strict=True)]
+
+    native.batch_get_into = _patched_get_into  # type: ignore[method-assign]
+    slot = store.rent_read_mr_slot()
+    try:
+        views = store.get_batch_into_mr(
+            ["job/g/b0", "job/g/inflight", "job/g/missing"], slot
+        )
+        assert views[0] is not None
+        assert bytes(views[0]) == native.objects["job/g/b0"]
+        assert views[1] is None
+        assert views[2] is None
+
+        injected_rcs["job/g/broken"] = -701
+        with pytest.raises(
+            RuntimeError,
+            match=r"Mooncake batch_get_into failed on 'job/g/broken': -701",
+        ):
+            store.get_batch_into_mr(
+                ["job/g/b0", "job/g/inflight", "job/g/broken"], slot
+            )
+    finally:
+        store.return_read_mr_slot(slot)
+
+    # 2. End-to-end _get_batch retry when b3 transiently returns -703 mid-put.
+    pending_payload = native.objects.pop("job/g/b3")
+    transient_703 = True
+
+    def _racy_get_into(keys: list[str], ptrs: list[int], sizes: list[int]) -> list[int]:
+        nonlocal transient_703
+        rcs = orig_get_into(keys, ptrs, sizes)
+        if transient_703 and "job/g/b3" in keys:
+            transient_703 = False
+            idx = keys.index("job/g/b3")
+            rcs[idx] = -703
+            # Simulate PutEnd completing right after the initial -703 read.
+            native.objects["job/g/b3"] = pending_payload
+        return rcs
+
+    native.batch_get_into = _racy_get_into  # type: ignore[method-assign]
+    native.get_into_calls = 0
+    native.buf_get_calls = 0
+    spans = [
+        (f"job/g/b{i}", i * rows_per_block, (i + 1) * rows_per_block)
+        for i in range(n_blocks)
+    ]
+    res = read_aux_spans_batch(store, [spans], field="hidden_states", timeout_s=5.0)
+    assert native.get_into_calls >= 1
+    assert native.buf_get_calls >= 1
+    rows, out_tids, out_pos, _ = res[0]
+    np.testing.assert_array_equal(rows, np.concatenate(hs_blocks))
+    np.testing.assert_array_equal(out_tids, tids)
+    np.testing.assert_array_equal(
+        out_pos, np.arange(n_blocks * rows_per_block, dtype=np.int64)
+    )
+
+    from vllm.distributed.aux_output_connector._mooncake import (
+        _MC_REPLICA_NOT_READY,
+    )
+
+    assert _MC_REPLICA_NOT_READY == -703
+    writer.close()
+    assert not native.registered
+
+
 def test_cp_token_ranges_and_slice_aux_spans():
     from vllm.distributed.aux_output_connector.object_store import (
         cp_token_ranges,
