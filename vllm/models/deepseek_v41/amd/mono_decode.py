@@ -42,9 +42,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.models.deepseek_v41.amd import index_select
 from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
@@ -75,6 +77,47 @@ DRAFT_UG_GROUPS = 1
 # (gfx942), where the kernels compute the same layer with FNUZ FP8 MFMAs on
 # their own copies of the weights (mono/weights942.py).
 CDNA_VERSIONS = (3, 4)
+
+
+# Row cap for hybrid LoRA FFN launch (zeroed shared expert + stock LoRA shared expert).
+_HYBRID_LORA_FFN_MAX_ROWS = 12
+_ZERO_SHARED_WEIGHTS: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
+
+
+def _zero_shared_weights(device: torch.device, tp: int) -> tuple[torch.Tensor, ...]:
+    """Cached zero shared-expert tensors so mono.ffn computes routed MoE only."""
+    key = (device, tp)
+    cached = _ZERO_SHARED_WEIGHTS.get(key)
+    if cached is not None:
+        return cached
+    d = Dims(tp)
+    hidden = 5120
+    cached = (
+        torch.zeros((2 * d.sh_inter, hidden), dtype=torch.float8_e4m3fn, device=device),
+        torch.full(
+            (2 * d.sh_inter // 32, hidden // 32), 127, dtype=torch.uint8, device=device
+        ),
+        torch.zeros((hidden, d.sh_inter), dtype=torch.float8_e4m3fn, device=device),
+        torch.full(
+            (hidden // 32, d.sh_inter // 32), 127, dtype=torch.uint8, device=device
+        ),
+    )
+    _ZERO_SHARED_WEIGHTS[key] = cached
+    return cached
+
+
+def _lora_targets_moe_experts(lora_config) -> bool:
+    """Whether LoRA may adapt routed MoE experts (incompatible with mono FFN)."""
+    if hasattr(lora_config, "targets_moe_experts"):
+        return bool(lora_config.targets_moe_experts())
+    target_modules = getattr(lora_config, "target_modules", None)
+    if target_modules is None:
+        return True
+    routed = {"experts", "routed_experts", "w1", "w2", "w3", "w13"}
+    return any(
+        t in routed or t.endswith((".experts", ".routed_experts"))
+        for t in target_modules
+    )
 
 
 def _routed_inter_942() -> int:
@@ -352,9 +395,10 @@ def _requantized_on_cdna4(layer: "DeepseekV4DecoderLayer") -> str | None:
     linears = [] if sh is None else [sh.gate_up_proj, sh.down_proj]
     linears += [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
     for linear in linears:
-        if getattr(linear.quant_method, "requantization_source", None) is not None:
+        base = getattr(linear, "base_layer", linear)
+        if getattr(base.quant_method, "requantization_source", None) is not None:
             return (
-                f"needs the checkpoint's MXFP8 {linear.prefix} on CDNA4, where "
+                f"needs the checkpoint's MXFP8 {base.prefix} on CDNA4, where "
                 "online quantization is slower. Drop --quantization-config or "
                 "--monokernel"
             )
@@ -535,8 +579,10 @@ class MonoDecodeLayer:
         topk: int = 6,
         swa_width: int = SWA_WIDTH,
         plain_fp8_kv: bool = False,
+        hybrid_lora_ffn: bool = False,
     ) -> None:
         self.ffn_only = ffn_only
+        self.hybrid_lora_ffn = hybrid_lora_ffn
         # the model's KV cache holds plain fp8 rows (fp8_e4m3): every layer
         # records it, as they share one runner
         self.plain_fp8_kv = plain_fp8_kv
@@ -562,7 +608,7 @@ class MonoDecodeLayer:
         mono = MonoDecodeLayer._create(layer, vllm_config)
         if mono is not None and _on_gfx942():
             _copy_942_at_load(layer, mono.ffn_only)
-        elif mono is not None:
+        elif mono is not None and not mono.hybrid_lora_ffn:
             _keep_row_major_at_load(layer, mono.ffn_only)
         return mono
 
@@ -652,6 +698,26 @@ class MonoDecodeLayer:
         if why is not None:
             logger.info_once("DSv4.1 mono decode off for some layers: %s", why)
             return None
+        if vllm_config.lora_config is not None and not draft:
+            if gfx942:
+                logger.info_once(
+                    "DSv4.1 mono decode off for target layers with LoRA on gfx942"
+                )
+                return None
+            if _lora_targets_moe_experts(vllm_config.lora_config):
+                logger.info_once(
+                    "DSv4.1 mono decode off for target layers: "
+                    "LoRA may target routed MoE experts"
+                )
+                return None
+            logger.info_once(
+                "DSv4.1 mono decode: hybrid LoRA FFN launch for target layers "
+                "(<= %d rows)",
+                _HYBRID_LORA_FFN_MAX_ROWS,
+            )
+            return MonoDecodeLayer(
+                ffn_only=True, plain_fp8_kv=plain_fp8_kv, hybrid_lora_ffn=True
+            )
         if draft and gfx942:
             # On gfx942 the DSpark draft layers take the FFN launch, built for
             # the draft's routing, after vLLM's attention. It runs on the
@@ -729,6 +795,8 @@ class MonoDecodeLayer:
         (`largestep.moe.LargeStepHook`), which reads the gfx942 weight copies
         made here."""
         _mono_runner(device, self if self.draft else None, self.plain_fp8_kv)
+        if self.hybrid_lora_ffn:
+            _zero_shared_weights(device, get_tensor_model_parallel_world_size())
         if layer is not None:
             from vllm.models.deepseek_v41.amd.largestep import gate
 
@@ -756,6 +824,19 @@ class MonoDecodeLayer:
         assert sh is not None  # ``create`` took only layers with one
         if _on_gfx942():
             return self._weights_942(layer)
+        tp = get_tensor_model_parallel_world_size()
+        if self.hybrid_lora_ffn:
+            if hasattr(f.experts, "base_layer"):
+                raise RuntimeError(
+                    "hybrid_lora_ffn cannot run when routed experts are LoRA-wrapped"
+                )
+            sgu, sgu_s, sw2, sw2_s = _zero_shared_weights(e.w13_weight.device, tp)
+        else:
+            sgu, sgu_s = (
+                sh.gate_up_proj.weight,
+                _scale_bytes(sh.gate_up_proj.weight_scale),
+            )
+            sw2, sw2_s = sh.down_proj.weight, _scale_bytes(sh.down_proj.weight_scale)
         weights = MonoLayerWeights(
             attn=None if self.ffn_only else self._attn_weights(a, self.plain_fp8_kv),
             hc_attn_fn=layer.hc_attn_fn,
@@ -772,12 +853,12 @@ class MonoDecodeLayer:
             w13_s=e.w13_weight_scale,
             w2=e.w2_weight,
             w2_s=e.w2_weight_scale,
-            sgu=sh.gate_up_proj.weight,
-            sgu_s=_scale_bytes(sh.gate_up_proj.weight_scale),
-            sw2=sh.down_proj.weight,
-            sw2_s=_scale_bytes(sh.down_proj.weight_scale),
+            sgu=sgu,
+            sgu_s=sgu_s,
+            sw2=sw2,
+            sw2_s=sw2_s,
         )
-        weights.check(get_tensor_model_parallel_world_size(), self.experts)
+        weights.check(tp, self.experts)
         return weights
 
     def _weights_942(self, layer: "DeepseekV4DecoderLayer"):
@@ -1087,7 +1168,8 @@ class MonoDecodeLayer:
         """The layer's outputs by the FFN launch from `part`, wo_b's unreduced
         output, and the attention seam's outputs; None when this step takes the
         original path (the caller then reduces `part` itself)."""
-        why, _, _ = self._decode_step(layer, part.shape[0])
+        limit = _HYBRID_LORA_FFN_MAX_ROWS if self.hybrid_lora_ffn else None
+        why, _, _ = self._decode_step(layer, part.shape[0], max_rows=limit)
         tensors = (part, residual, post_mix, res_mix, pre_mix)
         if why is None and not all(t.is_contiguous() for t in tensors):
             why = "non-contiguous layer inputs"
@@ -1096,6 +1178,21 @@ class MonoDecodeLayer:
         runner = _mono_runner(part.device, plain_fp8_kv=self.plain_fp8_kv)
         logger.info_once(
             "DSv4.1 mono decode FFN launch active (decode steps of <= %d rows)",
-            _max_rows(),
+            _HYBRID_LORA_FFN_MAX_ROWS if self.hybrid_lora_ffn else _max_rows(),
         )
-        return runner.ffn(self.weights(layer), *tensors, topk=self.topk)
+        routed_out, res_out, post_out, comb_out, pre_out = runner.ffn(
+            self.weights(layer), *tensors, topk=self.topk
+        )
+        if not self.hybrid_lora_ffn:
+            return routed_out, res_out, post_out, comb_out, pre_out
+        sh = layer.ffn.shared_experts
+        assert sh is not None
+        x_ffn = layer.ffn_norm(hc_collapse_triton(res_out, pre_mix))
+        shared_out = sh(x_ffn)
+        down_base = getattr(sh.down_proj, "base_layer", sh.down_proj)
+        if (
+            not getattr(down_base, "reduce_results", True)
+            and get_tensor_model_parallel_world_size() > 1
+        ):
+            shared_out = tensor_model_parallel_all_reduce(shared_out)
+        return routed_out + shared_out, res_out, post_out, comb_out, pre_out

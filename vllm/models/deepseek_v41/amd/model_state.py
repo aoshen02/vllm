@@ -179,6 +179,12 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         lp = getattr(lm, "logits_processor", None)
         if lp is None or lp.scale != 1.0 or lp.soft_cap is not None:
             return "logits are scaled or soft-capped"
+        from vllm.lora.layers import BaseLayerWithLoRA
+
+        if isinstance(lp, BaseLayerWithLoRA) or isinstance(
+            getattr(lm, "lm_head", None), BaseLayerWithLoRA
+        ):
+            return "LoRA lm_head or logits processor"
         return None
 
     def select_sample_hidden_states(
