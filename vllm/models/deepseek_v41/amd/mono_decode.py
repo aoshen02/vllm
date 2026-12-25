@@ -29,6 +29,7 @@ Every TP rank must take the same path at every layer (the kernels wait on each
 other's pushes): the conditions read only metadata every rank holds alike.
 """
 
+import dataclasses
 import functools
 from collections.abc import Container, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -494,6 +495,32 @@ def _ixp_weights(
     return w_kv, w_w
 
 
+def _sync_dataclass_tensors(old_dc, new_dc) -> None:
+    """Update cached dataclass tensor fields in place so HIP graphs keep addresses."""
+    for fld in dataclasses.fields(old_dc):
+        ov = getattr(old_dc, fld.name)
+        nv = getattr(new_dc, fld.name)
+        if isinstance(ov, torch.Tensor) and isinstance(nv, torch.Tensor):
+            if ov.data_ptr() == nv.data_ptr():
+                continue
+            if (ov.shape, ov.stride(), ov.dtype, ov.device) == (
+                nv.shape,
+                nv.stride(),
+                nv.dtype,
+                nv.device,
+            ):
+                if ov.element_size() == 1 and ov.is_contiguous():
+                    ov.view(torch.uint8).copy_(nv.view(torch.uint8))
+                else:
+                    ov.copy_(nv)
+            else:
+                setattr(old_dc, fld.name, nv)
+        elif dataclasses.is_dataclass(ov) and dataclasses.is_dataclass(nv):
+            _sync_dataclass_tensors(ov, nv)
+        elif ov is not nv:
+            setattr(old_dc, fld.name, nv)
+
+
 class MonoDecodeLayer:
     """One decoder layer's mono path (`create`: None when the layer is not
     eligible): the whole layer (`__call__`) or, with `ffn_only`, the FFN
@@ -712,15 +739,24 @@ class MonoDecodeLayer:
     def weights(self, layer: "DeepseekV4DecoderLayer"):
         if self._weights is not None:
             return self._weights
+        self._weights = self._build_weights(layer)
+        return self._weights
+
+    def refresh_after_reload(self, layer: "DeepseekV4DecoderLayer") -> None:
+        """Refresh cached weight handles in place after direct weight reload."""
+        if self._weights is None:
+            return
+        _sync_dataclass_tensors(self._weights, self._build_weights(layer))
+
+    def _build_weights(self, layer: "DeepseekV4DecoderLayer"):
         from vllm.models.deepseek_v41.amd.mono.runner import MonoLayerWeights
 
         a, f = layer.attn, layer.ffn
         e, sh = f.experts.routed_experts, f.shared_experts
         assert sh is not None  # ``create`` took only layers with one
         if _on_gfx942():
-            self._weights = self._weights_942(layer)
-            return self._weights
-        self._weights = MonoLayerWeights(
+            return self._weights_942(layer)
+        weights = MonoLayerWeights(
             attn=None if self.ffn_only else self._attn_weights(a, self.plain_fp8_kv),
             hc_attn_fn=layer.hc_attn_fn,
             hc_attn_scale=layer.hc_attn_scale,
@@ -741,8 +777,8 @@ class MonoDecodeLayer:
             sw2=sh.down_proj.weight,
             sw2_s=_scale_bytes(sh.down_proj.weight_scale),
         )
-        self._weights.check(get_tensor_model_parallel_world_size(), self.experts)
-        return self._weights
+        weights.check(get_tensor_model_parallel_world_size(), self.experts)
+        return weights
 
     def _weights_942(self, layer: "DeepseekV4DecoderLayer"):
         """gfx942: the layer's tensors as the gfx942 kernels read them. The

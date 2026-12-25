@@ -85,6 +85,7 @@ class DraftEmbedGather:
 
         weight = embed_tokens.weight
         self.device = weight.device
+        self.group = group
         self.hidden = weight.shape[1]
         self.tp = tp
         self.per_rank = embed_tokens.num_embeddings_per_partition
@@ -102,6 +103,18 @@ class DraftEmbedGather:
 
     def unchanged(self) -> bool:
         return self.source == (self.weight.data_ptr(), self.weight._version)
+
+    def refresh(self) -> None:
+        """Refill the peer buffer in place after direct weight reload."""
+        from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
+
+        # Unconditional copy: direct reload mutates .data without bumping _version.
+        peer = self.peer.bytes
+        assert peer is not None
+        peer.view(self.weight.dtype).view_as(self.weight).copy_(self.weight.data)
+        self.source = (self.weight.data_ptr(), self.weight._version)
+        torch.accelerator.synchronize()
+        tp_agree(True, self.group)
 
     def launch(
         self, input_ids: torch.Tensor, hc: int
