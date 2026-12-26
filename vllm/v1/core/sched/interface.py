@@ -213,7 +213,7 @@ class SchedulerInterface(ABC):
         return self.has_requests()
 
     def has_paused_kv_transfers(self) -> bool:
-        """Whether a paused engine should still step now and then, without
+        """Whether a paused engine should still step after an input, without
         scheduling tokens, for the KV transfers of the requests it keeps."""
         return False
 

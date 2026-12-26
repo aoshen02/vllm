@@ -135,9 +135,6 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
-# How often a paused engine steps for the KV transfers of kept requests.
-PAUSED_KV_STEP_INTERVAL_S = 0.1
-
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -1940,22 +1937,17 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
-            timeout = (
-                PAUSED_KV_STEP_INTERVAL_S
-                if self.scheduler.has_paused_kv_transfers()
-                else None
-            )
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block, timeout=timeout)
+                    req = self.input_queue.get(block=block)
+                self._handle_client_request(*req)
             except queue.Empty:
-                if not block:
-                    break
-                # No forward, and no DP dummy batch: weights may be updating.
+                break
+            if self.scheduler.has_paused_kv_transfers():
+                # Tell the connector about new requests. No forward, and no DP
+                # dummy batch: weights may be updating.
                 for output in self.step()[0].items():
                     self.output_queue.put_nowait(output)
-                continue
-            self._handle_client_request(*req)
             if not block:
                 break
 

@@ -642,6 +642,7 @@ class NixlBaseConnectorWorker:
         self._lease_safety_margin = min(
             _KV_BLOCKS_EXPIRY_SAFETY_MARGIN, kv_lease_duration / 6
         )
+        self._heartbeat_interval = max(kv_lease_duration // 6, 1)
 
         self._bidirectional_kv_xfer_enabled: bool = (
             vllm_config.kv_transfer_config.get_from_extra_config(
@@ -2636,6 +2637,9 @@ class NixlBaseConnectorWorker:
     def _step_housekeeping(self) -> None:
         """Per-step work kept out of get_transfer_results(), which may be
         polled between steps. Called at the end of start_load_kv()."""
+        if time.perf_counter() >= min(self._reqs_to_send.values(), default=math.inf):
+            # Heartbeats may have arrived while this worker was not stepping.
+            self._expired_send_reqs.update(self._get_new_notifs())
         # Reap expired leases, so as not to strand blocks on remote.
         self._reap_expired_send_leases(self._expired_send_reqs)
         self._cleanup_remote_engines()
