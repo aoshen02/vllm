@@ -135,6 +135,9 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
+# How often a paused engine steps for the KV transfers of kept requests.
+PAUSED_KV_STEP_INTERVAL_S = 0.1
+
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -705,7 +708,9 @@ class EngineCore:
         """
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
+        if not (
+            self.scheduler.has_requests() or self.scheduler.has_paused_kv_transfers()
+        ):
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
@@ -1935,12 +1940,22 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            timeout = (
+                PAUSED_KV_STEP_INTERVAL_S
+                if self.scheduler.has_paused_kv_transfers()
+                else None
+            )
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
-                self._handle_client_request(*req)
+                    req = self.input_queue.get(block=block, timeout=timeout)
             except queue.Empty:
-                break
+                if not block:
+                    break
+                # No forward, and no DP dummy batch: weights may be updating.
+                for output in self.step()[0].items():
+                    self.output_queue.put_nowait(output)
+                continue
+            self._handle_client_request(*req)
             if not block:
                 break
 

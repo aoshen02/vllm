@@ -212,6 +212,11 @@ class SchedulerInterface(ABC):
         for an in-flight one."""
         return self.has_requests()
 
+    def has_paused_kv_transfers(self) -> bool:
+        """Whether a paused engine should still step now and then, without
+        scheduling tokens, for the KV transfers of the requests it keeps."""
+        return False
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:

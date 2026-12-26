@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import queue
+from collections import deque
 
 import pytest
 
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import FinishReason, RequestStatus
 
@@ -262,8 +266,10 @@ def test_abort_during_kv_transfer():
     assert_scheduler_empty(scheduler)
 
 
-def test_pending_kv_transfers_until_send_finishes():
-    """Workers are told to poll while finished requests' blocks await a send."""
+@pytest.mark.parametrize("paused", [False, True])
+def test_pending_kv_transfers_until_send_finishes(paused: bool):
+    """Workers are told to poll while finished requests' blocks await a send. A
+    pause that keeps the KV cache does not wait for it: the idle engine does."""
     vllm_config = create_vllm_config()
     scheduler = create_scheduler(vllm_config)
     block_size = vllm_config.cache_config.block_size
@@ -283,9 +289,34 @@ def test_pending_kv_transfers_until_send_finishes():
     assert request.is_finished()
     scheduler_output = scheduler.schedule()
     assert scheduler_output.has_pending_kv_transfers
+    sent = create_model_runner_output(reqs=[], finished_sending={request.request_id})
 
-    scheduler.update_from_output(
-        scheduler_output,
-        create_model_runner_output(reqs=[], finished_sending={request.request_id}),
-    )
+    if paused:
+        scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+        scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
+        assert scheduler.has_requests()
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        assert not scheduler.has_requests()
+
+        core = object.__new__(EngineCoreProc)
+        core.scheduler = scheduler
+        core.shutdown_state = EngineShutdownState.RUNNING
+        core.engines_running = core.batch_queue = None
+        core.process_input_queue_block = core._reported_idle = True
+        core.input_queue, core.aborts_queue = queue.Queue(), queue.Queue()
+        core.output_queue = queue.Queue()
+        core._deferred_inputs = core._idle_state_callbacks = deque()
+
+        def step():
+            output = scheduler.schedule()
+            assert not output.total_num_scheduled_tokens
+            core.shutdown_state = EngineShutdownState.REQUESTED  # Ends the loop.
+            return scheduler.update_from_output(output, sent), False
+
+        core.step = step
+        core._process_input_queue()
+        assert not scheduler.has_paused_kv_transfers()
+    else:
+        scheduler.update_from_output(scheduler_output, sent)
+    assert not scheduler.requests
     assert not scheduler.schedule().has_pending_kv_transfers
