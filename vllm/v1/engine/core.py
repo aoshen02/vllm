@@ -1934,6 +1934,14 @@ class EngineCoreProc(EngineCore):
                 if logger.isEnabledFor(DEBUG):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
+            if self.scheduler.has_paused_kv_transfers():
+                # Tell the connector about new requests. No forward, and no DP
+                # dummy batch: weights may be updating.
+                for output in self.step()[0].items():
+                    self.output_queue.put_nowait(output)
+                self._handle_deferred_inputs()
+                if self.has_work() or not self.is_running():
+                    break
             block = self.process_input_queue_block
             try:
                 with get_watch_dog().disable():
@@ -1941,12 +1949,6 @@ class EngineCoreProc(EngineCore):
                 self._handle_client_request(*req)
             except queue.Empty:
                 break
-            if self.scheduler.has_paused_kv_transfers():
-                # Tell the connector about new requests. No forward, and no DP
-                # dummy batch: weights may be updating.
-                for output in self.step()[0].items():
-                    self.output_queue.put_nowait(output)
-                self._handle_deferred_inputs()
             if not block:
                 break
 
