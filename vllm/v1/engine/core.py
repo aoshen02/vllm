@@ -1920,9 +1920,7 @@ class EngineCoreProc(EngineCore):
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
-        # Inputs deferred during the last step precede anything still queued.
-        while self._deferred_inputs:
-            self._handle_client_request(*self._deferred_inputs.popleft())
+        self._handle_deferred_inputs()
 
         waited = False
         while not self.has_work() and self.is_running():
@@ -1948,6 +1946,7 @@ class EngineCoreProc(EngineCore):
                 # dummy batch: weights may be updating.
                 for output in self.step()[0].items():
                     self.output_queue.put_nowait(output)
+                self._handle_deferred_inputs()
             if not block:
                 break
 
@@ -1961,6 +1960,11 @@ class EngineCoreProc(EngineCore):
 
         if self._reported_idle and self.has_work():
             self._report_idle(False)
+
+    def _handle_deferred_inputs(self) -> None:
+        """Handle inputs deferred during a step, which precede those queued."""
+        while self._deferred_inputs:
+            self._handle_client_request(*self._deferred_inputs.popleft())
 
     def _report_idle(self, idle: bool) -> None:
         """Send stat loggers the scheduler stats when the engine stops or

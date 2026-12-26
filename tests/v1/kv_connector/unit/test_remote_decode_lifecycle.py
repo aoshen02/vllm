@@ -313,10 +313,13 @@ def test_pending_kv_transfers_until_send_finishes(paused: bool):
             output = scheduler.schedule()
             assert not output.total_num_scheduled_tokens
             core.shutdown_state = EngineShutdownState.REQUESTED  # Ends the loop.
+            # E.g. a resume that arrived while the step waited for its output.
+            core._deferred_inputs.append((EngineCoreRequestType.WAKEUP, None))
             return scheduler.update_from_output(output, sent), False
 
         core.step = step
         core._process_input_queue()
+        assert not core._deferred_inputs
         assert not scheduler.has_paused_kv_transfers()
     else:
         scheduler.update_from_output(scheduler_output, sent)
