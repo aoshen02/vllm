@@ -3793,6 +3793,13 @@ class Scheduler(SchedulerInterface):
             return True
         if self.connector is None:
             return False
+        if self._paused_with_kv_cache:
+            # KV held for a remote read may outlive the pause.
+            return any(
+                r.is_finished()
+                and not (r.kv_transfer_params or {}).get("do_remote_decode")
+                for r in self.requests.values()
+            )
         # Finished requests waiting on delayed connector cleanup remain in
         # self.requests after they have been removed from scheduling queues.
         num_running, num_waiting = self.get_request_counts()
@@ -3816,6 +3823,17 @@ class Scheduler(SchedulerInterface):
             self.current_step < r.next_decode_eligible_step
             and not self._needs_no_more_steps(r)
             for r in self.running
+        )
+
+    @property
+    def _paused_with_kv_cache(self) -> bool:
+        return self._pause_state != PauseState.UNPAUSED and not self._drain_kv_loads
+
+    def has_paused_kv_transfers(self) -> bool:
+        return (
+            self.connector is not None
+            and self._paused_with_kv_cache
+            and bool(self.requests)
         )
 
     def should_schedule(self) -> bool:
