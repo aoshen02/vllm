@@ -705,7 +705,9 @@ class EngineCore:
         """
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
+        if not (
+            self.scheduler.has_requests() or self.scheduler.has_paused_kv_transfers()
+        ):
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
@@ -1918,9 +1920,7 @@ class EngineCoreProc(EngineCore):
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
-        # Inputs deferred during the last step precede anything still queued.
-        while self._deferred_inputs:
-            self._handle_client_request(*self._deferred_inputs.popleft())
+        self._handle_deferred_inputs()
 
         waited = False
         while not self.has_work() and self.is_running():
@@ -1934,6 +1934,14 @@ class EngineCoreProc(EngineCore):
                 if logger.isEnabledFor(DEBUG):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
+            if self.scheduler.has_paused_kv_transfers():
+                # Tell the connector about new requests. No forward, and no DP
+                # dummy batch: weights may be updating.
+                for output in self.step()[0].items():
+                    self.output_queue.put_nowait(output)
+                self._handle_deferred_inputs()
+                if self.has_work() or not self.is_running():
+                    break
             block = self.process_input_queue_block
             try:
                 with get_watch_dog().disable():
@@ -1954,6 +1962,11 @@ class EngineCoreProc(EngineCore):
 
         if self._reported_idle and self.has_work():
             self._report_idle(False)
+
+    def _handle_deferred_inputs(self) -> None:
+        """Handle inputs deferred during a step, which precede those queued."""
+        while self._deferred_inputs:
+            self._handle_client_request(*self._deferred_inputs.popleft())
 
     def _report_idle(self, idle: bool) -> None:
         """Send stat loggers the scheduler stats when the engine stops or

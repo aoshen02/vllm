@@ -321,6 +321,8 @@ class NixlBaseConnectorScheduler:
                 if not info.req_ids:
                     # Clean up empty engines so we don't leak a key when remote dies.
                     del self._heartbeat_by_engine[engine_id]
+            if not self._heartbeat_by_engine:
+                self._last_heartbeat_time = 0.0  # Tell workers at the next step.
 
     def get_exchange_clipped_blocks(
         self, block_ids: BlockIds, clip_ssm: bool = True
@@ -664,23 +666,23 @@ class NixlBaseConnectorScheduler:
         meta.reqs_not_processed = self._reqs_not_processed
 
         # Package heartbeats, throttled by heartbeat_interval.
-        if self._heartbeat_by_engine:
-            now = time.perf_counter()
-            if now - self._last_heartbeat_time >= self._heartbeat_interval:
-                self._last_heartbeat_time = now
-                meta.heartbeat_by_engine = self._heartbeat_by_engine
-            elif self._new_heartbeat_reqs:
-                # Renew new requests' leases now rather than at the next round:
-                # a router may have held the request for most of its lease.
-                for engine_id, remote_id in self._new_heartbeat_reqs:
-                    info = self._heartbeat_by_engine[engine_id]
-                    if (new := meta.heartbeat_by_engine.get(engine_id)) is None:
-                        new = replace(info, req_ids=set(), leases={})
-                        meta.heartbeat_by_engine[engine_id] = new
-                    new.req_ids.add(remote_id)
-                    if lease := info.leases.get(remote_id):
-                        new.leases[remote_id] = lease
-            self._new_heartbeat_reqs.clear()
+        now = time.perf_counter()
+        if now - self._last_heartbeat_time >= self._heartbeat_interval:
+            self._last_heartbeat_time = now
+            meta.heartbeat_by_engine = self._heartbeat_by_engine
+            meta.is_heartbeat_round = True
+        else:
+            # Renew new requests' leases now rather than at the next round:
+            # a router may have held the request for most of its lease.
+            for engine_id, remote_id in self._new_heartbeat_reqs:
+                info = self._heartbeat_by_engine[engine_id]
+                if (new := meta.heartbeat_by_engine.get(engine_id)) is None:
+                    new = replace(info, req_ids=set(), leases={})
+                    meta.heartbeat_by_engine[engine_id] = new
+                new.req_ids.add(remote_id)
+                if lease := info.leases.get(remote_id):
+                    new.leases[remote_id] = lease
+        self._new_heartbeat_reqs.clear()
 
         # Clear the list once workers start the transfers
         self._reqs_need_recv.clear()

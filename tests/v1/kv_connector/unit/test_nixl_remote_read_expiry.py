@@ -226,6 +226,7 @@ def test_model_for_another_engine_does_not_count(dist_init):
 
 
 @_FAKE_WRAPPER
+@pytest.mark.parametrize("paused", [False, True])
 @pytest.mark.parametrize(
     "heartbeat_times, read_time, expect_declined",
     [
@@ -248,22 +249,34 @@ def test_model_for_another_engine_does_not_count(dist_init):
     ],
 )
 def test_heartbeat_chain_end_to_end(
-    dist_init, monkeypatch, heartbeat_times, read_time, expect_declined
+    dist_init, monkeypatch, heartbeat_times, read_time, expect_declined, paused
 ):
     """Drive the real heartbeat path (_send_heartbeats) on a fake clock and
-    check the read decision the resulting model leads to."""
+    check the read decision the resulting model leads to. While paused, only the
+    first round comes from a step and the worker repeats it until the read."""
     connector, worker = _make_connector()
     now = {"t": 0.0}
     monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
     # Prefill finished at t=0 on a peer with the same clock: deadline t=30.
     meta = _recv_meta(_LEASE)
     leases = {_REMOTE_REQ: (float(_LEASE), _EXTENSION)}
-    for t in heartbeat_times:
+    for i, t in enumerate(heartbeat_times):
         now["t"] = float(t)
-        worker._send_heartbeats(_hb_meta(_REMOTE_REQ, leases=leases))
+        if not paused:
+            worker._send_heartbeats(_hb_meta(_REMOTE_REQ, leases=leases))
+        elif i == 0:
+            worker.start_load_kv(_hb_meta(_REMOTE_REQ, leases=leases))
+            worker._heartbeat_stop.set()  # The test makes the thread's calls.
+        else:
+            worker._renew_idle_leases()
     now["t"] = read_time
     result = _load(connector, meta)
     _assert_declined(worker, result, expect_declined)
+    assert bool(worker._heartbeats) is (paused and bool(heartbeat_times))
+    last_round = NixlConnectorMetadata()
+    last_round.is_heartbeat_round = True
+    worker.start_load_kv(last_round)
+    assert not worker._heartbeats
 
 
 @_FAKE_WRAPPER

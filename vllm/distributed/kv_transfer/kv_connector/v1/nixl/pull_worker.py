@@ -3,7 +3,9 @@
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
 import math
+import threading
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -16,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
+    HeartbeatInfo,
     NixlConnectorMetadata,
     ReqId,
     ReqMeta,
@@ -39,17 +42,83 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
     ):
+        # Renews the leases of awaited KV when no step does, e.g. during a pause.
+        self._heartbeat_thread: threading.Thread | None = None
+        self._heartbeat_stop = threading.Event()
+        self._heartbeats: dict[EngineId, HeartbeatInfo] = {}
+        self._last_heartbeat_time = 0.0
+        # Held where this worker loads KV, or drops remote agents.
+        self._heartbeat_lock = threading.RLock()
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
 
+    def _track_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
+        """Let the heartbeat thread renew what the scheduler asked to renew."""
+        if metadata.is_heartbeat_round:
+            self._heartbeats = {}
+        for engine_id, info in metadata.heartbeat_by_engine.items():
+            # Copied: the scheduler may be in this process and keeps updating it.
+            old = self._heartbeats.get(engine_id) or replace(info, req_ids=set())
+            self._heartbeats[engine_id] = replace(
+                info,
+                req_ids=old.req_ids | info.req_ids,
+                leases=old.leases | info.leases,
+            )
+        if self._heartbeats and self._heartbeat_thread is None:
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop, daemon=True, name="nixl-heartbeat"
+            )
+            self._heartbeat_thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._heartbeat_stop.wait(self._heartbeat_interval):
+            with self._heartbeat_lock:
+                self._renew_idle_leases()
+
+    def _renew_idle_leases(self) -> None:
+        """Send a heartbeat round unless a step just sent one."""
+        idle = time.perf_counter() - self._last_heartbeat_time
+        if idle < self._heartbeat_interval:
+            return
+        metadata = NixlConnectorMetadata()
+        metadata.heartbeat_by_engine = self._heartbeats
+        try:
+            self._send_heartbeats(metadata)
+        except Exception:
+            logger.exception("Failed to renew the leases of remote KV")
+
+    def _send_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
+        if metadata.heartbeat_by_engine:
+            self._last_heartbeat_time = time.perf_counter()
+        super()._send_heartbeats(metadata)
+
+    def unregister_kv_caches(self) -> None:
+        with self._heartbeat_lock:
+            super().unregister_kv_caches()
+
+    def checkpoint_restore(self) -> None:
+        with self._heartbeat_lock:
+            super().checkpoint_restore()
+
+    def shutdown(self) -> None:
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.join(timeout=2)
+        super().shutdown()
+
     def start_load_kv(self, metadata: NixlConnectorMetadata):
+        with self._heartbeat_lock:
+            self._start_load_kv(metadata)
+
+    def _start_load_kv(self, metadata: NixlConnectorMetadata) -> None:
         """Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
         # Heartbeats keep P's blocks alive while requests wait on D. Sent first so
         # replicated-PCP ranks > 0 (which return early) and this step's reads see
         # this round's renewals.
+        self._track_heartbeats(metadata)
         self._send_heartbeats(metadata)
 
         for req_id, meta in metadata.reqs_to_recv.items():

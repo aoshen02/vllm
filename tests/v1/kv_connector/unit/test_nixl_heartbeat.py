@@ -108,10 +108,17 @@ def test_build_connector_meta_heartbeat_throttling():
     s._last_heartbeat_time = time.perf_counter() - 10
     meta1 = s.build_connector_meta(MagicMock())
     assert _ENGINE_A in meta1.heartbeat_by_engine
+    assert meta1.is_heartbeat_round
 
     # Immediate second call is throttled (< 5s since last).
     meta2 = s.build_connector_meta(MagicMock())
     assert len(meta2.heartbeat_by_engine) == 0
+    assert not meta2.is_heartbeat_round
+
+    # Workers hear at once that nothing is awaited any more.
+    s._stop_heartbeat("id-1")
+    meta3 = s.build_connector_meta(MagicMock())
+    assert meta3.is_heartbeat_round and not meta3.heartbeat_by_engine
 
 
 def test_new_request_is_heartbeated_without_waiting_for_the_round():
@@ -125,7 +132,9 @@ def test_new_request_is_heartbeated_without_waiting_for_the_round():
     late.kv_transfer_params["remote_lease_extension"] = 20
     s.on_new_request(late)
 
-    info = s.build_connector_meta(MagicMock()).heartbeat_by_engine[_ENGINE_A]
+    meta = s.build_connector_meta(MagicMock())
+    assert not meta.is_heartbeat_round
+    info = meta.heartbeat_by_engine[_ENGINE_A]
     assert info.req_ids == {"prefill-2"}
     assert info.leases == {"prefill-2": (1234.5, 20)}
     # The tracked set is untouched, and the next step is throttled again.
