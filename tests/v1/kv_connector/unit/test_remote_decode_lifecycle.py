@@ -4,6 +4,7 @@ import copy
 
 import pytest
 
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import FinishReason, RequestStatus
 
@@ -262,8 +263,10 @@ def test_abort_during_kv_transfer():
     assert_scheduler_empty(scheduler)
 
 
-def test_pending_kv_transfers_until_send_finishes():
-    """Workers are told to poll while finished requests' blocks await a send."""
+@pytest.mark.parametrize("paused", [False, True])
+def test_pending_kv_transfers_until_send_finishes(paused: bool):
+    """Workers are told to poll while finished requests' blocks await a send. A
+    pause that keeps the KV cache does not wait for it."""
     vllm_config = create_vllm_config()
     scheduler = create_scheduler(vllm_config)
     block_size = vllm_config.cache_config.block_size
@@ -283,6 +286,16 @@ def test_pending_kv_transfers_until_send_finishes():
     assert request.is_finished()
     scheduler_output = scheduler.schedule()
     assert scheduler_output.has_pending_kv_transfers
+
+    if paused:
+        scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+        scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
+        assert scheduler.has_requests()
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        assert not scheduler.has_requests()
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+        scheduler_output = scheduler.schedule()
+        assert scheduler_output.has_pending_kv_transfers
 
     scheduler.update_from_output(
         scheduler_output,
