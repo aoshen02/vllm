@@ -377,6 +377,9 @@ class SchedulerOutput:
     # connectors that send them in their own messages. Scheduler-local.
     kv_checksums_to_send: dict[str, bytes] | None = None
 
+    # By request ID, the version of the LoRA weights this step runs with.
+    lora_versions: dict[str, str] | None = None
+
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0

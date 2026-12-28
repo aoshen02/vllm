@@ -4269,6 +4269,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         remaining_prefill_tokens: Some(
                             4,
                         ),
+                        weight_version: Some(
+                            "lora-v7",
+                        ),
                     },
                 ],
                 scheduler_stats: None,

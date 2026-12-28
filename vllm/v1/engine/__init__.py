@@ -370,6 +370,8 @@ class EngineCoreOutput(
     # Prefill work still to compute for this request, while it prefills.
     # Appended last for `array_like` compatibility.
     remaining_prefill_tokens: int | None = None
+    # LoRA weights of this step; else see `EngineCoreOutputs`. Keep last (array_like).
+    weight_version: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -414,7 +416,7 @@ class EngineCoreOutputs(
     # "old" wave, so the next wave needs to be started in other engines.
     start_wave: int | None = None
 
-    # Weight version used for this step.
+    # Weight version used for this step, by outputs without their own.
     weight_version: str | None = None
 
     # The outputs' sample logprobs, gathered into one batch by the scheduler:

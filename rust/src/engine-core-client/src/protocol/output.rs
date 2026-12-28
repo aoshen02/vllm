@@ -164,6 +164,9 @@ pub struct EngineCoreOutput {
     /// when `--enable-prefill-progress` is on. See [`Self::is_progress_only`].
     #[serde(default)]
     pub remaining_prefill_tokens: Option<u64>,
+    /// LoRA weights of this step; else [`RequestBatchOutputs::weight_version`] applies.
+    #[serde(default)]
+    pub weight_version: Option<String>,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -732,6 +735,7 @@ mod tests {
                             watermarking: None,
                             aux_objects: None,
                             remaining_prefill_tokens: None,
+                            weight_version: None,
                         },
                     ],
                     scheduler_stats: None,

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
-from functools import cached_property
+from functools import cached_property, partial
 from unittest.mock import patch
 
 import pytest
@@ -76,6 +76,7 @@ def _post(url: str, model: str, stream: bool = False, **kwargs) -> requests.Resp
             "max_tokens": 16,
             "temperature": 0,
             "logprobs": 5,
+            "return_weight_versions": True,
             "stream": stream,
             **kwargs,
         },
@@ -128,14 +129,16 @@ def _trainer_sender(init_info_fn):
     def make(url: str, adapter: dict[str, torch.Tensor]):
         init_info = init_info_fn(url)
         client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
+        finish = client.finish_weight_update
         source = _TensorSource({k: v.cuda() for k, v in adapter.items()})
         trainer = WeightTransferTrainerFactory.trainer_init(
             init_info, client=client, source=source
         )
 
-        def send(tensors: dict[str, torch.Tensor]) -> None:
+        def send(tensors: dict[str, torch.Tensor], version: str) -> None:
             for name, tensor in tensors.items():
                 source.tensors[name].copy_(tensor)
+            client.finish_weight_update = partial(finish, weight_version=version)
             trainer.send_weights()
 
         return send
@@ -198,7 +201,7 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         base = _text(_complete(url, "m"))
         send = make_sender(url, _random_adapter(0))
 
-        send(_random_adapter(0))
+        send(_random_adapter(0), "v0")
         first = _complete(url, "policy", cache_salt="v0")
         assert _text(first) != base
         _assert_close(
@@ -210,8 +213,14 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         with _post(url, "policy", stream=True, **long) as running:
             lines = running.iter_lines()
             next(lines)
-            send(_random_adapter(1))
-            assert b'"finish_reason":"length"' in b"".join(lines)
+            send(_random_adapter(1), "v1")
+            chunks = [json.loads(s[6:]) for s in lines if s.startswith(b"data: {")]
+        old, new = chunks[-1]["choices"][0]["weight_versions"]
+        assert (old["version"], new["version"], new["end"]) == ("v0", "v1", 256)
+        # Neither the base model nor another adapter takes the version.
+        for model in ("m", "ref0"):
+            (span,) = _complete(url, model)["choices"][0]["weight_versions"]
+            assert span["version"] == "default"
 
         second = _complete(url, "policy", cache_salt="v1")
         assert cached_tokens(second) == 0 and _text(second) != _text(first)
@@ -227,8 +236,8 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         start = f"{url}/start_lora_weight_update"
         assert requests.post(start, json=LORA_ADAPTER).ok
         with pytest.raises(requests.HTTPError):
-            send(_random_adapter(0))
+            send(_random_adapter(0), "v2")
         assert requests.post(f"{url}/finish_weight_update").ok
         _assert_close(_complete(url, "policy", cache_salt="v1"), reference)
-        send(_random_adapter(0))
+        send(_random_adapter(0), "v2")
         _assert_close(_complete(url, "policy", cache_salt="v2"), first)

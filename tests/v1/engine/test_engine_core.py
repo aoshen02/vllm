@@ -416,6 +416,10 @@ def test_engine_core_concurrent_batches():
 
     assert engine_core.scheduler.get_num_unfinished_requests() == 2
 
+    lora = LoRARequest("a", 1, "memory://a")
+    scheduler.requests["1"].lora_request = lora
+    engine_core._lora_versions = {1: "v1"}
+
     # Finish Batch 1 and schedule Batch 3: (4, req1).
     # Note that req0 cannot be scheduled
     # because it is in the decoding stage now.
@@ -424,6 +428,9 @@ def test_engine_core_concurrent_batches():
     scheduler_output = engine_core.batch_queue[-1][1]
     assert scheduler_output.num_scheduled_tokens["1"] == 4
 
+    # Batch 3 was dispatched with the old adapter weights, though it finishes later.
+    engine_core._lora_versions = {1: "v2"}
+
     # Finish Batch 2. Get first token of req0.
     # Schedule Batch 4: (1, req0).
     step_outputs = engine_core.step_with_batch_queue()[0]
@@ -431,6 +438,7 @@ def test_engine_core_concurrent_batches():
     output = step_outputs.get(0)
     assert output is not None
     assert len(output.outputs) == 1
+    assert output.outputs[0].weight_version == "v1"
     assert scheduler.requests[req0.request_id].num_tokens == 13
     scheduler_output = engine_core.batch_queue[-1][1]
     assert scheduler_output.num_scheduled_tokens["0"] == 1
@@ -458,6 +466,8 @@ def test_engine_core_concurrent_batches():
         assert step_outputs is not None
         assert len(step_outputs[0].outputs) == 1
         request_id = step_outputs[0].outputs[0].request_id
+        version = step_outputs[0].outputs[0].weight_version
+        assert version == ("v2" if request_id == "1" else None)
         if request_id in scheduler.requests:
             assert (
                 scheduler.requests[request_id].num_tokens
@@ -815,6 +825,7 @@ def test_lora_weight_update_waits_for_every_dp_rank(monkeypatch):
     )
     core.engines_running = False
     core._receives_loras = False
+    core._lora_versions = {}
     core._in_memory_loras = set()
     lora = LoRARequest("a", 1, "memory://a", load_inplace=True)
     calls: list[str] = []
@@ -1576,6 +1587,7 @@ def test_unloading_in_memory_lora_drops_its_requests():
     )
     core.scheduler = MagicMock(requests={"r": request}, has_request=lambda _: False)
 
+    core._lora_versions = {}
     core.add_lora(lora)
     assert not core._reject_add(request)
     core.remove_lora(1)

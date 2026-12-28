@@ -153,7 +153,7 @@ class HTTPVLLMWeightSyncClient:
     ) -> None:
         """Finish the update; raise if the weights differ from `baseline`."""
         fields: dict[str, Any] = {
-            "weight_version": weight_version,
+            "weight_version": None if self.lora_adapter else weight_version,
             "baseline": baseline,
             "model": model if model != "target" else None,
         }
@@ -165,15 +165,22 @@ class HTTPVLLMWeightSyncClient:
                 f"{len(mismatches)} weights differ from the baseline: {mismatches[:5]}"
             )
         if self.lora_adapter is not None:
-            self._load_lora_adapter(self.lora_adapter)
+            self._load_lora_adapter(self.lora_adapter, weight_version)
 
-    def _load_lora_adapter(self, lora_adapter: dict[str, Any]) -> None:
+    def _load_lora_adapter(
+        self, lora_adapter: dict[str, Any], version: str | None
+    ) -> None:
         import requests
 
         path = f"memory://{lora_adapter['lora_name']}"
         requests.post(
             f"{self.base_url}/v1/load_lora_adapter",
-            json={**lora_adapter, "lora_path": path, "load_inplace": True},
+            json={
+                **lora_adapter,
+                "lora_path": path,
+                "load_inplace": True,
+                "lora_version": version,
+            },
             timeout=self.timeout,
         ).raise_for_status()
 

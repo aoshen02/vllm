@@ -87,6 +87,8 @@ The key insight is that requests paused with `mode="keep"` will produce tokens f
 
 To tell which tokens came from which weights, set a weight-version label while generation is paused, after the new weights are loaded: pass `weight_version` to `finish_weight_update`, or call `update_weight_version` (`POST /update_weight_version` over HTTP). With a trainer-side engine, bind it to the client's `finish_weight_update` before `send_weights()`, as [Weight Checker](weight_updates/weight_checker.md) does for `baseline`. Labels are strings you choose, such as the trainer step; vLLM doesn't order or check them.
 
+A LoRA adapter has its own label, the `lora_version` of its last `/v1/load_lora_adapter`, set without a pause. With a trainer-side engine, it is the `weight_version` that you bind to `finish_weight_update` of a client with [`lora_adapter`](weight_updates/README.md#updating-a-lora-adapter). Requests of an adapter without one carry the engine's label.
+
 The final output of every sequence then carries `weight_versions`, one span per label over its output-token indexes. A request paused with `mode="keep"` across one update gets two spans:
 
 ```python

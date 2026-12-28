@@ -632,7 +632,8 @@ pub(crate) async fn run_output_dispatcher_loop(
                     let outputs = batch.outputs.into_iter().map(|output| EngineCoreStreamOutput {
                         engine_index,
                         timestamp,
-                        weight_version: weight_version.clone(),
+                        weight_version: (output.weight_version.as_deref().map(Arc::from))
+                            .or_else(|| weight_version.clone()),
                         output,
                     });
                     for output in inner.send_outputs(outputs) {

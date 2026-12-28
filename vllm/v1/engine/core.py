@@ -172,6 +172,8 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
+        # By LoRA ID, the versions of loaded adapters that have one.
+        self._lora_versions: dict[int, str] = {}
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -686,10 +688,27 @@ class EngineCore:
             # Replaces the worker output's (empty) list rather than extending it.
             eco.scheduler_stats.iteration_records = [iteration_details]
 
-    def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
-        # Weight versions change only while generation is paused.
+    def _record_lora_versions(self, scheduler_output: SchedulerOutput) -> None:
+        """Call at dispatch: an adapter can change before the step's outputs."""
+        if self._lora_versions:
+            scheduler_output.lora_versions = {
+                request_id: version
+                for request_id in scheduler_output.num_scheduled_tokens
+                if (lora := self.scheduler.requests[request_id].lora_request)
+                and (version := self._lora_versions.get(lora.lora_int_id))
+            }
+
+    def _attach_weight_version(
+        self, outputs: dict[int, EngineCoreOutputs], scheduler_output: SchedulerOutput
+    ) -> None:
+        # The base model's weight version changes only while generation is paused.
         for eco in outputs.values():
             eco.weight_version = self._weight_version
+            if scheduler_output.lora_versions:
+                for output in eco.outputs:
+                    output.weight_version = scheduler_output.lora_versions.get(
+                        output.request_id
+                    )
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
@@ -711,6 +730,7 @@ class EngineCore:
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        self._record_lora_versions(scheduler_output)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
@@ -725,7 +745,7 @@ class EngineCore:
             scheduler_output, model_output
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        self._attach_weight_version(engine_core_outputs, scheduler_output)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -791,6 +811,7 @@ class EngineCore:
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
                 )
+            self._record_lora_versions(scheduler_output)
             if not self.is_mm_encoder_only:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
             if model_executed:
@@ -858,7 +879,7 @@ class EngineCore:
             scheduler_output, model_output
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        self._attach_weight_version(engine_core_outputs, scheduler_output)
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -1251,9 +1272,14 @@ class EngineCore:
         return self.collective_rpc("compute_weight_checksums", args=(model,))
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
-        return self.model_executor.add_lora(lora_request)
+        added = self.model_executor.add_lora(lora_request)
+        self._lora_versions.pop(lora_request.lora_int_id, None)
+        if lora_request.lora_version is not None:
+            self._lora_versions[lora_request.lora_int_id] = lora_request.lora_version
+        return added
 
     def remove_lora(self, lora_id: int) -> bool:
+        self._lora_versions.pop(lora_id, None)
         return self.model_executor.remove_lora(lora_id)
 
     def list_loras(self) -> set[int]:
