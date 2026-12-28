@@ -473,7 +473,6 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._remote_physical_blocks_per_group = {}
         w._remote_block_splits = {}
         w._push_senders = defaultdict(dict)
-        w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
         w.tp_rank = 0
         w.pcp_rank = 0
@@ -1141,7 +1140,7 @@ class TestPushWriterNotifs:
     @staticmethod
     def _step(w):
         # Leases are reaped in start_load_kv(), before this step's results.
-        w._step_housekeeping()
+        w._cleanup_remote_engines()
         return w.get_transfer_results()
 
     def test_get_new_notifs_processes_forwarded_completion_notif(self):
@@ -1229,7 +1228,6 @@ class TestPushWriterNotifs:
         w._log_failure = MagicMock()  # type: ignore[method-assign]
         w._invalid_block_ids = queue.Queue()
         w._pending_recv_notifs = {}
-        w._expired_send_reqs = set()
         w.use_host_buffer = False
         return w
 
