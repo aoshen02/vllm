@@ -18,7 +18,6 @@ import torch.nn as nn
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
-from vllm.lora.request import LoRARequest, _TensorLoRARequest
 from vllm.lora.worker_manager import LoRAWeightReceiver
 from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
@@ -96,11 +95,11 @@ class _RecordingModelRunner:
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker = object.__new__(Worker)
     worker.vllm_config = VllmConfig()
+    worker.model_config = worker.vllm_config.model_config
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
-    worker._weight_update_is_draft = False
-    worker._weight_update_receiver = None
+    worker._weight_update_target = "base"
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -342,37 +341,25 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     assert Worker.has_incomplete_weight_update(worker)
 
 
-def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
+def test_lora_update_leaves_base_incomplete():
     engine = _RecordingEngine(raise_on_update=True)
     worker = _make_worker(engine)
-    receiver = worker.model_runner.lora_manager.weight_receiver
     Worker.start_weight_update(worker)
     with pytest.raises(ValueError, match="boom"):
         Worker.update_weights(worker, {"names": ["w"]})
 
-    worker.model_config = worker.vllm_config.model_config
     lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
-    with pytest.raises(RuntimeError, match="does not support"):
+    with pytest.raises(RuntimeError, match="does not support lora"):
         Worker.start_lora_weight_update(worker, **lora_adapter)
     engine.supports_retargeting = True
     Worker.start_lora_weight_update(worker, **lora_adapter)
+    receiver = worker.model_runner.lora_manager.weight_receiver
     assert engine.model is receiver
-    staging = torch.ones(2)
-    receiver.load_weights([("q_proj.lora_A.weight", staging)])
-    staging.zero_()  # engines reuse their receive buffers
     # Another adapter's update must not mix with the unfinished one.
     with pytest.raises(RuntimeError, match="already active"):
         Worker.start_lora_weight_update(worker, "b", {"r": 8})
-    assert not receiver.received
+    assert receiver.path == "memory://a"
     Worker.finish_weight_update(worker)
-
-    request = receiver.attach_tensors(
-        LoRARequest("a", 3, "memory://a", load_inplace=True)
-    )
-    assert isinstance(request, _TensorLoRARequest)
-    assert request.lora_int_id == 3 and request._peft_config == {"r": 8}
-    assert request._lora_tensors is not None
-    assert torch.equal(request._lora_tensors["q_proj.lora_A.weight"], torch.ones(2))
     assert Worker.has_incomplete_weight_update(worker)
     assert worker.model_runner.target_hook_calls == 0
 

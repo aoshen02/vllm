@@ -47,7 +47,7 @@ class LoRAWeightReceiver(torch.nn.Module):
         self.adapter["_lora_tensors"].update(tensors)
         return set(tensors)
 
-    def finish(self) -> None:
+    def process_weights_after_loading(self) -> None:
         self.received = {self.path: self.adapter}
 
     def attach_tensors(self, request: LoRARequest) -> LoRARequest:

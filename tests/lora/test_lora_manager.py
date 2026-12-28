@@ -37,6 +37,7 @@ from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -1223,12 +1224,15 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
     in_memory = LoRARequest("20", 20, "memory://20", load_inplace=True)
     for scale in (1, 2):  # an update replaces the previous one
         receiver.start("20", peft_config)
-        receiver.load_weights((name, t * scale) for name, t in tensors.items())
-        receiver.finish()
+        sent = {name: t * scale for name, t in tensors.items()}
+        receiver.load_weights(sent.items())
+        for tensor in sent.values():
+            tensor.zero_()  # engines reuse their receive buffers
+        finalize_model_weights(receiver)
         worker_adapter_manager.add_adapter(in_memory)
     updated = worker_adapter_manager._adapter_manager.get_adapter(20).loras
     receiver.start("20", peft_config)
-    receiver.finish()
+    finalize_model_weights(receiver)
     with pytest.raises(ValueError, match="cannot be empty"):
         worker_adapter_manager.add_adapter(in_memory)
     for i in range(9, 14):

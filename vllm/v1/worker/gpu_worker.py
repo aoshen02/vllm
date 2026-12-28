@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -67,7 +67,6 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.lora.worker_manager import LoRAWeightReceiver
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
     share_source_lm_heads,
@@ -167,6 +166,8 @@ from .utils import request_memory
 
 logger = init_logger(__name__)
 
+WeightUpdateTarget = Literal["base", "draft", "lora"]
+
 
 def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
     """The loader that loaded the runner's model, if it recorded itself."""
@@ -258,10 +259,9 @@ class Worker(WorkerBase):
         # is available, since the engine needs a reference to the model.
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        # Update targets (is_draft) whose weights may be incomplete.
-        self._incomplete_weight_updates: set[bool] = set()
-        self._weight_update_is_draft = False
-        self._weight_update_receiver: LoRAWeightReceiver | None = None
+        # Update targets whose weights may be incomplete.
+        self._incomplete_weight_updates: set[WeightUpdateTarget] = set()
+        self._weight_update_target: WeightUpdateTarget = "base"
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
         self._staging_future: Future | None = None
@@ -1944,31 +1944,28 @@ class Worker(WorkerBase):
         draft model for this session.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update(is_draft=True)
+            self._start_weight_update("draft")
 
     def start_lora_weight_update(
         self, lora_name: str, peft_config: dict[str, Any]
     ) -> None:
         """Receive a LoRA adapter for add_lora to load from `memory://<lora_name>`."""
         self.model_runner._ensure_lora_enabled()
-        receiver = self.model_runner.lora_manager.weight_receiver
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update(receiver=receiver)
-        receiver.start(lora_name, peft_config)
+            self._start_weight_update("lora")
+        self.model_runner.lora_manager.weight_receiver.start(lora_name, peft_config)
 
-    def _start_weight_update(
-        self, is_draft: bool = False, receiver: LoRAWeightReceiver | None = None
-    ) -> None:
+    def _start_weight_update(self, target: WeightUpdateTarget = "base") -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
         self._drop_staging()
 
-        retargets = is_draft or receiver is not None
-        if retargets and not self.weight_transfer_engine.supports_retargeting:
+        if target != "base" and not self.weight_transfer_engine.supports_retargeting:
             raise RuntimeError(
                 f"{type(self.weight_transfer_engine).__name__} does not support "
-                "draft model or LoRA weight updates."
+                f"{target} weight updates."
             )
+        is_draft = target == "draft"
         speculative_config = self.vllm_config.speculative_config
         if (
             is_draft
@@ -1987,6 +1984,9 @@ class Worker(WorkerBase):
             )
 
         draft_model = self.get_draft_model() if is_draft else None
+        receiver = (
+            self.model_runner.lora_manager.weight_receiver if target == "lora" else None
+        )
         try:
             if is_draft:
                 self._set_draft_weight_update_target()
@@ -2001,7 +2001,7 @@ class Worker(WorkerBase):
             if receiver is None:
                 # Starting may already move weights; only a successful finish
                 # restores them.
-                self._incomplete_weight_updates.add(is_draft)
+                self._incomplete_weight_updates.add(target)
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
             self.weight_transfer_engine.reset_weight_update_target()
@@ -2019,8 +2019,7 @@ class Worker(WorkerBase):
             )
         )
         self._weight_update_active = True
-        self._weight_update_is_draft = is_draft
-        self._weight_update_receiver = receiver
+        self._weight_update_target = target
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -2066,7 +2065,7 @@ class Worker(WorkerBase):
         self._weight_update_active = False
         self._weight_update_kv_cache_loan.close()
         self.weight_transfer_engine.reset_weight_update_target()
-        if self._weight_update_is_draft and (
+        if self._weight_update_target == "draft" and (
             (draft_model := self.get_draft_model()) is not None
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
@@ -2092,13 +2091,10 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            if self._weight_update_receiver is not None:
-                self._weight_update_receiver.finish()
-                return
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
+            self._incomplete_weight_updates.discard(self._weight_update_target)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft:
+        if self._weight_update_target == "base":
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
