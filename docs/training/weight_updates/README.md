@@ -223,7 +223,7 @@ Over plain HTTP, start with `/start_lora_weight_update` and `{"lora_name": "poli
 - **One session at a time.** Starting a second one, for any adapter or the base model, is an error, so a trainer with several adapters updates them one after another.
 - **Set `cache_salt` to the policy version** on requests. An update doesn't invalidate the prefix cache, and `cache_salt` keeps new requests off KV computed with the old weights. Give all turns of one trajectory the same value, chosen when it starts, so that they reuse each other's KV.
 - **Running requests continue** with their KV and use the new weights from the next step.
-- **Workers keep the tensors in host memory** until `/v1/unload_lora_adapter`, to load the adapter again after the CPU LoRA cache evicts it. Before unloading, wait for the adapter's requests to finish: a request whose adapter is gone stops the engine.
+- **Workers keep the tensors in host memory** until `/v1/unload_lora_adapter`, to load the adapter again after the CPU LoRA cache evicts it. Unloading aborts the adapter's running requests.
 - **After a failed update**, send a full update again. If its `/start_lora_weight_update` says that one is still active, call `/finish_weight_update` first to close it.
 
 ## Verifying a New Model Without a Trainer

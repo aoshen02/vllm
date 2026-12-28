@@ -8,6 +8,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
@@ -26,6 +27,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.core.sched.interface import PauseState
@@ -52,6 +54,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
 
 from ...utils import create_new_process_for_each_test, multi_gpu_test
 
@@ -963,6 +966,7 @@ def test_pause_or_shutdown_rejects_new_requests(mode, user_pause, kind, rejected
         client_index=1,
         abort_immediately=kind == "cleanup",
         kv_transfer_params={"do_remote_prefill": True} if kind == "pd" else None,
+        lora_request=None,
     )
 
     if mode == "shutdown":
@@ -1474,3 +1478,31 @@ def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
         assert resets == ["reset_encoder_cache"]
     else:
         assert resets == ["reset_mm_cache", "reset_encoder_cache"]
+
+
+def test_unloading_in_memory_lora_drops_its_requests():
+    """No file has the weights, so a step that needs them would take the engine
+    down."""
+    core = object.__new__(EngineCoreProc)
+    core._in_memory_loras = set()
+    core.shutdown_state, core.reject_new_requests = EngineShutdownState.RUNNING, False
+    core._send_finish_outputs_to_client = MagicMock()
+    core._send_abort_outputs = MagicMock()
+    core.model_executor = MagicMock()
+    lora = LoRARequest("a", 1, "memory://a")
+    request = SimpleNamespace(
+        request_id="r",
+        client_index=0,
+        abort_immediately=False,
+        kv_transfer_params=None,
+        lora_request=lora,
+    )
+    core.scheduler = MagicMock(requests={"r": request}, has_request=lambda _: False)
+
+    core.add_lora(lora)
+    assert not core._reject_add(request)
+    core.remove_lora(1)
+    finish_requests = core.scheduler.finish_requests
+    finish_requests.assert_called_once_with(["r"], RequestStatus.FINISHED_ABORTED)
+    core._send_abort_outputs.assert_called_once_with(finish_requests.return_value)
+    assert core._reject_add(request)

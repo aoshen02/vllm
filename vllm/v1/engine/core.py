@@ -1420,6 +1420,8 @@ class EngineCoreProc(EngineCore):
         # Monotonic time at which shutdown aborts the remaining requests.
         self._shutdown_deadline = float("inf")
         self.reject_new_requests = False
+        # Loaded LoRA adapters that a weight update sent.
+        self._in_memory_loras: set[int] = set()
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
         self._startup_kv_engine_id = (
@@ -2124,7 +2126,7 @@ class EngineCoreProc(EngineCore):
 
     def _reject_add(self, request: Request) -> bool:
         """Reject new requests with a retryable error while the engine is
-        shutting down or paused."""
+        shutting down or paused, and those whose in-memory LoRA is unloaded."""
         if self.shutdown_state != EngineShutdownState.RUNNING:
             error = RequestError(
                 code="engine_shutting_down",
@@ -2136,6 +2138,15 @@ class EngineCoreProc(EngineCore):
                 code="engine_paused",
                 message="Generation is paused. Please retry after it resumes.",
                 retryable=True,
+            )
+        elif (
+            (lora := request.lora_request) is not None
+            and lora.is_in_memory
+            and lora.lora_int_id not in self._in_memory_loras
+        ):
+            error = RequestError(
+                code="validation_error",
+                message=f"LoRA adapter {lora.lora_name!r} was unloaded.",
             )
         else:
             return False
@@ -2156,6 +2167,27 @@ class EngineCoreProc(EngineCore):
             request.abort_immediately = True
             self.add_request(request)
         return True
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        added = super().add_lora(lora_request)
+        if lora_request.is_in_memory:
+            self._in_memory_loras.add(lora_request.lora_int_id)
+        return added
+
+    def remove_lora(self, lora_id: int) -> bool:
+        if lora_id in self._in_memory_loras:
+            # A step that needs the adapter again would fail and stop the engine.
+            self._in_memory_loras.remove(lora_id)
+            request_ids = [
+                request_id
+                for request_id, request in self.scheduler.requests.items()
+                if (lora := request.lora_request) and lora.lora_int_id == lora_id
+            ]
+            aborted_reqs = self.scheduler.finish_requests(
+                request_ids, RequestStatus.FINISHED_ABORTED
+            )
+            self._send_abort_outputs(aborted_reqs)
+        return super().remove_lora(lora_id)
 
     def _reject_utility_in_shutdown(
         self, client_idx: int, call_id: int, method_name: str

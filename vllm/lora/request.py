@@ -60,6 +60,11 @@ class LoRARequest(
     def path(self):
         return self.lora_path
 
+    @property
+    def is_in_memory(self) -> bool:
+        """Whether a weight update sent the weights, so no file has them."""
+        return self.lora_path.startswith("memory://")
+
     def __eq__(self, value: object) -> bool:
         """Compares lora_name and lora_int_id. A name loaded again at runtime
         gets a new lora_int_id while requests for the old one may still be
