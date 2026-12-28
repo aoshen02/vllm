@@ -77,8 +77,7 @@ class HTTPVLLMWeightSyncClient:
         timeout: float = 300,
         lora_adapter: dict[str, Any] | None = None,
     ) -> None:
-        """With `lora_adapter` (`lora_name`, `peft_config` and any other field of
-        `/v1/load_lora_adapter`), updates replace that adapter, not the base model."""
+        """`lora_adapter`: `/v1/load_lora_adapter` fields and `peft_config`."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.lora_adapter = lora_adapter

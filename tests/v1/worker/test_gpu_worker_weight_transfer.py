@@ -40,7 +40,6 @@ class _RecordingEngine:
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
         self.model: nn.Module | None = None
-        self.model_config = None
 
     def _record_config(self) -> None:
         self.seen_configs.append(get_current_vllm_config())
@@ -350,6 +349,7 @@ def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
     with pytest.raises(ValueError, match="boom"):
         Worker.update_weights(worker, {"names": ["w"]})
 
+    worker.model_config = worker.vllm_config.model_config
     lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
     with pytest.raises(RuntimeError, match="does not support"):
         Worker.start_lora_weight_update(worker, **lora_adapter)

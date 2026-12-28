@@ -10,7 +10,6 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
-from vllm.distributed.weight_transfer.base import WeightTransferEngine
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
 from vllm.lora.lora_model import LoRAModel
@@ -28,30 +27,17 @@ logger = init_logger(__name__)
 
 
 class LoRAWeightReceiver(torch.nn.Module):
-    """Weight update target that keeps the LoRA tensors it receives on CPU, for
-    LoRA requests with the path `memory://<lora_name>` to load."""
+    """Keeps received LoRA tensors on CPU for requests to `memory://<lora_name>`."""
 
     def __init__(self) -> None:
         super().__init__()
         self.received: dict[str, dict[str, Any]] = {}  # last update, by path
         self.loaded: dict[int, LoRARequest] = {}  # by ID, to load after an eviction
 
-    def start(
-        self, engine: WeightTransferEngine, lora_name: str, peft_config: dict[str, Any]
-    ) -> None:
-        if not engine.supports_draft_weight_update:
-            raise RuntimeError(
-                f"{type(engine).__name__} does not support LoRA weight updates."
-            )
+    def start(self, lora_name: str, peft_config: dict[str, Any]) -> None:
         self.path = f"memory://{lora_name}"
         self.tensors: dict[str, torch.Tensor] = {}
         self.peft_config = peft_config
-        engine.set_weight_update_target(self, engine.model_config)
-        try:
-            engine.start_weight_update()
-        except BaseException:
-            engine.reset_weight_update_target()
-            raise
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Copy now: engines reuse IPC and NCCL buffers once this returns.

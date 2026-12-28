@@ -1101,8 +1101,7 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Start to receive a LoRA adapter (`lora_name` and `peft_config`) while
-    /// serving, once staging has finished.
+    /// Start to receive a LoRA adapter (`lora_name` and `peft_config`) while serving.
     pub async fn start_lora_weight_update(&self, lora_adapter: JsonValue) -> Result<()> {
         self.wait_for_staging().await?;
         self.collective_rpc(

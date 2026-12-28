@@ -180,8 +180,7 @@ pub async fn start_draft_weight_update(
     }))
 }
 
-/// Start to receive a LoRA adapter, for `/load_lora_adapter` to load afterwards
-/// from `memory://<lora_name>`.
+/// Receive a LoRA adapter for `/load_lora_adapter` to load from `memory://<lora_name>`.
 pub async fn start_lora_weight_update(
     State(state): State<Arc<AppState>>,
     Json(body): Json<StartLoraWeightUpdateRequest>,
