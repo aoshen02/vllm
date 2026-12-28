@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -65,6 +65,7 @@ from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
 )
+from vllm.distributed.weight_transfer.base import WeightUpdateTarget
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
@@ -165,8 +166,6 @@ from .gpu.warmup import (
 from .utils import request_memory
 
 logger = init_logger(__name__)
-
-WeightUpdateTarget = Literal["base", "draft", "lora"]
 
 
 def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
