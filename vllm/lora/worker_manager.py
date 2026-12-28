@@ -145,6 +145,14 @@ class WorkerLoRAManager:
         return lora_manager.model
 
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
+        if isinstance(lora_request, _TensorLoRARequest):
+            logger.warning_once(
+                "Loading LoRA from tensors is a private, worker-local interface "
+                "for internal framework integration and may change without "
+                "notice. "
+                "The caller must synchronize updates and invalidate stale "
+                "KV caches."
+            )
         lora_request = self.weight_receiver.attach_tensors(lora_request)
         try:
             supported_lora_modules = self._adapter_manager.supported_lora_modules
@@ -159,13 +167,6 @@ class WorkerLoRAManager:
                     expected_lora_lst.append(module)
             expected_lora_modules = set(expected_lora_lst)
             if isinstance(lora_request, _TensorLoRARequest):
-                logger.warning_once(
-                    "Loading LoRA from tensors is a private, worker-local interface "
-                    "for internal framework integration and may change without "
-                    "notice. "
-                    "The caller must synchronize updates and invalidate stale "
-                    "KV caches."
-                )
                 assert lora_request._peft_config is not None
                 peft_helper = PEFTHelper.from_dict(
                     {
