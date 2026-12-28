@@ -352,16 +352,16 @@ def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
     worker.model_config = worker.vllm_config.model_config
     lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
     with pytest.raises(RuntimeError, match="does not support"):
-        Worker.start_weight_update(worker, lora_adapter)
+        Worker.start_lora_weight_update(worker, **lora_adapter)
     engine.supports_draft_weight_update = True
-    Worker.start_weight_update(worker, lora_adapter)
+    Worker.start_lora_weight_update(worker, **lora_adapter)
     assert engine.target is receiver
     staging = torch.ones(2)
     receiver.load_weights([("q_proj.lora_A.weight", staging)])
     staging.zero_()  # engines reuse their receive buffers
     # Another adapter's update must not mix with the unfinished one.
     with pytest.raises(RuntimeError, match="already active"):
-        Worker.start_weight_update(worker, {**lora_adapter, "lora_name": "b"})
+        Worker.start_lora_weight_update(worker, "b", {"r": 8})
     assert not receiver.received
     Worker.finish_weight_update(worker)
 

@@ -224,8 +224,8 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         _assert_close(_complete(url, "policy", cache_salt="v1"), reference)
 
         # One session at a time; closing an open one lets the next start.
-        start = {"lora_adapter": LORA_ADAPTER}
-        assert requests.post(f"{url}/start_weight_update", json=start).ok
+        start = f"{url}/start_lora_weight_update"
+        assert requests.post(start, json=LORA_ADAPTER).ok
         with pytest.raises(requests.HTTPError):
             send(_random_adapter(0))
         assert requests.post(f"{url}/finish_weight_update").ok

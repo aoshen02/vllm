@@ -195,14 +195,7 @@ async def stage_weights(
 
 
 @router.post("/start_weight_update")
-async def start_weight_update(
-    raw_request: Request, lora_adapter: Annotated[Any, Body(embed=True)] = None
-):
-    if lora_adapter is not None:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="LoRA weight updates need the Rust frontend.",
-        )
+async def start_weight_update(raw_request: Request):
     with weight_operation_metrics().record("start"):
         await engine_client(raw_request).start_weight_update()
     return JSONResponse(content={"message": "Weight update started"})

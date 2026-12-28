@@ -1069,23 +1069,18 @@ impl EngineCoreClient {
         }
     }
 
-    /// Start a weight update for the base model, or to receive `lora_adapter`
-    /// while serving, once staging has finished.
+    /// Start a weight update for the base model, once staging has finished.
     ///
     /// Staging is checked on every worker first, so a failed stage fails the
     /// call before any worker starts.
-    pub async fn start_weight_update(&self, lora_adapter: Option<JsonValue>) -> Result<()> {
+    pub async fn start_weight_update(&self) -> Result<()> {
         self.wait_for_staging().await?;
-        let recheck = match lora_adapter {
-            Some(_) => self.inner.readiness().recheck_after_call(),
-            None => self.inner.readiness().withdraw_until_recheck(),
-        };
         self.collective_rpc_with(
-            recheck,
+            self.inner.readiness().withdraw_until_recheck(),
             "start_weight_update",
             None,
             Vec::<JsonValue>::new(),
-            BTreeMap::from_iter(lora_adapter.map(|lora| ("lora_adapter", lora))),
+            BTreeMap::<String, JsonValue>::new(),
         )
         .await?;
         Ok(())
@@ -1101,6 +1096,20 @@ impl EngineCoreClient {
             None,
             Vec::<JsonValue>::new(),
             BTreeMap::<String, JsonValue>::new(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Start to receive a LoRA adapter (`lora_name` and `peft_config`) while
+    /// serving, once staging has finished.
+    pub async fn start_lora_weight_update(&self, lora_adapter: JsonValue) -> Result<()> {
+        self.wait_for_staging().await?;
+        self.collective_rpc(
+            "start_lora_weight_update",
+            None,
+            Vec::<JsonValue>::new(),
+            lora_adapter,
         )
         .await?;
         Ok(())

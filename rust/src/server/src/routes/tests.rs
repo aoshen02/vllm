@@ -15646,6 +15646,7 @@ async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
         ("POST", "/stage_weights"),
         ("POST", "/start_weight_update"),
         ("POST", "/start_draft_weight_update"),
+        ("POST", "/start_lora_weight_update"),
         ("POST", "/update_weights"),
         ("POST", "/finish_weight_update"),
         ("POST", "/update_weight_version"),

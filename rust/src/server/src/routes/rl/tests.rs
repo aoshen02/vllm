@@ -691,7 +691,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"finish_weight_update\",null,[],{}]",
                     "set_weight_version [\"step-1\"]",
                     "collective_rpc [\"staging_status\",null,[],{}]",
-                    "collective_rpc [\"start_weight_update\",null,[],{\"lora_adapter\":{\"lora_name\":\"policy\",\"peft_config\":{\"r\":8}}}]",
+                    "collective_rpc [\"start_lora_weight_update\",null,[],{\"lora_name\":\"policy\",\"peft_config\":{\"r\":8}}]",
                     "collective_rpc [\"finish_weight_update\",null,[],{}]",
                     "collective_rpc [\"staging_status\",null,[],{}]",
                     "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
@@ -749,8 +749,8 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
         ),
         (
             "POST",
-            "/start_weight_update",
-            Some(json!({"lora_adapter": {"lora_name": "policy", "peft_config": {"r": 8}}})),
+            "/start_lora_weight_update",
+            Some(json!({"lora_name": "policy", "peft_config": {"r": 8}})),
         ),
         ("POST", "/finish_weight_update", None),
         ("POST", "/start_draft_weight_update", None),
@@ -815,7 +815,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             "{\"message\":\"Weights updated\"}",
             "{\"message\":\"Weights updated\"}",
             "{\"message\":\"Weight update finished\"}",
-            "{\"message\":\"Weight update started\"}",
+            "{\"message\":\"LoRA weight update started\"}",
             "{\"message\":\"Weight update finished\"}",
             "{\"message\":\"Draft weight update started\"}",
             "{\"message\":\"Weight update finished\"}",
@@ -931,13 +931,11 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         ("/init_weight_transfer_engine", "{}"),
         ("/init_weight_transfer_engine", r#"{"init_info":null}"#),
         ("/init_weight_transfer_engine", r#"{"init_info":[]}"#),
+        ("/start_lora_weight_update", "{}"),
+        ("/start_lora_weight_update", r#"{"lora_name":"policy"}"#),
         (
-            "/start_weight_update",
-            r#"{"lora_adapter":{"lora_name":"policy"}}"#,
-        ),
-        (
-            "/start_weight_update",
-            r#"{"lora_adapter":{"lora_name":"policy","peft_config":1}}"#,
+            "/start_lora_weight_update",
+            r#"{"lora_name":"policy","peft_config":1}"#,
         ),
         ("/update_weights", "{"),
         ("/update_weights", "{}"),
@@ -967,7 +965,7 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}: {body}");
     }
     let metrics_after = METRICS.render().unwrap();
-    for operation in ["init", "stage", "start", "update", "finish"] {
+    for operation in ["init", "stage", "start_lora", "update", "finish"] {
         assert_eq!(
             metric_delta(
                 &metrics_before,

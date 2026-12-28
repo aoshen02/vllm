@@ -136,9 +136,10 @@ class HTTPVLLMWeightSyncClient:
         )
 
     def start_weight_update(self) -> None:
-        lora = self.lora_adapter
-        body = {"lora_adapter": lora} if lora is not None else None
-        self._post("start_weight_update", body)
+        if self.lora_adapter is not None:
+            self._post("start_lora_weight_update", self.lora_adapter)
+        else:
+            self._post("start_weight_update")
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self._post(

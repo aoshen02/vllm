@@ -1928,16 +1928,15 @@ class Worker(WorkerBase):
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
 
-    def start_weight_update(self, lora_adapter: dict[str, Any] | None = None) -> None:
+    def start_weight_update(self) -> None:
         """Start a new weight update session.
 
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
         the configured weight transfer engine. The worker only tracks that a
-        session is active. With `lora_adapter` (`lora_name` and `peft_config`), the
-        session receives that adapter, to load from `memory://<lora_name>`.
+        session is active.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update(lora_adapter=lora_adapter)
+            self._start_weight_update()
 
     def start_draft_weight_update(self) -> None:
         """Like start_weight_update, but retargets the engine at the speculative
@@ -1946,8 +1945,18 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update(is_draft=True)
 
+    def start_lora_weight_update(
+        self, lora_name: str, peft_config: dict[str, Any]
+    ) -> None:
+        """Like start_weight_update, but receives a LoRA adapter while the model
+        keeps running, for add_lora to load from `memory://<lora_name>`."""
+        with set_current_vllm_config(self.vllm_config):
+            self._start_weight_update(lora_adapter=(lora_name, peft_config))
+
     def _start_weight_update(
-        self, is_draft: bool = False, lora_adapter: dict[str, Any] | None = None
+        self,
+        is_draft: bool = False,
+        lora_adapter: tuple[str, dict[str, Any]] | None = None,
     ) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
@@ -1989,7 +1998,7 @@ class Worker(WorkerBase):
             if lora_adapter is not None:
                 self.model_runner._ensure_lora_enabled()
                 receiver = self.model_runner.lora_manager.weight_receiver
-                receiver.start(**lora_adapter)
+                receiver.start(*lora_adapter)
                 self.weight_transfer_engine.set_weight_update_target(
                     receiver, self.model_config
                 )

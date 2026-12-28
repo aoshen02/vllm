@@ -11,7 +11,7 @@ vLLM provides a pluggable weight update system for synchronizing model weights f
 | **Layerwise reload & QeRL** | [Layerwise (Re)loading](layerwise.md) | `VLLM_RELOAD_MODE=layerwise`, online quantization, CUDA graph preservation |
 | **Correctness verification** | [Weight Checker](weight_checker.md) | SHA-256 parameter digest verification across ranks |
 | **Replica crash recovery & group rebuild** | [Rollout Fault Tolerance](../fault_tolerance.md) | `--load-format modelexpress`, `/update_weight_version`, NCCL group re-init |
-| **Updating a LoRA adapter only** | [Updating a LoRA Adapter](#updating-a-lora-adapter) | `lora_adapter`, `memory://`, `cache_salt` |
+| **Updating a LoRA adapter only** | [Updating a LoRA Adapter](#updating-a-lora-adapter) | `/start_lora_weight_update`, `memory://`, `cache_salt` |
 | **Custom transfer engines** | [Base Classes and Custom Engines](engines/base.md) | `WeightSource`, `VLLMWeightSyncClient`, `WeightTransferEngine` |
 | **Online quantization** | [Online Quantization](../../features/quantization/online.md) | Quantizing full-precision trainer weights during reload |
 
@@ -217,14 +217,14 @@ engine = WeightTransferTrainerFactory.trainer_init(
 engine.send_weights()  # doesn't pause generation; then request "model": "policy"
 ```
 
-Over plain HTTP, pass `lora_adapter` to `/start_weight_update`, and after `/finish_weight_update` call `/v1/load_lora_adapter` with `{"lora_name": "policy", "lora_path": "memory://policy", "load_inplace": true}`.
+Over plain HTTP, start with `/start_lora_weight_update` and `{"lora_name": "policy", "peft_config": {...}}` instead of `/start_weight_update`. After `/finish_weight_update`, call `/v1/load_lora_adapter` with `{"lora_name": "policy", "lora_path": "memory://policy", "load_inplace": true}`.
 
 - **Send every tensor of the adapter** in each update. It replaces the whole adapter.
 - **One session at a time.** Starting a second one, for any adapter or the base model, is an error, so a trainer with several adapters updates them one after another.
 - **Set `cache_salt` to the policy version** on requests. An update doesn't invalidate the prefix cache, and `cache_salt` keeps new requests off KV computed with the old weights. Give all turns of one trajectory the same value, chosen when it starts, so that they reuse each other's KV.
 - **Running requests continue** with their KV and use the new weights from the next step.
 - **Workers keep the tensors in host memory** until `/v1/unload_lora_adapter`, to load the adapter again after the CPU LoRA cache evicts it. Before unloading, wait for the adapter's requests to finish: a request whose adapter is gone stops the engine.
-- **After a failed update**, send a full update again. If its `/start_weight_update` says that one is still active, call `/finish_weight_update` first to close it.
+- **After a failed update**, send a full update again. If its `/start_lora_weight_update` says that one is still active, call `/finish_weight_update` first to close it.
 
 ## Verifying a New Model Without a Trainer
 
@@ -249,7 +249,8 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | -------- | ------ | ----------- |
 | `/init_weight_transfer_engine` | POST | Initialize the weight transfer engine with backend-specific info |
 | `/stage_weights` | POST | Prepare the next version while serving; returns when staging is done ([Staging](engines/staging.md)) |
-| `/start_weight_update` | POST | Start a weight update, or send a [LoRA adapter](#updating-a-lora-adapter) with `lora_adapter` |
+| `/start_weight_update` | POST | Start a weight update |
+| `/start_lora_weight_update` | POST | Start to receive a [LoRA adapter](#updating-a-lora-adapter), without a pause (Rust frontend) |
 | `/update_weights` | POST | Transfer a batch of weights with backend-specific metadata |
 | `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version` |
 | `/shutdown_weight_transfer_engine` | POST | Release the transfer channel without stopping inference |

@@ -22,15 +22,8 @@ pub(crate) struct InitWeightTransferRequest {
     init_info: Option<JsonValue>,
 }
 
-#[derive(Default, Deserialize)]
-pub(crate) struct StartWeightUpdateRequest {
-    lora_adapter: Option<LoraAdapterUpdate>,
-}
-
-/// A LoRA adapter to receive, for `/load_lora_adapter` to load afterwards from
-/// `memory://<lora_name>`.
 #[derive(Deserialize, Serialize)]
-struct LoraAdapterUpdate {
+pub(crate) struct StartLoraWeightUpdateRequest {
     lora_name: String,
     peft_config: serde_json::Map<String, JsonValue>,
 }
@@ -158,19 +151,11 @@ pub async fn stage_weights(
 /// Start a weight update transaction.
 pub async fn start_weight_update(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<StartWeightUpdateRequest>>,
 ) -> Result<Json<MessageResponse>, ApiError> {
-    let lora_adapter = body.and_then(|Json(request)| request.lora_adapter);
-    if lora_adapter.is_some() && !state.api_server_options.allow_runtime_lora_updating {
-        return Err(invalid_request!(
-            param = Some("lora_adapter"),
-            "LoRA weight updates need VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
-        ));
-    }
     let _recorder = METRICS.api_server.record_weight_operation("start");
     state
         .engine_core_client()
-        .start_weight_update(lora_adapter.map(|lora| json!(lora)))
+        .start_weight_update()
         .await
         .map_err(|error| utility_call_error("start_weight_update", error))?;
 
@@ -192,6 +177,29 @@ pub async fn start_draft_weight_update(
 
     Ok(Json(MessageResponse {
         message: "Draft weight update started",
+    }))
+}
+
+/// Start to receive a LoRA adapter, for `/load_lora_adapter` to load afterwards
+/// from `memory://<lora_name>`.
+pub async fn start_lora_weight_update(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<StartLoraWeightUpdateRequest>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    if !state.api_server_options.allow_runtime_lora_updating {
+        return Err(invalid_request!(
+            "LoRA weight updates need VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
+        ));
+    }
+    let _recorder = METRICS.api_server.record_weight_operation("start_lora");
+    state
+        .engine_core_client()
+        .start_lora_weight_update(json!(body))
+        .await
+        .map_err(|error| utility_call_error("start_lora_weight_update", error))?;
+
+    Ok(Json(MessageResponse {
+        message: "LoRA weight update started",
     }))
 }
 
