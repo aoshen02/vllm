@@ -606,22 +606,27 @@ MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load
 balancing. External/hybrid load balancing and the synchronous `LLM` engine
 (offline SPMD, including `external_launcher`) are not supported.
 
-LoRA also requires `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0` (the default) and
-`--max-cpu-loras` equal to `--max-loras`. All adapters must remain resident
-in the same GPU slots across ranks, and the number of registered adapters
+LoRA also requires `--max-cpu-loras` equal to `--max-loras`. All adapters must
+remain resident in the same GPU slots across ranks, and the number of registered adapters
 cannot exceed `--max-loras`.
 
-Declare all adapters using `--lora-modules` or `default_mm_loras`, with no
+Declare adapters using `--lora-modules` or `default_mm_loras`, with no
 more adapters in total than `--max-loras`. Before serving requests, every API
 process preloads the same adapter list in the same order, waiting for all DP
 ranks to finish each adapter before loading the next one. A failed preload
 prevents startup.
 
-HTTP inference requests may only use adapters preloaded at startup. In a
-standalone Python `AsyncLLM` instance without a startup adapter list, passing a
+With the Rust frontend and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`,
+`/v1/load_lora_adapter` can add adapters while slots are free, and a
+[weight update](../training/weight_updates/README.md#updating-a-lora-adapter) can
+add or replace one without a pause: all ranks receive the tensors, and then switch
+to them, at the same step.
+
+`AsyncLLM` and the Python frontend require `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`
+(the default). In a standalone `AsyncLLM` instance without a startup adapter list, passing a
 `LoRARequest` automatically loads the adapter on all DP ranks before inference.
 The same capacity limit applies, and adapter IDs cannot be reassigned. Unloading
-and in-place replacement are not supported.
+and `load_inplace` are not supported.
 
 ### EPLB Compatibility
 

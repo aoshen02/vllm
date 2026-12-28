@@ -2822,6 +2822,10 @@ class DPEngineCoreProc(EngineCoreProc):
         self.pending_pause = False
         self.ignore_start_dp_wave = False
 
+        # LoRA weight update calls that wait for the same step on every rank.
+        self._receives_loras = False
+        self._pending_calls: deque[tuple[Future, Callable[[], Any]]] = deque()
+
         from vllm.distributed.elastic_ep.elastic_state import ElasticEPScalingState
 
         self.eep_scaling_state: ElasticEPScalingState | None = None
@@ -2877,6 +2881,42 @@ class DPEngineCoreProc(EngineCoreProc):
         self.engines_running = True
 
         return False
+
+    def _call_at_same_step(self, call: Callable[[], Any]) -> Any:
+        """Run `call`, which every DP rank must get, before the same step on all."""
+        if self.ignore_start_dp_wave and not self.engines_running:
+            # Every rank is paused, so no forward can be in the way.
+            return call()
+        future: Future[Any] = Future()
+        self._pending_calls.append((future, call))
+        self.engines_running = True
+        return future
+
+    def _run_pending_call(self) -> None:
+        future, call = self._pending_calls.popleft()
+        try:
+            future.set_result(call())
+        except Exception as e:
+            future.set_exception(e)
+
+    def collective_rpc(
+        self,
+        method: str | Callable[..., _R],
+        timeout: float | None = None,
+        args: tuple = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> list[_R]:
+        call = partial(super().collective_rpc, method, timeout, args, kwargs)
+        if method == "start_lora_weight_update":
+            # Never reset: ranks must agree even if a start fails on some of them.
+            self._receives_loras = True
+        if method == "update_weights" and self._receives_loras:
+            return self._call_at_same_step(call)
+        return call()
+
+    def add_lora(self, lora_request: LoRARequest) -> Any:
+        call = partial(super().add_lora, lora_request)
+        return self._call_at_same_step(call) if lora_request.is_in_memory else call()
 
     def add_request(self, request: Request, request_wave: int = 0):
         super().add_request(request, request_wave)
@@ -3065,6 +3105,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 # Increment wave count and reset step counter.
                 self.current_wave += 1
                 self.step_counter = 0
+                while self.ignore_start_dp_wave and self._pending_calls:
+                    # Paused: the other ranks run it as soon as they get it.
+                    self._run_pending_call()
+                self.engines_running = bool(self._pending_calls)
             elif (
                 not was_running
                 and self.has_coordinator
@@ -3090,11 +3134,12 @@ class DPEngineCoreProc(EngineCoreProc):
         ):
             return True
 
-        has_unfinished, pause_consensus, scheduler_states = (
+        has_unfinished, pause_consensus, call_consensus, scheduler_states = (
             self.vllm_config.parallel_config.sync_dp_state(
                 self.dp_group,
                 has_unfinished=local_unfinished,
                 pending_pause=self.pending_pause,
+                pending_call=bool(self._pending_calls),
                 scheduler_state=scheduler_state,
             )
         )
@@ -3102,6 +3147,9 @@ class DPEngineCoreProc(EngineCoreProc):
             self.scheduler.update_dp_state(
                 scheduler_states, all_idle=not has_unfinished
             )
+
+        if call_consensus:
+            self._run_pending_call()
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

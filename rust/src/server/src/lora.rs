@@ -213,8 +213,8 @@ pub(crate) enum UnloadLoraError {
 /// Whether adapter slots must stay identical and resident across DP ranks,
 /// like Python's static `DPLoRAManager` mode. Engines report DP > 1 only
 /// for coordinated (MoE) DP; dense DP ranks are independent and report 1.
-/// The engine's own config check already refuses runtime updating and
-/// `max_cpu_loras != max_loras`, like Python's `resolve_dp_lora_mode`.
+/// The engine's own config check already refuses `max_cpu_loras != max_loras`,
+/// like Python's `resolve_dp_lora_mode`.
 fn uses_static_dp_lora(ready: &EngineCoreReadyResponse) -> bool {
     ready.supports_lora && ready.effective_data_parallel_size > 1
 }
@@ -420,10 +420,12 @@ impl LoraManager {
         }
         let ready = engine_core_client.ready_response();
         let static_dp = uses_static_dp_lora(ready);
-        if static_dp {
-            if load_inplace {
-                bail_invalid_adapter!("Data-parallel LoRA does not support load_inplace.");
-            }
+        if static_dp && load_inplace && !lora_path.starts_with("memory://") {
+            bail_invalid_adapter!("Data-parallel LoRA only replaces adapters from weight updates.");
+        }
+        // A replaced adapter keeps its slot.
+        let takes_dp_slot = static_dp && existing_lora_int_id.is_none();
+        if takes_dp_slot {
             if *load_failed {
                 bail_invalid_adapter!(
                     "A previous LoRA load may have left DP ranks out of sync. \
@@ -454,9 +456,9 @@ impl LoraManager {
             ..adapter.to_request()
         };
         // Stays set if the reconciliation below cannot list the ranks' adapters.
-        *load_failed = static_dp;
+        *load_failed |= takes_dp_slot;
         let loaded = engine_core_client.add_lora(&lora_request).await;
-        if static_dp && !matches!(&loaded, Ok(true)) {
+        if takes_dp_slot && !matches!(&loaded, Ok(true)) {
             let ranks = engine_core_client
                 .call_utility::<Vec<u64>, _>("list_loras", ())
                 .await
@@ -474,7 +476,7 @@ impl LoraManager {
             return Err(LoadLoraError::NotLoaded { lora_name });
         }
         self.adapters.write().await.insert(lora_name, adapter.clone());
-        *load_failed = false;
+        *load_failed &= !takes_dp_slot;
         Ok(adapter)
     }
 

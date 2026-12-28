@@ -747,7 +747,7 @@ def test_encoder_instance_zero_kv_cache(
 
 
 def _cadenced_dp_engine_core(
-    monkeypatch, results: list[tuple[bool, bool]], dp_sync_interval: int = 32
+    monkeypatch, results: list[tuple[bool, ...]], dp_sync_interval: int = 32
 ):
     """A bare DPEngineCoreProc whose all-reduce is scripted by `results`;
     returns the core and the step numbers at which the all-reduce ran."""
@@ -759,12 +759,16 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
+    core._pending_calls = deque()
     core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
     synced: list[int] = []
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+    def scripted_sync(
+        dp_group, has_unfinished, pending_pause, pending_call, scheduler_state=None
+    ):
         synced.append(core.step_counter)
-        return *results.pop(0), None
+        has_unfinished, pause_consensus, *call_consensus = results.pop(0)
+        return has_unfinished, pause_consensus, any(call_consensus), None
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     return core, synced
@@ -801,6 +805,77 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
     assert not core.pending_pause
 
 
+def test_lora_weight_update_waits_for_every_dp_rank(monkeypatch):
+    """The transfer and the swap of a LoRA update run at the sync that finds the
+    call on every rank; other calls, and a paused engine, don't wait."""
+    core, synced = _cadenced_dp_engine_core(
+        monkeypatch,
+        [(True, False, False), (True, False, True), (False, False, True)],
+        dp_sync_interval=2,
+    )
+    core.engines_running = False
+    core._receives_loras = False
+    core._in_memory_loras = set()
+    lora = LoRARequest("a", 1, "memory://a", load_inplace=True)
+    calls: list[str] = []
+    core.model_executor = MagicMock(
+        collective_rpc=lambda method, *args: calls.append(method),
+        add_lora=lambda request: calls.append("add_lora") or True,
+    )
+
+    def start():
+        core.collective_rpc("start_lora_weight_update")
+        core.collective_rpc("start_weight_update")  # the workers refuse it
+
+    def step() -> bool:
+        return DPEngineCoreProc._has_global_unfinished_reqs(core, False)
+
+    start()
+    received = core.collective_rpc("update_weights")
+    assert core.engines_running  # idle engines step to reach the sync
+    assert step() and not received.done()
+    assert step() and received.done()
+    loaded = core.add_lora(lora)
+    core.collective_rpc("stage_weights")
+    assert step() and not loaded.done()
+    assert not step() and loaded.result() is True
+    assert synced == [1, 2, 4]
+    order = ["start_lora_weight_update", "start_weight_update", "update_weights"]
+    assert calls == [*order, "stage_weights", "add_lora"]
+
+    core.engines_running, core.ignore_start_dp_wave = False, True
+    calls.clear()
+    start()
+    core.collective_rpc("update_weights")
+    assert core.add_lora(lora) is True
+    assert calls == [*order, "add_lora"]
+
+    # A start that fails on this rank only must not make it leave the others.
+    core.model_executor.collective_rpc = MagicMock(side_effect=RuntimeError)
+    with pytest.raises(RuntimeError):
+        start()
+    core.ignore_start_dp_wave = False
+    assert isinstance(core.collective_rpc("update_weights"), Future)
+    assert isinstance(loaded := core.add_lora(lora), Future)
+
+    # A pause can stop the ranks before a call that not all of them got yet. The
+    # others will run it on arrival, so this rank must not step to wait for them.
+    core._handle_shutdown = MagicMock(side_effect=[True, False])
+    core._process_input_queue = core._maybe_publish_request_counts = MagicMock()
+    core._process_engine_step = MagicMock(return_value=True)
+    core.eep_scaling_state = core.deferred_step = None
+    core.dp_rank, core.has_coordinator, core.current_wave = 1, True, 0
+
+    def pause(_) -> bool:
+        core.ignore_start_dp_wave = True
+        return False
+
+    core._has_global_unfinished_reqs = pause
+    with pytest.raises(SystemExit):
+        core.run_busy_loop()
+    assert loaded.done() and not core.engines_running
+
+
 def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     """A scheduler that provides DP state forces the all-reduce every step and
     receives the synced DP state back each time."""
@@ -809,10 +884,12 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     states = [[4.0] * 3, [1.0, 2.0, 3.0]]
     results = [True, True, False]
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
-        assert (has_unfinished, pending_pause) == (True, False)
+    def scripted_sync(
+        dp_group, has_unfinished, pending_pause, pending_call, scheduler_state=None
+    ):
+        assert (has_unfinished, pending_pause, pending_call) == (True, False, False)
         assert scheduler_state == [1.0, 2.0, 3.0]
-        return results.pop(0), False, states
+        return results.pop(0), False, False, states
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     for expected in (True, True, False):

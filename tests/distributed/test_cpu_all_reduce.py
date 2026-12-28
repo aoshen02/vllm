@@ -80,13 +80,15 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
     torch.testing.assert_close(t, expected, rtol=0, atol=0)
 
     # The DP state sync all-gathers per-rank scheduler state in the same reduce.
-    has_unfinished, pause_consensus, states = ParallelConfig().sync_dp_state(
+    synced = ParallelConfig().sync_dp_state(
         stateless_pg,
         has_unfinished=rank == 0,
         pending_pause=True,
+        pending_call=rank != 0,
         scheduler_state=[rank + 0.1, -rank / 3],
     )
-    assert has_unfinished and pause_consensus
+    has_unfinished, pause_consensus, call_consensus, states = synced
+    assert has_unfinished and pause_consensus and not call_consensus
     assert states == [[r + 0.1, -r / 3] for r in range(world_size)]
 
     dist.destroy_process_group()

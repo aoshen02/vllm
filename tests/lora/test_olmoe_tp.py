@@ -3,16 +3,27 @@
 
 
 import asyncio
+import base64
+import json
+import pickle
 import shutil
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
+from torch.multiprocessing.reductions import reduce_tensor
 
 import vllm
+from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.distributed.weight_transfer.base import (
+    WeightTransferInitRequest,
+    WeightTransferUpdateRequest,
+)
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.lora.request import LoRARequest
+from vllm.lora.utils import get_adapter_absolute_path
 from vllm.v1.engine.async_llm import AsyncLLM
 
 from ..utils import multi_gpu_test
@@ -204,6 +215,39 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
+async def _zero_lora_over_ipc(engine: AsyncLLM, lora: LoRARequest) -> None:
+    """Replace `lora` on both DP ranks with zeros, through a weight update."""
+    path = Path(get_adapter_absolute_path(lora.lora_path))
+    tensors = load_file(path / "adapter_model.safetensors")
+    on_gpus = [
+        {k: torch.zeros_like(v, device=f"cuda:{i}") for k, v in tensors.items()}
+        for i in range(2)
+    ]
+    uuids = [str(torch.cuda.get_device_properties(i).uuid) for i in range(2)]
+    handles = [
+        {uuid: reduce_tensor(gpu[k])[1] for uuid, gpu in zip(uuids, on_gpus)}
+        for k in tensors
+    ]
+    update_info = {
+        "names": list(tensors),
+        "dtype_names": [str(v.dtype).removeprefix("torch.") for v in tensors.values()],
+        "shapes": [list(v.shape) for v in tensors.values()],
+        "ipc_handles_pickled": base64.b64encode(pickle.dumps(handles)).decode(),
+    }
+    await engine.init_weight_transfer_engine(
+        WeightTransferInitRequest(init_info={"packed": False})
+    )
+    name, lora_int_id = lora.lora_name, lora.lora_int_id
+    peft_config = json.loads((path / "adapter_config.json").read_text())
+    # The calls of the Rust frontend, as the Python one has no LoRA updates.
+    kwargs = {"lora_name": name, "peft_config": peft_config}
+    await engine.collective_rpc("start_lora_weight_update", kwargs=kwargs)
+    await engine.update_weights(WeightTransferUpdateRequest(update_info=update_info))
+    await engine.collective_rpc("finish_weight_update")
+    lora = LoRARequest(name, lora_int_id, f"memory://{name}", load_inplace=True)
+    assert await engine.engine_core.call_utility_async("add_lora", lora)
+
+
 async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
@@ -214,6 +258,7 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             hf_overrides={"head_dtype": "float32"},
             data_parallel_size=2,
             enable_expert_parallel=ep,
+            weight_transfer_config=WeightTransferConfig(backend="ipc"),
         )
     )
     try:
@@ -228,12 +273,22 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
         )
         _check(base_outputs, EXPECTED_BASE_MODEL_OUTPUT)
         _check(lora_outputs, EXPECTED_LORA_OUTPUT)
+
+        # A weight update needs no pause, with only one rank serving requests.
+        running = asyncio.create_task(_generate_on_rank(engine, "running", 1, lora))
+        await _zero_lora_over_ipc(engine, lora)
+        await running
+        assert await engine.reset_prefix_cache()
+        for rank in range(2):
+            outputs = await _generate_on_rank(engine, f"updated-{rank}", rank, lora)
+            _check(outputs, EXPECTED_BASE_MODEL_OUTPUT)
     finally:
         engine.shutdown()
 
 
 @pytest.mark.parametrize("ep", [False, True])
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep, monkeypatch):
     """LoRA must work when the other DP rank is idle or serving base requests."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))

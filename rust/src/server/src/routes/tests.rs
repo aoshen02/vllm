@@ -2798,7 +2798,7 @@ async fn static_dp_lora_rejects_eviction_and_replacement_over_http() {
         (
             "/v1/load_lora_adapter",
             json!({"lora_name": "alice", "lora_path": "org/replacement", "load_inplace": true}),
-            "load_inplace",
+            "only replaces adapters from weight updates",
         ),
         (
             "/v1/load_lora_adapter",
@@ -2847,8 +2847,10 @@ async fn static_dp_lora_load_failure_recovers_only_when_no_rank_kept_the_adapter
                             utility_result_value(if partial { vec![1] } else { vec![] }),
                         ),
                         ("add_lora", utility_result_value(true)),
+                        ("add_lora", utility_result_value(false)),
+                        ("add_lora", utility_result_value(true)),
                     ];
-                    for (method, result) in results.into_iter().take(if partial { 2 } else { 3 }) {
+                    for (method, result) in results.into_iter().take(if partial { 2 } else { 5 }) {
                         let frames = recv_engine_message(dealer).await;
                         let value = decode_value(&frames[1]).unwrap();
                         let call = value.as_array().unwrap();
@@ -2876,6 +2878,15 @@ async fn static_dp_lora_load_failure_recovers_only_when_no_rank_kept_the_adapter
             assert_eq!(status, expected, "{body}");
             if partial && name == "bob" {
                 assert!(body["error"]["message"].as_str().unwrap().contains("Restart"));
+            }
+        }
+        // A failed replacement leaves the slots alone, so the next one can repair it.
+        for expected in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK] {
+            if !partial {
+                let body =
+                    json!({"lora_name": "bob", "lora_path": "memory://bob", "load_inplace": true});
+                let (status, body) = post_json(&mut app, "/v1/load_lora_adapter", body).await;
+                assert_eq!(status, expected, "{body}");
             }
         }
         engine_task.finish().await;
