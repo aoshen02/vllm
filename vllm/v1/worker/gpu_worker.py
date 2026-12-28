@@ -260,6 +260,7 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
+        self._weight_update_is_lora = False
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
         self._staging_future: Future | None = None
@@ -1927,15 +1928,16 @@ class Worker(WorkerBase):
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
 
-    def start_weight_update(self) -> None:
+    def start_weight_update(self, lora_adapter: dict[str, Any] | None = None) -> None:
         """Start a new weight update session.
 
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
         the configured weight transfer engine. The worker only tracks that a
-        session is active.
+        session is active. With `lora_adapter` (`lora_name` and `peft_config`), the
+        session receives that adapter, to load from `memory://<lora_name>`.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update()
+            self._start_weight_update(lora_adapter=lora_adapter)
 
     def start_draft_weight_update(self) -> None:
         """Like start_weight_update, but retargets the engine at the speculative
@@ -1944,15 +1946,20 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update(is_draft=True)
 
-    def _start_weight_update(self, is_draft: bool = False) -> None:
+    def _start_weight_update(
+        self, is_draft: bool = False, lora_adapter: dict[str, Any] | None = None
+    ) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
         self._drop_staging()
 
-        if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
+        is_lora = lora_adapter is not None
+        if (
+            is_draft or is_lora
+        ) and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(
                 f"{type(self.weight_transfer_engine).__name__} does not support "
-                "draft model weight updates."
+                "draft model or LoRA weight updates."
             )
         speculative_config = self.vllm_config.speculative_config
         if (
@@ -1979,27 +1986,37 @@ class Worker(WorkerBase):
                 # Load through the unquantized target head, as without
                 # draft_lm_head_quantization; finish re-derives the copies.
                 share_source_lm_heads(draft_model)
-            # Starting may already move weights; only a successful finish
-            # restores them.
-            self._incomplete_weight_updates.add(is_draft)
+            if lora_adapter is not None:
+                self.model_runner._ensure_lora_enabled()
+                receiver = self.model_runner.lora_manager.weight_receiver
+                receiver.start(**lora_adapter)
+                self.weight_transfer_engine.set_weight_update_target(
+                    receiver, self.model_config
+                )
+            else:
+                # Starting may already move weights; only a successful finish
+                # restores them.
+                self._incomplete_weight_updates.add(is_draft)
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
             self.weight_transfer_engine.reset_weight_update_target()
             if draft_model is not None:
                 restore_quantized_lm_heads(draft_model, refresh=False)
             raise
-        # Engines may receive kernel-format weights, needing no room; so warn
-        # rather than fail when short.
-        self._weight_update_kv_cache_loan.enter_context(
-            kv_cache_lent_for_weight_update(
-                getattr(self.model_runner, "extensible_kv_cache", None),
-                draft_model or self.model_runner.get_model(),
-                reclaimable=self._kv_cache_reclaimable,
-                fail_if_short=False,
+        if not is_lora:
+            # Engines may receive kernel-format weights, needing no room; so warn
+            # rather than fail when short.
+            self._weight_update_kv_cache_loan.enter_context(
+                kv_cache_lent_for_weight_update(
+                    getattr(self.model_runner, "extensible_kv_cache", None),
+                    draft_model or self.model_runner.get_model(),
+                    reclaimable=self._kv_cache_reclaimable,
+                    fail_if_short=False,
+                )
             )
-        )
         self._weight_update_active = True
         self._weight_update_is_draft = is_draft
+        self._weight_update_is_lora = is_lora
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -2071,6 +2088,9 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
+            if self._weight_update_is_lora:
+                self.model_runner.lora_manager.weight_receiver.finish()
+                return
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().

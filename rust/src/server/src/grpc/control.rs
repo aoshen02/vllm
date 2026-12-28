@@ -448,7 +448,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         self.require_weight_transfer()?;
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .start_weight_update()
+            .start_weight_update(None)
             .await
             .map_err(|error| utility_status("start_weight_update", error))?;
         Ok(Response::new(pb::StartWeightUpdateResponse {}))

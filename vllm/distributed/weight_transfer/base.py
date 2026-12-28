@@ -724,7 +724,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
 
         Stays paused on failure, so partial weights never serve.
         """
-        if not self.is_sender:
+        # vLLM loads a LoRA adapter between two steps, so it needs no pause.
+        if not self.is_sender or getattr(self.client, "lora_adapter", None):
             yield
             return
         client = self.client

@@ -2289,7 +2289,12 @@ where
     test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::new()),
-        |state| state,
+        |state| {
+            state.with_api_server_options(ApiServerOptions {
+                allow_runtime_lora_updating: true,
+                ..Default::default()
+            })
+        },
         script,
     )
     .await

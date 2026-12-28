@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any, Literal
 
+import msgspec
 import torch
 
 from vllm.config import VllmConfig
@@ -24,6 +26,44 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 logger = init_logger(__name__)
 
 
+class LoRAWeightReceiver(torch.nn.Module):
+    """Weight update target that keeps the LoRA tensors it receives on CPU, for
+    LoRA requests with the path `memory://<lora_name>` to load."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.received: dict[str, dict[str, Any]] = {}  # last update, by path
+        self.loaded: dict[int, LoRARequest] = {}  # by ID, to load after an eviction
+
+    def start(self, lora_name: str, peft_config: dict[str, Any]) -> None:
+        self.path = f"memory://{lora_name}"
+        self.tensors: dict[str, torch.Tensor] = {}
+        self.peft_config = peft_config
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Copy now: engines reuse IPC and NCCL buffers once this returns.
+        tensors = {name: t.detach().to("cpu", copy=True) for name, t in weights}
+        self.tensors.update(tensors)
+        return set(tensors)
+
+    def finish(self) -> None:
+        adapter = {"_lora_tensors": self.tensors, "_peft_config": self.peft_config}
+        self.received = {self.path: adapter}
+
+    def resolve(self, request: LoRARequest) -> LoRARequest:
+        """Only `load_inplace` loads a new update; it can still be invalid."""
+        if not request.load_inplace:
+            return self.loaded.get(request.lora_int_id, request)
+        if (adapter := self.received.get(request.lora_path)) is None:
+            return request
+        return _TensorLoRARequest(**msgspec.structs.asdict(request), **adapter)
+
+    def set_loaded(self, request: LoRARequest) -> None:
+        # Running requests keep their path, so also track a file that replaces it.
+        if request.lora_path in self.received or request.lora_int_id in self.loaded:
+            self.loaded[request.lora_int_id] = request
+
+
 class WorkerLoRAManager:
     """WorkerLoRAManager that manages LoRA models on the worker side.
 
@@ -40,6 +80,7 @@ class WorkerLoRAManager:
         lora_model_cls: type[LoRAModel] = LoRAModel,
     ):
         self._lora_model_cls = lora_model_cls
+        self.weight_receiver = LoRAWeightReceiver()
         self.embedding_modules = embedding_modules
         self._cached_dummy_lora: None | Literal[False] | LoRAModel = False
         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
@@ -104,6 +145,8 @@ class WorkerLoRAManager:
         return lora_manager.model
 
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
+        load_inplace = lora_request.load_inplace
+        lora_request = self.weight_receiver.resolve(lora_request)
         try:
             supported_lora_modules = self._adapter_manager.supported_lora_modules
             packed_modules_mapping = self._adapter_manager.packed_modules_mapping
@@ -203,6 +246,8 @@ class WorkerLoRAManager:
         except Exception as e:
             raise e
 
+        if load_inplace:
+            self.weight_receiver.set_loaded(lora_request)
         return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:

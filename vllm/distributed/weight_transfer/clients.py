@@ -71,9 +71,17 @@ class HTTPVLLMWeightSyncClient:
     `/shutdown_weight_transfer_engine`, `/pause`, `/resume`, `/is_paused`.
     """
 
-    def __init__(self, base_url: str, timeout: float = 300) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 300,
+        lora_adapter: dict[str, Any] | None = None,
+    ) -> None:
+        """With `lora_adapter` (`lora_name`, `peft_config` and any other field of
+        `/v1/load_lora_adapter`), updates replace that adapter, not the base model."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.lora_adapter = lora_adapter
 
     def _post(
         self,
@@ -128,7 +136,9 @@ class HTTPVLLMWeightSyncClient:
         )
 
     def start_weight_update(self) -> None:
-        self._post("start_weight_update")
+        lora = self.lora_adapter
+        body = {"lora_adapter": lora} if lora is not None else None
+        self._post("start_weight_update", body)
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self._post(
@@ -154,6 +164,18 @@ class HTTPVLLMWeightSyncClient:
             raise RuntimeError(
                 f"{len(mismatches)} weights differ from the baseline: {mismatches[:5]}"
             )
+        if self.lora_adapter is not None:
+            self._load_lora_adapter(self.lora_adapter)
+
+    def _load_lora_adapter(self, lora_adapter: dict[str, Any]) -> None:
+        import requests
+
+        path = f"memory://{lora_adapter['lora_name']}"
+        requests.post(
+            f"{self.base_url}/v1/load_lora_adapter",
+            json={**lora_adapter, "lora_path": path, "load_inplace": True},
+            timeout=self.timeout,
+        ).raise_for_status()
 
 
 class RayVLLMWeightSyncClient:

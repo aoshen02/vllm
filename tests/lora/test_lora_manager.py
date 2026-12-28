@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import os
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1213,6 +1214,39 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
     )
     assert punica_wrapper is not None
     assert punica_wrapper.device == device
+
+    # Tensors that a weight update sent load like a file, also after eviction.
+    with open(f"{dummy_lora_files}/adapter_config.json") as f:
+        peft_config = json.load(f)
+    receiver = worker_adapter_manager.weight_receiver
+    tensors = load_file(f"{dummy_lora_files}/adapter_model.safetensors")
+    in_memory = LoRARequest("20", 20, "memory://20", load_inplace=True)
+    for scale in (1, 2):  # an update replaces the previous one
+        receiver.start("20", peft_config)
+        receiver.load_weights((name, t * scale) for name, t in tensors.items())
+        receiver.finish()
+        worker_adapter_manager.add_adapter(in_memory)
+    updated = worker_adapter_manager._adapter_manager.get_adapter(20).loras
+    receiver.start("20", peft_config)
+    receiver.finish()
+    with pytest.raises(ValueError, match="cannot be empty"):
+        worker_adapter_manager.add_adapter(in_memory)
+    for i in range(9, 14):
+        request = LoRARequest(str(i), i, dummy_lora_files)
+        worker_adapter_manager.set_active_adapters([request], mapping)
+    assert 20 not in worker_adapter_manager.list_adapters()
+    # The refused update isn't used, even for a request from before all updates.
+    request = LoRARequest("20", 20, "/path/before/the/update")
+    worker_adapter_manager.set_active_adapters([request], mapping)
+    reloaded = worker_adapter_manager._adapter_manager.get_adapter(20).loras
+    on_disk = worker_adapter_manager._adapter_manager.get_adapter(13).loras
+    for name, lora in reloaded.items():
+        assert torch.equal(lora.lora_b, updated[name].lora_b)
+        assert torch.equal(lora.lora_b, on_disk[name].lora_b * 2)
+    request = LoRARequest("20", 20, dummy_lora_files, load_inplace=True)
+    worker_adapter_manager.add_adapter(request)
+    request = receiver.resolve(LoRARequest("20", 20, "memory://20"))
+    assert request.lora_path == dummy_lora_files  # the file replaced it
 
 
 @pytest.mark.parametrize("device", DEVICES)

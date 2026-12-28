@@ -9,6 +9,7 @@ session is active. These tests verify that delegation and the session guard.
 
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,6 +18,8 @@ import torch.nn as nn
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.lora.request import LoRARequest, _TensorLoRARequest
+from vllm.lora.worker_manager import LoRAWeightReceiver
 from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.v1.worker import gpu_worker
@@ -36,6 +39,7 @@ class _RecordingEngine:
         self.supports_draft_weight_update = False
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
+        self.target: nn.Module | None = None
 
     def _record_config(self) -> None:
         self.seen_configs.append(get_current_vllm_config())
@@ -56,6 +60,9 @@ class _RecordingEngine:
             raise ValueError("boom")
         self.finished = True
 
+    def set_weight_update_target(self, model: nn.Module, model_config) -> None:
+        self.target = model
+
     def reset_weight_update_target(self) -> None:
         self.reset_count += 1
 
@@ -67,6 +74,10 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
+        self.lora_manager = SimpleNamespace(weight_receiver=LoRAWeightReceiver())
+
+    def _ensure_lora_enabled(self) -> None:
+        pass
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
@@ -88,6 +99,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
+    worker._weight_update_is_lora = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -327,6 +339,39 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+
+
+def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
+    engine = _RecordingEngine(raise_on_update=True)
+    worker = _make_worker(engine)
+    receiver = worker.model_runner.lora_manager.weight_receiver
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    worker.model_config = worker.vllm_config.model_config
+    lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
+    with pytest.raises(RuntimeError, match="does not support"):
+        Worker.start_weight_update(worker, lora_adapter)
+    engine.supports_draft_weight_update = True
+    Worker.start_weight_update(worker, lora_adapter)
+    assert engine.target is receiver
+    staging = torch.ones(2)
+    receiver.load_weights([("q_proj.lora_A.weight", staging)])
+    staging.zero_()  # engines reuse their receive buffers
+    # Another adapter's update must not mix with the unfinished one.
+    with pytest.raises(RuntimeError, match="already active"):
+        Worker.start_weight_update(worker, {**lora_adapter, "lora_name": "b"})
+    assert not receiver.received
+    Worker.finish_weight_update(worker)
+
+    request = receiver.resolve(LoRARequest("a", 3, "memory://a", load_inplace=True))
+    assert isinstance(request, _TensorLoRARequest)
+    assert request.lora_int_id == 3 and request._peft_config == {"r": 8}
+    assert request._lora_tensors is not None
+    assert torch.equal(request._lora_tensors["q_proj.lora_A.weight"], torch.ones(2))
+    assert Worker.has_incomplete_weight_update(worker)
+    assert worker.model_runner.target_hook_calls == 0
 
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):

@@ -2533,6 +2533,12 @@ class TestTrainerManagedPause:
         assert client.order == ["pause:keep", "start", "update", "finish"]
         assert client.paused
 
+        # A LoRA adapter needs no pause.
+        client.lora_adapter = {"lora_name": "a", "peft_config": {}}
+        client.order.clear()
+        engine.send_weights()
+        assert client.order == ["start", "update", "finish"]
+
 
 class TestModuleSource:
     """`ModuleSource` metadata vs. its iteration modes (dense, no GPU)."""
