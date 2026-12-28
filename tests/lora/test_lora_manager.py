@@ -1245,7 +1245,7 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
         assert torch.equal(lora.lora_b, on_disk[name].lora_b * 2)
     request = LoRARequest("20", 20, dummy_lora_files, load_inplace=True)
     worker_adapter_manager.add_adapter(request)
-    request = receiver.resolve(LoRARequest("20", 20, "memory://20"))
+    request = receiver.attach_tensors(LoRARequest("20", 20, "memory://20"))
     assert request.lora_path == dummy_lora_files  # the file replaced it
 
 

@@ -36,7 +36,7 @@ class _RecordingEngine:
         self.finished = False
         self.closed = False
         self.reset_count = 0
-        self.supports_draft_weight_update = False
+        self.supports_retargeting = False
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
         self.model: nn.Module | None = None
@@ -300,7 +300,7 @@ def test_rank_local_update_uses_data_parallel_index_after_reconfigure():
 
 def test_finish_draft_session_skips_the_target_hook(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     # Stub the bound method on a hand-built worker: retargeting needs a real model.
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
@@ -314,7 +314,7 @@ def test_finish_draft_session_skips_the_target_hook(monkeypatch):
 
 def test_refused_draft_start_keeps_weights_complete(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
 
     def refuse() -> None:
@@ -329,7 +329,7 @@ def test_refused_draft_start_keeps_weights_complete(monkeypatch):
 
 def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     engine = _RecordingEngine(raise_on_update=True)
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
 
@@ -354,7 +354,7 @@ def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
     lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
     with pytest.raises(RuntimeError, match="does not support"):
         Worker.start_lora_weight_update(worker, **lora_adapter)
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     Worker.start_lora_weight_update(worker, **lora_adapter)
     assert engine.model is receiver
     staging = torch.ones(2)
@@ -366,7 +366,9 @@ def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
     assert not receiver.received
     Worker.finish_weight_update(worker)
 
-    request = receiver.resolve(LoRARequest("a", 3, "memory://a", load_inplace=True))
+    request = receiver.attach_tensors(
+        LoRARequest("a", 3, "memory://a", load_inplace=True)
+    )
     assert isinstance(request, _TensorLoRARequest)
     assert request.lora_int_id == 3 and request._peft_config == {"r": 8}
     assert request._lora_tensors is not None
@@ -377,7 +379,7 @@ def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
     engine = _RecordingEngine()
-    engine.supports_draft_weight_update = True
+    engine.supports_retargeting = True
     worker = _make_worker(engine)
     draft_model = nn.Linear(1, 1)
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)

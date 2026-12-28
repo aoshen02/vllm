@@ -446,7 +446,8 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
     init_info_cls: type[TInitInfo]
     update_info_cls: type[TUpdateInfo]
 
-    supports_draft_weight_update: bool = True
+    supports_retargeting: bool = True
+    """Whether updates can go to another target, as for draft models and LoRA."""
 
     supports_staging: ClassVar[bool] = False
     """Whether `stage_weights` does anything; see its docstring."""

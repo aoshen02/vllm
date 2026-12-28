@@ -31,36 +31,37 @@ class LoRAWeightReceiver(torch.nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.received: dict[str, dict[str, Any]] = {}  # last update, by path
-        self.loaded: dict[int, LoRARequest] = {}  # by ID, to load after an eviction
+        self.received: dict[str, dict[str, Any]] = {}  # last finished update, by path
+        self.current: dict[int, LoRARequest] = {}  # by ID, to load after an eviction
 
     def start(self, lora_name: str, peft_config: dict[str, Any]) -> None:
         self.path = f"memory://{lora_name}"
-        self.tensors: dict[str, torch.Tensor] = {}
-        self.peft_config = peft_config
+        self.adapter: dict[str, Any] = {
+            "_lora_tensors": {},
+            "_peft_config": peft_config,
+        }
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Copy now: engines reuse IPC and NCCL buffers once this returns.
         tensors = {name: t.detach().to("cpu", copy=True) for name, t in weights}
-        self.tensors.update(tensors)
+        self.adapter["_lora_tensors"].update(tensors)
         return set(tensors)
 
     def finish(self) -> None:
-        adapter = {"_lora_tensors": self.tensors, "_peft_config": self.peft_config}
-        self.received = {self.path: adapter}
+        self.received = {self.path: self.adapter}
 
-    def resolve(self, request: LoRARequest) -> LoRARequest:
+    def attach_tensors(self, request: LoRARequest) -> LoRARequest:
         """Only `load_inplace` loads a new update; it can still be invalid."""
         if not request.load_inplace:
-            return self.loaded.get(request.lora_int_id, request)
+            return self.current.get(request.lora_int_id, request)
         if (adapter := self.received.get(request.lora_path)) is None:
             return request
         return _TensorLoRARequest(**msgspec.structs.asdict(request), **adapter)
 
-    def set_loaded(self, request: LoRARequest) -> None:
+    def set_current(self, request: LoRARequest) -> None:
         # Running requests keep their path, so also track a file that replaces it.
-        if request.lora_path in self.received or request.lora_int_id in self.loaded:
-            self.loaded[request.lora_int_id] = request
+        if request.lora_path in self.received or request.lora_int_id in self.current:
+            self.current[request.lora_int_id] = request
 
 
 class WorkerLoRAManager:
@@ -144,8 +145,7 @@ class WorkerLoRAManager:
         return lora_manager.model
 
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
-        load_inplace = lora_request.load_inplace
-        lora_request = self.weight_receiver.resolve(lora_request)
+        lora_request = self.weight_receiver.attach_tensors(lora_request)
         try:
             supported_lora_modules = self._adapter_manager.supported_lora_modules
             packed_modules_mapping = self._adapter_manager.packed_modules_mapping
@@ -245,8 +245,7 @@ class WorkerLoRAManager:
         except Exception as e:
             raise e
 
-        if load_inplace:
-            self.weight_receiver.set_loaded(lora_request)
+        self.weight_receiver.set_current(lora_request)
         return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:

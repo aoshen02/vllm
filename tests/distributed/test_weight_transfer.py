@@ -3788,7 +3788,7 @@ def test_native_engine_applies_and_releases_exact_versions(mx_client):
         modelexpress_engine.ModelExpressWeightTransferUpdateInfo
         is mx_engine.ModelExpressWeightTransferUpdateInfo
     )
-    assert not engine.supports_draft_weight_update
+    assert not engine.supports_retargeting
     engine.init_transfer_engine(engine.parse_init_info({}))
 
     for version_id in ("version-a", "version-b"):

@@ -1488,7 +1488,7 @@ class Worker(WorkerBase):
         engine = self.weight_transfer_engine
         return (
             engine is not None
-            and engine.supports_draft_weight_update
+            and engine.supports_retargeting
             and self.get_resident_draft_model() is not None
         )
 
@@ -1963,10 +1963,8 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         self._drop_staging()
 
-        # The flag tells whether the engine can load into another target than the base.
-        if (
-            is_draft or receiver
-        ) and not self.weight_transfer_engine.supports_draft_weight_update:
+        retargets = is_draft or receiver is not None
+        if retargets and not self.weight_transfer_engine.supports_retargeting:
             raise RuntimeError(
                 f"{type(self.weight_transfer_engine).__name__} does not support "
                 "draft model or LoRA weight updates."
@@ -1992,15 +1990,15 @@ class Worker(WorkerBase):
         try:
             if is_draft:
                 self._set_draft_weight_update_target()
+            elif receiver is not None:
+                self.weight_transfer_engine.set_weight_update_target(
+                    receiver, self.model_config
+                )
             if draft_model is not None:
                 # Load through the unquantized target head, as without
                 # draft_lm_head_quantization; finish re-derives the copies.
                 share_source_lm_heads(draft_model)
-            if receiver is not None:
-                self.weight_transfer_engine.set_weight_update_target(
-                    receiver, self.model_config
-                )
-            else:
+            if receiver is None:
                 # Starting may already move weights; only a successful finish
                 # restores them.
                 self._incomplete_weight_updates.add(is_draft)
@@ -2094,8 +2092,9 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            if self._weight_update_receiver:
-                return self._weight_update_receiver.finish()
+            if self._weight_update_receiver is not None:
+                self._weight_update_receiver.finish()
+                return
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().

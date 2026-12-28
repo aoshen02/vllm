@@ -122,48 +122,41 @@ def _load_from_disk(url: str, name: str, tensors, path) -> dict:
     return _complete(url, name)
 
 
-def _trainer_sender(init_info_fn):
-    """Sender over a trainer engine, pushing the adapter as a `WeightSource`."""
-
-    def make(url: str, adapter: dict[str, torch.Tensor]):
-        init_info = init_info_fn(url)
-        client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
-        source = _TensorSource({k: v.cuda() for k, v in adapter.items()})
-        trainer = WeightTransferTrainerFactory.trainer_init(
-            init_info, client=client, source=source
+def _make_sender(url: str, backend: str):
+    """Set up a trainer whose returned function sends an adapter's tensors."""
+    init_info: IPCTrainerInitInfo | NCCLTrainerInitInfo
+    if backend == "ipc":
+        init_info = IPCTrainerInitInfo(rank=0)
+    else:
+        # NCCL needs the trainer on its own GPU; the server is on GPU 0.
+        torch.accelerator.set_device_index(1)
+        init_info = NCCLTrainerInitInfo(
+            master_address=get_ip(),
+            master_port=get_open_port(),
+            world_size=get_world_size(url).json()["world_size"] + 1,
+            rank=0,
         )
-
-        def send(tensors: dict[str, torch.Tensor]) -> None:
-            for name, tensor in tensors.items():
-                source.tensors[name].copy_(tensor)
-            trainer.send_weights()
-
-        return send
-
-    return make
-
-
-def _nccl_init_info(url: str) -> NCCLTrainerInitInfo:
-    # NCCL needs the trainer on its own GPU; the server is on GPU 0.
-    torch.accelerator.set_device_index(1)
-    return NCCLTrainerInitInfo(
-        master_address=get_ip(),
-        master_port=get_open_port(),
-        world_size=get_world_size(url).json()["world_size"] + 1,
-        rank=0,
+    source = _TensorSource({k: v.cuda() for k, v in _random_adapter(0).items()})
+    trainer = WeightTransferTrainerFactory.trainer_init(
+        init_info,
+        client=HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER),
+        source=source,
     )
+
+    def send(tensors: dict[str, torch.Tensor]) -> None:
+        for name, tensor in tensors.items():
+            source.tensors[name].copy_(tensor)
+        trainer.send_weights()
+
+    return send
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Uses CUDA IPC/NCCL.")
 @pytest.mark.parametrize(
-    "make_sender, backend",
+    "backend",
     [
+        "ipc",
         pytest.param(
-            _trainer_sender(lambda _: IPCTrainerInitInfo(rank=0)),
-            "ipc",
-        ),
-        pytest.param(
-            _trainer_sender(_nccl_init_info),
             "nccl",
             marks=pytest.mark.skipif(
                 torch.accelerator.device_count() < 2, reason="Needs 2 GPUs."
@@ -171,7 +164,7 @@ def _nccl_init_info(url: str) -> NCCLTrainerInitInfo:
         ),
     ],
 )
-def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
+def test_lora_update_matches_disk_adapter(tmp_path, backend):
     args = [
         "--enable-lora",
         "--max-lora-rank",
@@ -196,7 +189,7 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         server(extra_args=args, port=8773, timeout=600) as url,
     ):
         base = _text(_complete(url, "m"))
-        send = make_sender(url, _random_adapter(0))
+        send = _make_sender(url, backend)
 
         send(_random_adapter(0))
         first = _complete(url, "policy", cache_salt="v0")
