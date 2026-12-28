@@ -3692,6 +3692,7 @@ def mx_worker(mx_client, monkeypatch):
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
+    worker._weight_update_receiver = None
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker._staging_future = None

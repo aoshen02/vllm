@@ -261,6 +261,7 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
+        self._weight_update_receiver: LoRAWeightReceiver | None = None
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
         self._staging_future: Future | None = None
@@ -1962,6 +1963,7 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         self._drop_staging()
 
+        # The flag tells whether the engine can load into another target than the base.
         if (
             is_draft or receiver
         ) and not self.weight_transfer_engine.supports_draft_weight_update:
@@ -2020,6 +2022,7 @@ class Worker(WorkerBase):
         )
         self._weight_update_active = True
         self._weight_update_is_draft = is_draft
+        self._weight_update_receiver = receiver
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -2090,11 +2093,9 @@ class Worker(WorkerBase):
                 raise
             finally:
                 self._weight_update_kv_cache_loan.close()
-            target = self.weight_transfer_engine.model
             self._end_weight_update(refresh=True)
-            if isinstance(target, LoRAWeightReceiver):
-                target.finish()
-                return
+            if self._weight_update_receiver:
+                return self._weight_update_receiver.finish()
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
