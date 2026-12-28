@@ -39,7 +39,8 @@ class _RecordingEngine:
         self.supports_draft_weight_update = False
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
-        self.target: nn.Module | None = None
+        self.model: nn.Module | None = None
+        self.model_config = None
 
     def _record_config(self) -> None:
         self.seen_configs.append(get_current_vllm_config())
@@ -61,10 +62,11 @@ class _RecordingEngine:
         self.finished = True
 
     def set_weight_update_target(self, model: nn.Module, model_config) -> None:
-        self.target = model
+        self.model = model
 
     def reset_weight_update_target(self) -> None:
         self.reset_count += 1
+        self.model = None
 
     def shutdown(self) -> None:
         self.closed = True
@@ -99,7 +101,6 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
-    worker._weight_update_is_lora = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -349,13 +350,12 @@ def test_lora_update_keeps_tensors_and_leaves_base_incomplete():
     with pytest.raises(ValueError, match="boom"):
         Worker.update_weights(worker, {"names": ["w"]})
 
-    worker.model_config = worker.vllm_config.model_config
     lora_adapter = {"lora_name": "a", "peft_config": {"r": 8}}
     with pytest.raises(RuntimeError, match="does not support"):
         Worker.start_lora_weight_update(worker, **lora_adapter)
     engine.supports_draft_weight_update = True
     Worker.start_lora_weight_update(worker, **lora_adapter)
-    assert engine.target is receiver
+    assert engine.model is receiver
     staging = torch.ones(2)
     receiver.load_weights([("q_proj.lora_A.weight", staging)])
     staging.zero_()  # engines reuse their receive buffers
