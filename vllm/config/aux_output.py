@@ -84,9 +84,18 @@ class AuxOutputConfig:
             raise ValueError(
                 "stream_inline requires enable_plugin_aux_outputs=True."
             )
+        if self.capture_mode == "decode_only" and self.enable_return_routed_experts:
+            raise ValueError(
+                "capture_mode='decode_only' is incompatible with "
+                "enable_return_routed_experts=True."
+            )
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
+        if self.stream_inline and prefix is not None:
+            raise ValueError(
+                "stream_inline=True is incompatible with object_key_prefix."
+            )
         object_required = (
             self.aux_fields - {"plugin_outputs"}
             if self.stream_inline

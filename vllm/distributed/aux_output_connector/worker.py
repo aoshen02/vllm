@@ -744,10 +744,19 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 hi = int(np.searchsorted(captured, kept.stop))
                 selected = slice(lo, hi)
             if selected.stop > selected.start:
-                per_req[request_id] = {
-                    name: arr[selected].copy()
-                    for name, arr in pending.field_arrays.items()
-                }
+                req_dict: dict[str, np.ndarray] = {}
+                for name, arr in pending.field_arrays.items():
+                    sliced = arr[selected].copy()
+                    if pending.extra_metadata.get(f"{name}_dtype") == "bfloat16":
+                        # NumPy lacks native bfloat16; emit numeric float32 values.
+                        sliced = (
+                            torch.from_numpy(sliced)
+                            .view(torch.bfloat16)
+                            .float()
+                            .numpy()
+                        )
+                    req_dict[name] = sliced
+                per_req[request_id] = req_dict
         return per_req
 
     def _commit_inline_fields(

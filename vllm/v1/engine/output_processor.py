@@ -579,7 +579,9 @@ class RequestState:
             if len(self.aux_outputs_chunks) == 1:
                 aux_outputs = self.aux_outputs_chunks[0]
             else:
-                keys = self.aux_outputs_chunks[0].keys()
+                keys = dict.fromkeys(
+                    k for chunk in self.aux_outputs_chunks for k in chunk
+                )
                 aux_outputs = {
                     k: np.concatenate(
                         [c[k] for c in self.aux_outputs_chunks if k in c], axis=0

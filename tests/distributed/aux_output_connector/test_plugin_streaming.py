@@ -355,3 +355,159 @@ def test_object_connector_decode_only_start():
     )
     assert meta.prompt_lens == {"r-obj": 12}
     assert sched._requests["r-obj"].prompt_start == 12
+
+
+def test_incompatible_config_combinations_rejected():
+    with pytest.raises(ValueError, match="enable_return_routed_experts"):
+        AuxOutputConfig(
+            enable_return_routed_experts=True,
+            capture_mode="decode_only",
+        )
+    with pytest.raises(ValueError, match="object_key_prefix"):
+        AuxOutputConfig(
+            enable_plugin_aux_outputs=True,
+            stream_inline=True,
+            object_key_prefix="conflict-prefix",
+        )
+
+
+def test_chunked_prefill_stream_inline_buffers_and_concatenates():
+    model = _StaticPRMProbeModel(max_tokens=32, width=2)
+    aux_cfg = AuxOutputConfig(
+        enable_plugin_aux_outputs=True,
+        capture_mode="all",
+        stream_inline=True,
+    )
+    vllm_cfg = _fake_vllm_config(aux_cfg)
+    sched = InlineAuxOutputSchedulerConnector(
+        _fake_kv_cache_manager(),
+        num_objects=0,
+        capture_mode="all",
+        stream_inline=True,
+        enable_routed_experts=False,
+    )
+    worker = InlineAuxOutputWorkerConnector(vllm_config=vllm_cfg, model=model)
+    worker._field_capturer = AuxFieldCapturer(model, vllm_cfg, is_output_rank=True)
+    worker._inline_stream_active = True
+
+    chunks_expected: list[np.ndarray] = []
+    # 3 prefill chunks of 4 tokens each; only final chunk has emit=True.
+    for idx in range(3):
+        req = _fake_request(
+            "r-chunk", prompt_len=12, num_computed=idx * 4, num_output=0
+        )
+        meta = sched.build_connector_meta(
+            SimpleNamespace(num_scheduled_tokens={"r-chunk": 4}), {"r-chunk": req}
+        )
+        worker.begin_step(meta)
+        with torch.inference_mode():
+            model(torch.randn(4, 4))
+        chunks_expected.append(model._prm_buf[:4].detach().numpy().copy())
+        batch = _make_input_batch(["r-chunk"], [idx * 4], [4])
+        pending = worker.prepare_output(batch, FieldCaptureContext())
+        assert pending is not None
+        pending.enqueue_cpu_copy(np.array([0 if idx < 2 else 1]), np.array([0]))
+        w_out = worker.process_output(pending)
+        emitted = sched.take_aux_outputs(req, w_out, emit=(idx == 2))
+        if idx < 2:
+            assert emitted is None
+        else:
+            assert emitted is not None
+            assert np.array_equal(
+                emitted["prm_score"], np.concatenate(chunks_expected, axis=0)
+            )
+    assert sched._pending_aux_outputs == {}
+
+
+def test_bfloat16_plugin_inline_restores_float32_values():
+    class _BF16PRMModel(nn.Module, SupportsAuxOutputs):
+        def __init__(self) -> None:
+            super().__init__()
+            buf = torch.tensor(
+                [[0.25, -0.75], [1.5, 0.125]], dtype=torch.bfloat16
+            )
+            self.register_buffer("_buf", buf)
+
+        def take_aux_outputs(self) -> dict[str, torch.Tensor]:
+            return {"prm_bf16": self._buf}
+
+    model = _BF16PRMModel()
+    aux_cfg = AuxOutputConfig(
+        enable_plugin_aux_outputs=True,
+        capture_mode="all",
+        stream_inline=True,
+    )
+    vllm_cfg = _fake_vllm_config(aux_cfg)
+    sched = InlineAuxOutputSchedulerConnector(
+        _fake_kv_cache_manager(),
+        num_objects=0,
+        capture_mode="all",
+        stream_inline=True,
+        enable_routed_experts=False,
+    )
+    worker = InlineAuxOutputWorkerConnector(vllm_config=vllm_cfg, model=model)
+    worker._field_capturer = AuxFieldCapturer(model, vllm_cfg, is_output_rank=True)
+    worker._inline_stream_active = True
+
+    req = _fake_request("r-bf16", prompt_len=2, num_computed=0, num_output=0)
+    meta = sched.build_connector_meta(
+        SimpleNamespace(num_scheduled_tokens={"r-bf16": 2}), {"r-bf16": req}
+    )
+    worker.begin_step(meta)
+    batch = _make_input_batch(["r-bf16"], [0], [2])
+    pending = worker.prepare_output(batch, FieldCaptureContext())
+    assert pending is not None
+    pending.enqueue_cpu_copy(np.array([1]), np.array([0]))
+    w_out = worker.process_output(pending)
+    aux = sched.take_aux_outputs(req, w_out, emit=True)
+    assert aux is not None
+    assert aux["prm_bf16"].dtype == np.float32
+    expected = model._buf.float().numpy()
+    assert float(np.abs(aux["prm_bf16"] - expected).max()) == 0.0
+
+
+def test_output_processor_unions_keys_across_aux_chunks():
+    processor = OutputProcessor(tokenizer=None, collect_stats=False, stream_interval=2)
+    sp = SamplingParams(max_tokens=4, output_kind=RequestOutputKind.FINAL_ONLY)
+    ec_req = EngineCoreRequest(
+        request_id="r-union",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=sp,
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        external_req_id="r-union",
+    )
+    processor.add_request(ec_req, prompt="p", parent_req=None)
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="r-union",
+                new_token_ids=[10],
+                aux_outputs={"a": np.array([[1.0]], dtype=np.float32)},
+            )
+        ]
+    )
+    out = processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="r-union",
+                new_token_ids=[11],
+                finish_reason=FinishReason.STOP,
+                aux_outputs={
+                    "a": np.array([[2.0]], dtype=np.float32),
+                    "b": np.array([[3.0]], dtype=np.float32),
+                },
+            )
+        ]
+    )
+    comp = out.request_outputs[0].outputs[0]
+    assert comp.aux_outputs is not None
+    assert set(comp.aux_outputs.keys()) == {"a", "b"}
+    exp_a = np.array([[1.0], [2.0]], dtype=np.float32)
+    exp_b = np.array([[3.0]], dtype=np.float32)
+    assert np.array_equal(comp.aux_outputs["a"], exp_a)
+    assert np.array_equal(comp.aux_outputs["b"], exp_b)

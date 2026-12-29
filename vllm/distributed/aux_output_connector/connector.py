@@ -312,6 +312,8 @@ class AuxOutputSchedulerConnector(ABC):
         self,
         request: Request,
         output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool = True,
     ) -> dict[str, np.ndarray] | None:
         """Return inline streamed plugin auxiliary tensors for one step."""
         return None
@@ -384,6 +386,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._capture_mode = capture_mode
         self._stream_inline = stream_inline
         self._enable_routed_experts = enable_routed_experts
+        self._pending_aux_outputs: dict[str, list[dict[str, np.ndarray]]] = {}
         # Number of hashes already sent to the worker for each active request.
         self._sent_hash_counts: dict[str, int] = {}
         self._kv_cached: OrderedDict[ExternalBlockHash, Sequence[BlockHash]] = (
@@ -573,16 +576,37 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self,
         request: Request,
         output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool = True,
     ) -> dict[str, np.ndarray] | None:
-        if not self._stream_inline or output is None:
+        if not self._stream_inline:
             return None
-        request_output = output.get(request.request_id)
-        return request_output.aux_outputs if request_output is not None else None
+        req_id = request.request_id
+        if (
+            output is not None
+            and (req_out := output.get(req_id)) is not None
+            and req_out.aux_outputs
+        ):
+            self._pending_aux_outputs.setdefault(req_id, []).append(
+                req_out.aux_outputs
+            )
+        if not emit:
+            return None
+        chunks = self._pending_aux_outputs.pop(req_id, None)
+        if not chunks:
+            return None
+        if len(chunks) == 1:
+            return chunks[0]
+        keys = dict.fromkeys(k for chunk in chunks for k in chunk)
+        return {
+            k: np.concatenate([c[k] for c in chunks if k in c], axis=0) for k in keys
+        }
 
     def request_finished(self, request: Request) -> None:
         """Queue a request's terminal event and final block hashes."""
         request_id = request.request_id
         self._loading.pop(request_id, None)
+        self._pending_aux_outputs.pop(request_id, None)
         if request_id in self._sent_hash_counts:
             # The next metadata delivers this terminal event to the worker.
             self._finished_requests[request_id] = self._take_new_hashes(
@@ -634,6 +658,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         # The worker drops temporary state on generation changes; resend hashes.
         self._sent_hash_counts.clear()
         self._computed_from.clear()
+        self._pending_aux_outputs.clear()
         self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
         self._kv_cached.clear()
         self._rowless.clear()
