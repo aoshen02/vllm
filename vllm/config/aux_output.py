@@ -78,6 +78,14 @@ class AuxOutputConfig:
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
+        if (
+            self.hidden_states_dtype != "auto"
+            and "hidden_states" not in self.aux_fields
+        ):
+            raise ValueError(
+                "hidden_states_dtype requires enable_return_hidden_states=True "
+                "or hidden_state_layer_ids."
+            )
         if self.aux_fields and prefix is None:
             raise ValueError(
                 f"Aux output fields {sorted(self.aux_fields)} "

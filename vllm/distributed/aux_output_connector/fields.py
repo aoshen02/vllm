@@ -105,7 +105,8 @@ def _quantize_fp8_e4m3_per_row(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row dynamic FP8 E4M3 quantization along the last dimension."""
     rows_f32 = rows.to(torch.float32)
-    amax = rows_f32.abs().amax(dim=-1, keepdim=True)
+    finite_abs = torch.where(torch.isfinite(rows_f32), rows_f32.abs(), 0.0)
+    amax = finite_abs.amax(dim=-1, keepdim=True)
     scale = (amax / _FP8_E4M3_MAX).clamp(min=_FP8_E4M3_MIN_SCALE)
     q = (rows_f32 / scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
     return q.view(torch.uint8), scale

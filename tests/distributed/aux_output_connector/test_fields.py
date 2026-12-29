@@ -1237,6 +1237,21 @@ def test_hidden_states_fp8_e4m3_validation_and_corruption():
             hidden_states_dtype="int4",  # type: ignore[arg-type]
             object_key_prefix="bad-cfg",
         )
+    with pytest.raises(ValueError, match="hidden_states_dtype requires"):
+        AuxOutputConfig(
+            enable_return_hidden_states=False,
+            hidden_states_dtype="fp8_e4m3",
+            object_key_prefix="bad-cfg",
+        )
+    # Valid when hidden_state_layer_ids enables hidden_states export.
+    assert (
+        AuxOutputConfig(
+            hidden_state_layer_ids=[-1],
+            hidden_states_dtype="fp8_e4m3",
+            object_key_prefix="ok-cfg",
+        ).hidden_states_dtype
+        == "fp8_e4m3"
+    )
 
     store = DictObjectStore()
     writer = AuxObjectWriter(store, timeout_s=5.0)
@@ -1305,3 +1320,89 @@ def test_hidden_states_fp8_e4m3_zero_d2h_sync_and_cudagraph():
     ).to(torch.bfloat16)
     cos = torch.nn.functional.cosine_similarity(static_hs.float(), deq.float(), dim=-1)
     assert cos.min().item() > 0.999
+
+
+def test_hidden_states_fp8_e4m3_nonfinite_saturation_and_empty_dequant_false():
+    """Rows containing +/-inf stay finite without NaN, and empty dequantize=False
+    reads preserve the `(q, scale)` tuple contract."""
+    aux_cfg = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        hidden_states_dtype="fp8_e4m3",
+        object_key_prefix="fp8-edge",
+    )
+    capturer = AuxFieldCapturer(torch.nn.Linear(8, 8), _make_vllm_config(aux_cfg))  # type: ignore[arg-type]
+
+    hs = torch.tensor(
+        [
+            [1.0, -2.0, float("inf"), float("-inf"), 0.5, -0.25, 1.5, -1.5],
+            [
+                float("inf"),
+                float("-inf"),
+                float("inf"),
+                float("-inf"),
+                float("inf"),
+                float("-inf"),
+                float("inf"),
+                float("-inf"),
+            ],
+        ],
+        dtype=torch.bfloat16,
+    )
+    tensors, _ = capturer.snapshot(2, FieldCaptureContext(hidden_states=hs))
+    q = tensors[HIDDEN_STATES].view(torch.float8_e4m3fn)
+    scale = tensors[HIDDEN_STATES_SCALE]
+    assert torch.isfinite(scale).all() and (scale > 0).all()
+    deq = (q.to(torch.float32) * scale).to(torch.bfloat16)
+    assert torch.isfinite(deq).all()
+    # Finite elements in row 0 remain accurate instead of collapsing to NaN/0.
+    finite_mask = torch.isfinite(hs[0])
+    torch.testing.assert_close(
+        deq[0, finite_mask].float(), hs[0, finite_mask].float(), rtol=0.1, atol=0.1
+    )
+    assert deq[0, 2].item() > 0 and deq[0, 3].item() < 0
+
+    # Empty spans and fully-pruned token_ranges with dequantize=False unpack (q, scale).
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    writer.put(
+        [
+            (
+                "fp8-edge/g0/b0",
+                {
+                    "token_ids": np.arange(2, dtype=np.int32),
+                    HIDDEN_STATES: tensors[HIDDEN_STATES].numpy(),
+                    HIDDEN_STATES_SCALE: scale.numpy(),
+                },
+                {
+                    "start": "0",
+                    f"{HIDDEN_STATES}_dtype": "bfloat16",
+                    f"{HIDDEN_STATES}_quant": FP8_E4M3_QUANT,
+                },
+            )
+        ]
+    )
+    wait_for_writer(writer)
+    writer.close()
+
+    for spans, ranges in (([], None), ([("fp8-edge/g0/b0", 0, 2)], [])):
+        [(fields_out, tids, pos)] = read_aux_fields_batch(
+            store,
+            [spans],
+            [HIDDEN_STATES],
+            token_ranges_list=[ranges],
+            dequantize=False,
+        )
+        q_empty, s_empty = fields_out[HIDDEN_STATES]
+        assert q_empty.dtype == torch.float8_e4m3fn and q_empty.shape[0] == 0
+        assert s_empty.dtype == torch.float32 and s_empty.shape == (0, 1)
+        assert len(tids) == 0 and len(pos) == 0
+
+        q_t, s_t = read_aux_tensors(
+            store, spans, HIDDEN_STATES, token_ranges=ranges, dequantize=False
+        )[0]
+        assert q_t.dtype == torch.float8_e4m3fn and q_t.shape[0] == 0
+        assert s_t.dtype == torch.float32 and s_t.shape == (0, 1)
+
+    q_r, s_r = read_aux_rows(store, [], HIDDEN_STATES, dequantize=False)
+    assert q_r.dtype == torch.float8_e4m3fn and q_r.shape[0] == 0
+    assert s_r.dtype == torch.float32 and s_r.shape == (0, 1)

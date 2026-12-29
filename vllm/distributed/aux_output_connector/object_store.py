@@ -431,6 +431,13 @@ def read_aux_rows(
     """Concatenate `field` of the objects `keys`; wait up to `timeout_s` in
     total for objects still being written, unless the engine dropped them."""
     if not keys:
+        if not dequantize:
+            import torch
+
+            return (
+                torch.empty((0,), dtype=torch.float8_e4m3fn),
+                torch.empty((0, 1), dtype=torch.float32),
+            )
         return np.empty(0)
     raw = _get_batch(store, keys, time.monotonic() + timeout_s, timeout_s)
     loaded = [_load(key, raw[key]) for key in keys]
@@ -610,6 +617,11 @@ def _rows_to_tensor(
             field,
             dequantize=dequantize,
             orig_out=orig_out,
+        )
+    if len(rows) == 0 and not metadata and not dequantize:
+        return (
+            torch.empty((0,), dtype=torch.float8_e4m3fn),
+            torch.empty((0, 1), dtype=torch.float32),
         )
     if len(rows) == 0 and isinstance(orig_out, torch.Tensor):
         return orig_out[:0]
