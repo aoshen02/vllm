@@ -244,6 +244,7 @@ class RequestState:
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
         self.aux_objects: list[tuple[str, int, int]] | None = None
+        self.aux_outputs_chunks: list[dict[str, np.ndarray]] = []
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
         # (weight version, first output-token index) for each span.
         self.weight_version_starts: list[tuple[str, int]] = []
@@ -573,12 +574,28 @@ class RequestState:
         if finished and self.routed_experts_chunks:
             routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
 
+        aux_outputs = None
+        if (delta or finished) and self.aux_outputs_chunks:
+            if len(self.aux_outputs_chunks) == 1:
+                aux_outputs = self.aux_outputs_chunks[0]
+            else:
+                keys = self.aux_outputs_chunks[0].keys()
+                aux_outputs = {
+                    k: np.concatenate(
+                        [c[k] for c in self.aux_outputs_chunks if k in c], axis=0
+                    )
+                    for k in keys
+                }
+            if delta:
+                self.aux_outputs_chunks.clear()
+
         return CompletionOutput(
             index=self.request_index,
             text=text,
             token_ids=token_ids,
             routed_experts=routed_experts,
             aux_objects=self.aux_objects,
+            aux_outputs=aux_outputs,
             sampling_mask=sampling_mask,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
@@ -856,6 +873,8 @@ class OutputProcessor:
                 )
             if engine_core_output.aux_objects is not None:
                 req_state.aux_objects = engine_core_output.aux_objects
+            if engine_core_output.aux_outputs is not None:
+                req_state.aux_outputs_chunks.append(engine_core_output.aux_outputs)
 
             if req_state.is_prefilling:
                 req_state.observe_prefill(engine_core_output)

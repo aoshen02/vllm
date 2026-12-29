@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration for execution auxiliary outputs."""
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -37,6 +37,16 @@ class AuxOutputConfig:
     log-probabilities (`topk_logprobs`, float32 `[k]`, log-softmax of the raw
     logits) in shared objects under `object_key_prefix`."""
 
+    enable_plugin_aux_outputs: bool = False
+    """Capture custom per-token tensors from models implementing
+    `SupportsAuxOutputs`."""
+
+    capture_mode: Literal["all", "decode_only"] = "all"
+    """Token phases to capture: `"all"` (prefill + decode) or `"decode_only"`."""
+
+    stream_inline: bool = False
+    """Emit plugin auxiliary outputs incrementally per step on `RequestOutput`."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -70,12 +80,21 @@ class AuxOutputConfig:
                     "hidden_state_layer_ids must have unique ascending nonnegative "
                     "indices with optional trailing -1 for the final hidden state."
                 )
+        if self.stream_inline and not self.enable_plugin_aux_outputs:
+            raise ValueError(
+                "stream_inline requires enable_plugin_aux_outputs=True."
+            )
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
-        if self.aux_fields and prefix is None:
+        object_required = (
+            self.aux_fields - {"plugin_outputs"}
+            if self.stream_inline
+            else self.aux_fields
+        )
+        if object_required and prefix is None:
             raise ValueError(
-                f"Aux output fields {sorted(self.aux_fields)} "
+                f"Aux output fields {sorted(object_required)} "
                 "require object_key_prefix."
             )
         return self
@@ -95,6 +114,8 @@ class AuxOutputConfig:
             fields.append("hidden_states")
         if self.return_topk_logprobs is not None:
             fields.append("topk_logprobs")
+        if self.enable_plugin_aux_outputs:
+            fields.append("plugin_outputs")
         return frozenset(fields)
 
     @property
@@ -109,6 +130,8 @@ class AuxOutputConfig:
         ignored_factors = {
             "enable_return_hidden_states",
             "return_topk_logprobs",
+            "capture_mode",
+            "stream_inline",
             "max_bytes",
             "object_key_prefix",
             "object_store",

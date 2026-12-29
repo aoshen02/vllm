@@ -1933,6 +1933,39 @@ def supports_eagle3(
 
 
 @runtime_checkable
+class SupportsAuxOutputs(Protocol):
+    """Protocol for models exposing custom per-token auxiliary tensors (e.g.
+    PRM or probe heads) to `AuxOutputWorkerConnector`.
+
+    Implementations write into pre-allocated static buffers in-place during
+    `forward()` (safe under `FULL` CUDA Graph capture) and return views/slices
+    of shape `[n_tokens, ...]` from `take_aux_outputs()` outside graph replay.
+    """
+
+    supports_aux_outputs: ClassVar[Literal[True]] = True
+
+    def take_aux_outputs(self) -> dict[str, torch.Tensor]:
+        """Return `{name: tensor}` of shape `[n_tokens, ...]` for the step."""
+        ...
+
+
+@overload
+def supports_aux_outputs(
+    model: type[object],
+) -> TypeIs[type[SupportsAuxOutputs]]: ...
+
+
+@overload
+def supports_aux_outputs(model: object) -> TypeIs[SupportsAuxOutputs]: ...
+
+
+def supports_aux_outputs(
+    model: type[object] | object,
+) -> TypeIs[type[SupportsAuxOutputs]] | TypeIs[SupportsAuxOutputs]:
+    return isinstance(model, SupportsAuxOutputs)
+
+
+@runtime_checkable
 class SupportsMRoPE(Protocol):
     """The interface required for all models that support M-RoPE."""
 

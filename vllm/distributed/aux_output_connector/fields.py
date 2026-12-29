@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 HIDDEN_STATES = "hidden_states"
 TOPK_LOGPROBS = "topk_logprobs"
 TOPK_TOKEN_IDS = "topk_token_ids"
+PLUGIN_OUTPUTS = "plugin_outputs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,9 +275,43 @@ def _bind_topk_logprobs(
     return _snapshot
 
 
+def _bind_plugin_outputs(
+    model: torch.nn.Module, vllm_config: VllmConfig
+) -> FieldSnapshot:
+    from vllm.model_executor.models.interfaces import supports_aux_outputs
+
+    if not supports_aux_outputs(model):
+        raise ValueError(
+            "enable_plugin_aux_outputs requires a model implementing "
+            "SupportsAuxOutputs."
+        )
+
+    def _snapshot(
+        num_rows: int, ctx: FieldCaptureContext
+    ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+        raw = model.take_aux_outputs()
+        tensors: dict[str, torch.Tensor] = {}
+        metadata: dict[str, str] = {}
+        for name, tensor in raw.items():
+            if tensor.ndim < 1 or tensor.shape[0] < num_rows:
+                raise ValueError(
+                    f"Plugin aux output {name!r} has shape {tuple(tensor.shape)}, "
+                    f"expected leading dim >= {num_rows}."
+                )
+            snap, meta = snapshot_field_tensor(
+                name, tensor.detach(), num_rows, ctx.row_slices
+            )
+            tensors[name] = snap
+            metadata.update(meta)
+        return tensors, metadata
+
+    return _snapshot
+
+
 FIELD_BINDERS: dict[str, FieldBinder] = {
     HIDDEN_STATES: _bind_hidden_states,
     TOPK_LOGPROBS: FieldSpec(_bind_topk_logprobs, tp_collective=True),
+    PLUGIN_OUTPUTS: _bind_plugin_outputs,
 }
 
 

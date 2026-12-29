@@ -190,11 +190,24 @@ def create_aux_output_scheduler_connector(
 ) -> AuxOutputSchedulerConnector:
     """The scheduler connector of the instance's delivery: objects when
     `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
-    key_prefix = vllm_config.aux_output_config.object_key_prefix
+    aux_cfg = vllm_config.aux_output_config
+    key_prefix = aux_cfg.object_key_prefix
     if key_prefix is not None:
-        return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
-    num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
-    return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
+        return ObjectAuxOutputSchedulerConnector(
+            kv_cache_manager, key_prefix, capture_mode=aux_cfg.capture_mode
+        )
+    num_objects = (
+        retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
+        if aux_cfg.enable_return_routed_experts
+        else 0
+    )
+    return InlineAuxOutputSchedulerConnector(
+        kv_cache_manager,
+        num_objects,
+        capture_mode=aux_cfg.capture_mode,
+        stream_inline=aux_cfg.stream_inline,
+        enable_routed_experts=aux_cfg.enable_return_routed_experts,
+    )
 
 
 AuxObject = tuple[str, int, int]
@@ -229,12 +242,14 @@ class AuxOutputConnectorMetadata:
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
     object_windows: dict[str, tuple[int, int]] | None = None
+    prompt_lens: dict[str, int] | None = None
 
 
 @dataclass(slots=True)
 class AuxRequestOutput:
     token_start: int
     rows: np.ndarray
+    aux_outputs: dict[str, np.ndarray] | None = None
 
 
 class AuxOutputSchedulerConnector(ABC):
@@ -292,6 +307,14 @@ class AuxOutputSchedulerConnector(ABC):
         output: dict[str, AuxRequestOutput] | None,
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
+
+    def take_aux_outputs(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+    ) -> dict[str, np.ndarray] | None:
+        """Return inline streamed plugin auxiliary tensors for one step."""
+        return None
 
     @abstractmethod
     def request_finished(self, request: Request) -> None:
@@ -352,8 +375,15 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self,
         kv_cache_manager: KVCacheManager,
         num_objects: int,
+        *,
+        capture_mode: str = "all",
+        stream_inline: bool = False,
+        enable_routed_experts: bool = True,
     ) -> None:
         super().__init__(kv_cache_manager)
+        self._capture_mode = capture_mode
+        self._stream_inline = stream_inline
+        self._enable_routed_experts = enable_routed_experts
         # Number of hashes already sent to the worker for each active request.
         self._sent_hash_counts: dict[str, int] = {}
         self._kv_cached: OrderedDict[ExternalBlockHash, Sequence[BlockHash]] = (
@@ -400,16 +430,24 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 packed = self._take_new_hashes(request, request.num_computed_tokens)
                 if packed is not None:
                     block_hashes_by_request[request_id] = packed
+        prompt_lens = (
+            {rid: requests[rid].num_prompt_tokens for rid in scheduled_requests}
+            if self._capture_mode == "decode_only" and scheduled_requests
+            else None
+        )
         metadata = self._take_metadata(
             scheduled_requests,
             block_hashes_by_request,
             retained_block_hashes=self._pack_hashes(self._retained_hashes),
             released_block_hashes=self._pack_hashes(self._released_hashes),
+            prompt_lens=prompt_lens,
         )
         self._retained_hashes, self._released_hashes = [], []
         return metadata
 
     def max_cache_hit(self, request: Request) -> int:
+        if not self._enable_routed_experts:
+            return request.num_tokens - 1
         num_blocks = 0
         for block, keys in self._kv_blocks(request.block_hashes):
             if block in self._kv_cached:
@@ -502,6 +540,8 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         output: dict[str, AuxRequestOutput] | None,
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
+        if not self._enable_routed_experts:
+            return None
         request_id = request.request_id
         self._mark_partial_block_rowless(
             request, self._computed_from.get(request_id, 0)
@@ -528,6 +568,16 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             f"output_end={request_output.token_start + len(request_output.rows)}"
         )
         return request_output.rows[:local_end]
+
+    def take_aux_outputs(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+    ) -> dict[str, np.ndarray] | None:
+        if not self._stream_inline or output is None:
+            return None
+        request_output = output.get(request.request_id)
+        return request_output.aux_outputs if request_output is not None else None
 
     def request_finished(self, request: Request) -> None:
         """Queue a request's terminal event and final block hashes."""
@@ -612,8 +662,15 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     `<key_prefix>/<salt dir>/<block hash>` with the key directory of its client
     cache salt (`aux_salt_dir`), and list them in its final output."""
 
-    def __init__(self, kv_cache_manager: KVCacheManager, key_prefix: str) -> None:
+    def __init__(
+        self,
+        kv_cache_manager: KVCacheManager,
+        key_prefix: str,
+        *,
+        capture_mode: str = "all",
+    ) -> None:
         super().__init__(kv_cache_manager)
+        self._capture_mode = capture_mode
         if not kv_cache_manager.enable_caching:
             raise ValueError("AuxOutputConfig.object_key_prefix needs prefix caching.")
         if any(
@@ -675,6 +732,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 if (state := self._requests[r]).emit_end is not None
             }
             or None,
+            prompt_lens={
+                r: self._requests[r].request.num_prompt_tokens for r in self._runs
+            }
+            if self._capture_mode == "decode_only" and self._runs
+            else None,
         )
         self._runs, self._writes = [], {}
         return metadata
@@ -695,6 +757,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             start, end = aux_output_window(params) or (params.aux_output_start, None)
             if start is None:
                 start = self._emit_start(request)
+            if self._capture_mode == "decode_only":
+                start = max(start, request.num_prompt_tokens)
             state = _ObjectRequest(request, salt_dir, start, emit_end=end)
             self._requests[request.request_id] = state
         if state.running:

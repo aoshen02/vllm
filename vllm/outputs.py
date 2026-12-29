@@ -100,6 +100,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    aux_outputs: dict[str, np.ndarray] | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
