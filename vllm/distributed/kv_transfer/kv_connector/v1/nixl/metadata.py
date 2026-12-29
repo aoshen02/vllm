@@ -78,8 +78,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Add registration_generation to the handshake payload
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -126,6 +127,8 @@ class NixlHandshakePayload(KVConnectorHandshakeMetadata):
 
     compatibility_hash: str
     agent_metadata_bytes: bytes  # NixlAgentMetadata encoded
+    # Set by the scheduler that serves it: see RemoteMeta.registration_generation.
+    registration_generation: int = 0
 
 
 def _get_speculative_compatibility_factors(
@@ -301,7 +304,7 @@ class RemoteMeta:
     request_id: str
     blocks_expiry_time: float | None = None
     num_tokens: int | None = None
-    # Bumped each time the remote publishes a changed KV cache registration.
+    # Grows each time the remote publishes a changed KV cache registration.
     registration_generation: int = 0
 
 
@@ -343,6 +346,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.scheduler_clock: float = 0.0
         self.reqs_in_batch: set[ReqId] = set()
         self.reqs_not_processed: set[ReqId] = set()
+        # Free the blocks of reqs_to_send that no consumer has claimed.
+        self.release_unclaimed_kv = False
         # Heartbeat data grouped by remote engine, sent by D worker to P.
         self.heartbeat_by_engine: dict[EngineId, HeartbeatInfo] = {}
         # Push mode (D side): registration data the D worker should send to

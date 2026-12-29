@@ -466,6 +466,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.xfer_stats = NixlKVConnectorStats()
         w._has_packed_cache = False
         w._reqs_to_process = set()
+        w._claimed_reqs = set()
         w._reqs_to_send = {}
         w._remote_stages = {}
         w._local_desc_lists = {}

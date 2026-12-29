@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
@@ -40,8 +40,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        # Registration generation of each remote engine's loaded agent.
-        self._remote_registration_generations: dict[EngineId, int] = {}
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -123,7 +121,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     )
                 self._reqs_to_send[req_id] = expiration_time
 
+        if metadata.release_unclaimed_kv:
+            self._release_unclaimed_kv()
         self._step_housekeeping()
+
+    def _release_unclaimed_kv(self) -> None:
+        """End the leases of requests that no consumer has claimed or read."""
+        self._expired_send_reqs |= self._get_new_notifs()
+        unclaimed = self._reqs_to_send.keys() - self._claimed_reqs
+        unclaimed -= self.consumer_notification_counts_by_req.keys()
+        for req_id in unclaimed:
+            del self._reqs_to_send[req_id]
+        self._reqs_to_process -= unclaimed
+        self._expired_send_reqs |= unclaimed
 
     def _is_remote_read_expired(self, meta: ReqMeta) -> bool:
         """Whether the remote's lease on the blocks has (nearly) run out, after
@@ -131,6 +141,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         by the clock offset and extended by our heartbeats' renewals."""
         remote = meta.remote
         assert remote is not None
+        loaded = self._remote_registration_generations.get(remote.engine_id, 0)
+        if meta.local_physical_block_ids and (
+            0 < remote.registration_generation < loaded
+        ):
+            # The remote released that KV cache memory since.
+            return True
         clock_offset = self._engine_clock_offset.get(remote.engine_id)
         # No read for a full local hit; no deadline (older peer): read as before.
         if (
@@ -174,12 +190,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 req_id, None, self._recv_failures, record_failed_transfer=False
             )
             return
-        generation = meta.remote.registration_generation
-        if self._remote_registration_generations.get(engine_id, 0) < generation:
+        loaded = self._remote_registration_generations.get(engine_id, 0)
+        if (
+            engine_id in self._remote_agents
+            and loaded < meta.remote.registration_generation
+        ):
             # The remote registered its KV cache again, eg after a sleep.
-            if engine_id in self._remote_agents:
-                self._cleanup_remote_engine(engine_id, log_eviction=False)
-            self._remote_registration_generations[engine_id] = generation
+            self._cleanup_remote_engine(engine_id, log_eviction=False)
         if engine_id not in self._remote_agents:
             # Also re-handshakes queued requests that outlived invalid-peer cleanup.
             self._background_nixl_handshake(req_id, engine_id, meta)
