@@ -320,13 +320,21 @@ def _check(engine: _Engine):
         if start is None:
             start = req.sampling_params.routed_experts_prompt_start
         window = aux_output_window(req.sampling_params)
+        tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         if window is not None:
             start, stop = window
             first, end = start, min(stop, num_tokens - 1)
         else:
-            first, end = start - start % engine.connector._object_size, num_tokens - 1
+            aligned_first = start - start % engine.connector._object_size
+            first = (
+                start
+                if objects
+                and objects[0][1] == start
+                and tail_re.fullmatch(objects[0][0])
+                else aligned_first
+            )
+            end = num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
-        tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         cursor = first
         for key, s, e in objects:
             assert s == cursor and s < e
@@ -1258,4 +1266,90 @@ def test_short_finite_window_recycles_host_array_pool_and_fifo_submit():
         )
     engine.worker._drain_submit_queue()
     assert submitted == [["k1"], ["k2"]]
+    engine.close()
+
+
+@pytest.mark.parametrize(
+    "prompt_len,num_external,aux_output_start,expected",
+    [
+        # Full prompt hit P=65: recomputes last token -> starts at 64 (aligned).
+        (65, 65, None, 65),
+        (65, 65, 64, 65),
+        # Hybrid GDN/Mamba 1-token prefill backoff (P=128 -> hit=127), D-side decode.
+        (128, 127, 127, 127),
+        (128, 127, 128, 127),
+        # Unaligned prompt length P=100 (full hit or 1-token backoff), D-side decode.
+        (100, 100, 99, 100),
+        (100, 100, 100, 100),
+        (100, 99, 99, 99),
+        # Must refuse when prompt_start falls inside the unaligned tail [64, hit).
+        (100, 100, None, 0),
+        (100, 99, 35, 0),
+        (128, 127, 64, 0),
+    ],
+)
+def test_unwindowed_pd_cap_external_hit_aligned_and_hybrid_backoff(
+    prompt_len, num_external, aux_output_start, expected
+):
+    """Unwindowed P/D accepts full-prompt hits aligned after last-token backoff
+    and unaligned hits when open-ended collection starts at or after the hit."""
+    engine = _Engine(num_blocks=16, max_model_len=256)
+    req = _requests(
+        ["pd-req"],
+        prompt_len,
+        16,
+        aux_output_start=aux_output_start,
+    )[0]
+    assert engine.connector.cap_external_hit(req, 0, num_external) == expected
+    engine.close()
+
+
+@pytest.mark.parametrize(
+    "prompt_len,resume_pos,aux_output_start,max_tokens",
+    [
+        (128, 127, 127, 72),
+        (100, 99, 100, 96),
+        (100, 99, 99, 16),
+    ],
+    ids=["hybrid-backoff-cross-block", "unaligned-prompt-cross-block", "short-tail"],
+)
+def test_unwindowed_pd_unaligned_resume_writes_private_prefix_and_marks_dropped(
+    prompt_len, resume_pos, aux_output_start, max_tokens
+):
+    """Resuming mid-block in unwindowed P/D writes a private tail for the
+    partial block, shared blocks afterward, and marks the partial block dropped
+    so subsequent full-collection requests do not reference a missing object."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    req = _requests(
+        ["pd-decode"],
+        prompt_len,
+        max_tokens,
+        aux_output_start=aux_output_start,
+    )[0]
+    req.num_computed_tokens = resume_pos
+    # Simulate KV blocks already populated up to resume_pos via external load.
+    engine.scheduler.kv_cache_manager.allocate_slots(req, resume_pos)
+    engine.scheduler.add_request(req)
+    engine.run()
+    engine.pause()
+
+    listing = engine.listings["pd-decode"]
+    expected_end = prompt_len + max_tokens - 1
+    assert listing[0][1] == aux_output_start
+    assert listing[-1][2] == expected_end
+    # Partial block span must use a private tail-* key, never a shared hash key.
+    assert listing[0][0].rpartition("/")[2].startswith("tail-")
+    rows, tokens, pos = read_aux_tensors(
+        engine.store, listing, "routed_experts", timeout_s=5.0
+    )
+    expected_pos = list(range(aux_output_start, expected_end))
+    assert pos.tolist() == expected_pos
+    assert rows[:, 0, 0].tolist() == expected_pos
+
+    # If decode crossed the partial block boundary, that partial block must be
+    # marked dropped so a full-collection sibling stops at its aligned prefix.
+    aligned = resume_pos - resume_pos % engine.connector._object_size
+    if expected_end >= aligned + engine.connector._object_size:
+        sibling = _requests(["full-sibling"], 140, 1)[0]
+        assert engine.connector.max_cache_hit(sibling) <= aligned
     engine.close()

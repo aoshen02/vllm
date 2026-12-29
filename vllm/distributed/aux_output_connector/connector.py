@@ -605,6 +605,8 @@ class _ObjectRequest:
     # Finite windows only: their end, and the private objects written so far.
     emit_end: int | None = None
     listing: list[AuxObject] = field(default_factory=list)
+    # Non-window mid-block resume: start of the partial block lacking a shared object.
+    partial_block_start: int | None = None
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -701,13 +703,37 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         state.running = state.in_worker = True
         start = request.num_computed_tokens
+        state.partial_block_start = None
         if state.emit_end is None:
-            start = round_up(start, self._object_size)
+            if start % self._object_size and state.prompt_start >= start:
+                state.partial_block_start = start - start % self._object_size
+                start = state.prompt_start
+            else:
+                start = round_up(start, self._object_size)
         else:
             start = max(start, state.prompt_start)
         state.start = state.written = start
         state.listing.clear()
         self._runs.append(request.request_id)
+
+    def _open_start(self, request: Request) -> int:
+        params = request.sampling_params
+        assert params is not None
+        if params.aux_output_start is not None:
+            return params.aux_output_start
+        return self._emit_start(request)
+
+    def _mark_partial_block_dropped(self, state: _ObjectRequest, limit: int) -> None:
+        block_start = state.partial_block_start
+        if block_start is None:
+            return
+        block_end = block_start + self._object_size
+        if limit < block_end:
+            return
+        idx = block_end // self._hash_block_size - 1
+        if idx < len(state.request.block_hashes):
+            self._dropped.add(state.request.block_hashes[idx])
+            state.partial_block_start = None
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
         block_hash = state.request.block_hashes[
@@ -726,6 +752,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._write_window(state, end)
             return
         request, size = state.request, self._object_size
+        self._mark_partial_block_dropped(state, limit)
+        if state.written % size:
+            stop = state.written - state.written % size + size
+            if limit >= stop:
+                self._write_window(state, stop)
+        if state.written % size:
+            return
         end = min(limit, len(request.block_hashes) * self._hash_block_size)
         writes = [
             (self._object_key(state, start), start, start + size)
@@ -773,13 +806,30 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             ]
         self._write_blocks(state, limit)
         size = self._object_size
-        first = state.prompt_start - state.prompt_start % size
+        if state.written % size:
+            if tail and end > state.written:
+                self._write_window(state, end)
+            return [
+                (key, start, min(stop, end))
+                for key, start, stop in state.listing
+                if start < end
+            ]
+        first = (
+            state.listing[-1][2]
+            if state.listing
+            else state.prompt_start - state.prompt_start % size
+        )
         written = min(state.written, end)
         boundary = max(written - written % size, first)
         listing = [
+            (key, start, min(stop, end))
+            for key, start, stop in state.listing
+            if start < end
+        ]
+        listing.extend(
             (self._object_key(state, start), start, start + size)
             for start in range(first, boundary, size)
-        ]
+        )
         if tail and end > max(boundary, state.prompt_start) and boundary >= state.start:
             key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
             listing.append((key, boundary, end))
@@ -810,10 +860,17 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if aux_output_window(request.sampling_params) is not None:
             return num_external if num_hit <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
-        usable = num_hit % self._object_size == 0 and num_hit <= min(
-            hashed, self._before_dropped(request)
-        )
-        return num_external if usable else 0
+        limit = min(hashed, self._before_dropped(request))
+        if num_hit % self._object_size == 0 and num_hit <= limit:
+            return num_external
+        # Full-prompt loads rewind by 1 token in _update_waiting_for_remote_kv.
+        resume = num_hit - 1 if num_hit == request.num_tokens else num_hit
+        aligned = resume - resume % self._object_size
+        if aligned > limit:
+            return 0
+        if resume % self._object_size == 0 or self._open_start(request) >= resume:
+            return num_external
+        return 0
 
     def request_loading(self, request: Request, num_tokens: int) -> None:
         """Hits are capped by `cap_external_hit` alone."""
