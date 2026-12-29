@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.distributed.aux_output_connector.utils import wait_for_writer
-from vllm.config import AuxOutputConfig
+from vllm.config import AuxOutputConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.aux_output_connector.connector import (
     ObjectAuxOutputSchedulerConnector,
@@ -126,7 +126,7 @@ def _make_worker(store: _CountingObjectStore) -> ObjectAuxOutputWorkerConnector:
     worker._window_generation = -1
     worker._generation = 0
     worker._step_metadata = None
-    worker._pending_mm_writes = []
+    worker._pending_mm_writes = {}
     worker._submitted_mm_keys = set()
     worker._writer = AuxObjectWriter(store, timeout_s=5.0)
     return worker
@@ -177,7 +177,7 @@ def test_grpo_group16_mm_embeds_dedup_and_bit_exact():
         )
         meta = sched.build_connector_meta(sched_out, reqs)
         assert meta.object_mm_writes is not None
-        assert len(meta.object_mm_writes) == 1
+        assert sum(len(v) for v in meta.object_mm_writes.values()) == 1
 
         worker.begin_step(meta)
         worker.copy_aux_mm_embeds(encoder_outputs)
@@ -232,7 +232,9 @@ def test_multi_turn_agent_incremental_mm_embeds():
                 SimpleNamespace(num_scheduled_tokens={req_id: 64}), {req_id: req}
             )
             assert meta.object_mm_writes is not None
-            total_scheduled_writes += len(meta.object_mm_writes)
+            total_scheduled_writes += sum(
+                len(v) for v in meta.object_mm_writes.values()
+            )
             worker.begin_step(meta)
             worker.copy_aux_mm_embeds(imgs)
             wait_for_writer(worker._writer)
@@ -386,10 +388,105 @@ def test_mm_embeds_drop_and_rewrite_recovery():
         m2 = sched.build_connector_meta(
             SimpleNamespace(num_scheduled_tokens={"r2": 16}), {"r2": r2}
         )
-        assert m2.object_mm_writes == [(key, img_hash)]
+        assert m2.object_mm_writes == {"r2": [(key, img_hash)]}
         worker.begin_step(m2)
         worker.copy_aux_mm_embeds({img_hash: img_tensor})
         wait_for_writer(worker._writer)
         assert store.put_counts[key] == 2
+    finally:
+        worker.close()
+
+
+def test_mm_embeds_pp_gt_1_rejected():
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(runner_type="generate", is_moe=False),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=2,
+            prefill_context_parallel_size=1,
+            distributed_executor_backend="mp",
+        ),
+        aux_output_config=AuxOutputConfig(
+            enable_return_mm_embeds=True, object_key_prefix="mm-pp"
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        speculative_config=None,
+    )
+    with pytest.raises(ValueError, match="pipeline parallelism"):
+        VllmConfig._verify_aux_output_compatibility(cfg)
+
+    cfg.parallel_config.pipeline_parallel_size = 1
+    VllmConfig._verify_aux_output_compatibility(cfg)
+
+
+def test_mm_embeds_non_contiguous_bfloat16_slice():
+    store = _CountingObjectStore()
+    sched = ObjectAuxOutputSchedulerConnector(
+        _fake_kv_cache_manager(), "job", enable_mm_embeds=True
+    )
+    worker = _make_worker(store)
+    img_hash = "sha256:non-contig"
+    base = torch.randn(16, 16, dtype=torch.bfloat16)
+    sliced = base.transpose(0, 1)[::2]
+    assert not sliced.is_contiguous()
+
+    try:
+        req = _fake_mm_request("r-nc", [(img_hash, 0, 8)])
+        meta = sched.build_connector_meta(
+            SimpleNamespace(num_scheduled_tokens={"r-nc": 32}), {"r-nc": req}
+        )
+        worker.begin_step(meta)
+        worker.copy_aux_mm_embeds({img_hash: sliced})
+        wait_for_writer(worker._writer)
+        sched.request_finished(req)
+        restored = read_aux_mm_embeds(store, req.aux_objects)
+        assert restored[0][3].dtype == torch.bfloat16
+        assert torch.equal(restored[0][3], sliced.contiguous())
+    finally:
+        worker.close()
+
+
+def test_mm_embeds_abort_before_encoder_rolls_back_and_cleans_pending():
+    store = _CountingObjectStore()
+    sched = ObjectAuxOutputSchedulerConnector(
+        _fake_kv_cache_manager(), "job", enable_mm_embeds=True
+    )
+    worker = _make_worker(store)
+    img_hash = "sha256:aborted-before-enc"
+    img_tensor = torch.randn(8, 16, dtype=torch.bfloat16)
+    key = aux_mm_embeds_key("job", "grp-1", img_hash)
+
+    try:
+        r1 = _fake_mm_request("r1", [(img_hash, 0, 8)])
+        r1.num_computed_tokens = 0
+        r1.status = RequestStatus.FINISHED_ABORTED
+        m1 = sched.build_connector_meta(
+            SimpleNamespace(num_scheduled_tokens={"r1": 16}), {"r1": r1}
+        )
+        worker.begin_step(m1)
+        assert "r1" in worker._pending_mm_writes
+
+        # Abort r1 before copy_aux_mm_embeds runs.
+        sched.request_finished(r1)
+        assert r1.aux_objects is None
+        m_fin = sched.build_connector_meta(
+            SimpleNamespace(num_scheduled_tokens={}), {}
+        )
+        worker.begin_step(m_fin)
+        assert worker._pending_mm_writes == {}
+
+        # Next request with the same mm_hash must schedule and write it cleanly.
+        r2 = _fake_mm_request("r2", [(img_hash, 0, 8)])
+        m2 = sched.build_connector_meta(
+            SimpleNamespace(num_scheduled_tokens={"r2": 32}), {"r2": r2}
+        )
+        assert m2.object_mm_writes == {"r2": [(key, img_hash)]}
+        worker.begin_step(m2)
+        worker.copy_aux_mm_embeds({img_hash: img_tensor})
+        wait_for_writer(worker._writer)
+        sched.request_finished(r2)
+        assert store.put_counts[key] == 1
+        assert r2.aux_objects == [(key, 0, 8)]
+        restored = read_aux_mm_embeds(store, r2.aux_objects)
+        assert torch.equal(restored[0][3], img_tensor)
     finally:
         worker.close()

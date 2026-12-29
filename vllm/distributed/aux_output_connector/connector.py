@@ -235,7 +235,7 @@ class AuxOutputConnectorMetadata:
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
     object_windows: dict[str, tuple[int, int]] | None = None
-    object_mm_writes: list[tuple[str, str]] | None = None
+    object_mm_writes: dict[str, list[tuple[str, str]]] | None = None
 
 
 @dataclass(slots=True)
@@ -613,6 +613,7 @@ class _ObjectRequest:
     emit_end: int | None = None
     listing: list[AuxObject] = field(default_factory=list)
     mm_listing: list[AuxObject] = field(default_factory=list)
+    mm_owned_keys: list[str] = field(default_factory=list)
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -650,7 +651,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
         self._writes: dict[str, list[AuxObject]] = {}
-        self._mm_writes: list[tuple[str, str]] = []
+        self._mm_writes: dict[str, list[tuple[str, str]]] = {}
         self._written_mm_keys: set[str] = set()
         self._dropped: set[bytes] = set()
 
@@ -694,7 +695,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             or None,
             object_mm_writes=self._mm_writes or None,
         )
-        self._runs, self._writes, self._mm_writes = [], {}, []
+        self._runs, self._writes, self._mm_writes = [], {}, {}
         return metadata
 
     def _start_run(self, request: Request) -> None:
@@ -724,7 +725,10 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                     state.mm_listing.append((key, pos.offset, pos.offset + pos.length))
                     if key not in self._written_mm_keys:
                         self._written_mm_keys.add(key)
-                        self._mm_writes.append((key, feat.identifier))
+                        state.mm_owned_keys.append(key)
+                        self._mm_writes.setdefault(request.request_id, []).append(
+                            (key, feat.identifier)
+                        )
             self._requests[request.request_id] = state
         if state.running:
             return
@@ -902,6 +906,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if state.in_worker:
             self._finished_requests[request_id] = None
         if request.status == RequestStatus.FINISHED_ERROR:
+            if state.mm_owned_keys and num_computed == 0:
+                self._written_mm_keys.difference_update(state.mm_owned_keys)
             if state.running:
                 self._write_blocks(state, num_computed)
             return
@@ -920,9 +926,14 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             end = state.computed
             limit = min(state.computed, request.num_tokens - 1)
         listing = self._end_run(state, end, limit, tail)
-        if state.mm_listing:
-            listing = [*listing, *state.mm_listing]
         aborted = request.status == RequestStatus.FINISHED_ABORTED
+        if state.mm_listing:
+            if aborted and num_computed == 0:
+                # Aborted before encoder executed: roll back ownership and omit keys.
+                self._written_mm_keys.difference_update(state.mm_owned_keys)
+                self._mm_writes.pop(request_id, None)
+            else:
+                listing = [*listing, *state.mm_listing]
         request.aux_objects = None if aborted and not listing else listing
 
     def reset(self, *, clear_dropped: bool = True) -> None:

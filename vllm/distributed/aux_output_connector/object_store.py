@@ -1388,6 +1388,7 @@ class _Batch:
     objects: AuxObjects
     deadline: float
     on_done: Any = None
+    ready_event: Any = None
 
 
 @dataclass(slots=True)
@@ -1512,7 +1513,13 @@ class AuxObjectWriter:
         )
         self._thread.start()
 
-    def put(self, objects: Sequence[Any], *, on_done: Any = None) -> None:
+    def put(
+        self,
+        objects: Sequence[Any],
+        *,
+        on_done: Any = None,
+        ready_event: Any = None,
+    ) -> None:
         """Queue `(key, fields)` or `(key, fields, metadata)` objects as one
         batch: a caller that puts once per step waits at most once per step."""
         normalized: AuxObjects = [
@@ -1556,7 +1563,14 @@ class AuxObjectWriter:
             for chunk in chunks:
                 for key, *_ in chunk:
                     self._markers.pop(_drop_marker(key), None)
-                self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
+                self._pending.append(
+                    _Batch(
+                        chunk,
+                        deadline,
+                        on_done=chunk_done,
+                        ready_event=ready_event,
+                    )
+                )
             self._cond.notify_all()
 
     def flush(self, timeout_s: float | None = None) -> None:
@@ -1640,6 +1654,8 @@ class AuxObjectWriter:
         )
 
     def _prepare_batch(self, batch: _Batch, slot: int | None) -> _PreparedBatch:
+        if batch.ready_event is not None:
+            batch.ready_event.synchronize()
         algo = self._checksum_algo
         objects = batch.objects
         if existing := self._existing_content_keys([k for k, _, _ in objects]):
@@ -1712,8 +1728,11 @@ class AuxObjectWriter:
         merged_keys = {k for k, _, _ in merged_objs}
         callbacks = [batch.on_done] if batch.on_done is not None else []
         min_deadline = batch.deadline
+        if batch.ready_event is not None:
+            return batch
         while (
             self._pending
+            and self._pending[0].ready_event is None
             and len(merged_objs) + len(self._pending[0].objects)
             <= _MR_COALESCE_MAX_OBJECTS
         ):
