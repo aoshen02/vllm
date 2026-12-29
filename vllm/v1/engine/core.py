@@ -1161,6 +1161,11 @@ class EngineCore:
             model_executor.sleep(level)
             return None
 
+        connector = self.scheduler.get_kv_connector()
+        if mode == "abort" and connector is not None:
+            # Handed-off requests are aborted too, unless a decode instance has them.
+            connector.release_unclaimed_kv()
+
         future = Future[Any]()
 
         def pause_complete(f: Future):

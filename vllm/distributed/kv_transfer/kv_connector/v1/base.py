@@ -881,6 +881,11 @@ class KVConnectorBase_V1(ABC):
         """Whether KV pressure or a prefix-cache reset may preempt this request."""
         return True
 
+    def release_unclaimed_kv(self) -> None:
+        """Stop holding the KV of finished requests that no decode instance has
+        claimed yet: the engine aborted its requests and is going to sleep."""
+        return
+
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires
         the engine main loop to keep stepping (e.g. a P-side request whose

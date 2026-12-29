@@ -123,6 +123,8 @@ class NixlBaseConnectorScheduler:
         # Payloads the listener serves; a republish after a wake-up updates them.
         self._handshake_data: dict[tuple[int, int], bytes] = {}
         self._registration_generation = 0
+        self._handshake_payloads: dict[tuple[int, int], bytes] = {}
+        self._release_unclaimed_kv = False
 
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
@@ -375,17 +377,29 @@ class NixlBaseConnectorScheduler:
 
         """
         encoder = msgspec.msgpack.Encoder()
-        for (pp_rank, tp_rank), rank_metadata in metadata.items():
+        for rank_metadata in metadata.values():
             if not isinstance(rank_metadata, NixlHandshakePayload):
                 raise ValueError(
                     "NixlConnectorScheduler expects NixlHandshakePayload for "
                     "handshake metadata."
                 )
-            encoded = encoder.encode(rank_metadata)
-            if self._handshake_data.get((pp_rank, tp_rank)) != encoded:
-                # Peers must handshake again to load the changed registration.
-                self._registration_generation += 1
-            self._handshake_data[(pp_rank, tp_rank)] = encoded
+        payloads = self._handshake_payloads | {
+            rank: encoder.encode(payload) for rank, payload in metadata.items()
+        }
+        if payloads != self._handshake_payloads:
+            # Peers must handshake again to load the changed registration. The time
+            # keeps it growing over a restart under the same engine id.
+            self._registration_generation = max(
+                self._registration_generation + 1, int(time.time() * 1000)
+            )
+            self._handshake_payloads = payloads
+        for (pp_rank, tp_rank), rank_metadata in metadata.items():
+            self._handshake_data[(pp_rank, tp_rank)] = encoder.encode(
+                replace(
+                    rank_metadata,
+                    registration_generation=self._registration_generation,
+                )
+            )
             logger.debug(
                 "PP rank %d, TP rank %d: encoded NixlHandshakePayload size: %s bytes",
                 pp_rank,
@@ -662,6 +676,7 @@ class NixlBaseConnectorScheduler:
         meta.scheduler_clock = time.perf_counter()
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        meta.release_unclaimed_kv = self._release_unclaimed_kv
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:
@@ -687,8 +702,12 @@ class NixlBaseConnectorScheduler:
         self._reqs_in_batch = set()
         self._reqs_not_processed = set()
         self._reqs_need_send = {}
+        self._release_unclaimed_kv = False
 
         return meta
+
+    def release_unclaimed_kv(self) -> None:
+        self._release_unclaimed_kv = True
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Stop heartbeating for requests whose KV transfer completed."""

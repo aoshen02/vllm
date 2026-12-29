@@ -924,6 +924,8 @@ class NixlBaseConnectorWorker:
                 )
         # Keep heartbeat handshakes notif-only.
         self._hb_handshake_notif_only = False
+        # Registration generation of each remote engine that a handshake loaded.
+        self._remote_registration_generations: dict[EngineId, int] = {}
 
         # Local desc lists, keyed by the byte ranges they hold so stages
         # moving the same ranges share one.
@@ -952,6 +954,8 @@ class NixlBaseConnectorWorker:
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # Requests that a consumer has sent a heartbeat for.
+        self._claimed_reqs: set[ReqId] = set()
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
@@ -1143,6 +1147,7 @@ class NixlBaseConnectorWorker:
         # higher RTT is just noise that skews the midpoint estimate.
         best_rtt = float("inf")
         best_offset: float | None = None
+        generations: list[int] = []
 
         with zmq_ctx(zmq.REQ, path) as sock:
             for remote_pp_rank, remote_rank in itertools.product(
@@ -1183,6 +1188,7 @@ class NixlBaseConnectorWorker:
                         f"Failed to decode NixlHandshakePayload. This likely indicates "
                         f"an incompatibility between connector version. Error: {e}"
                     ) from e
+                generations.append(handshake_payload.registration_generation)
 
                 got_metadata_time = time.perf_counter()
                 logger.debug(
@@ -1265,6 +1271,7 @@ class NixlBaseConnectorWorker:
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
         assert best_offset is not None
+        self._remote_registration_generations[expected_engine_id] = min(generations)
         return remote_rank_to_agent_name, best_offset
 
     def _add_notif_only_remote_agent(
@@ -1782,6 +1789,7 @@ class NixlBaseConnectorWorker:
         # A checkpoint restore gives the engine a new id.
         agent_metadata.engine_id = self.engine_id
         payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
+        payload.registration_generation += 1  # a change, even if the keys are equal
         self._kv_unregistered = False
 
     @staticmethod
@@ -2684,7 +2692,9 @@ class NixlBaseConnectorWorker:
 
         """
         new_expiry = time.perf_counter() + self._lease_extension
-        for req_id in payload.split(","):
+        req_ids = payload.split(",")
+        self._claimed_reqs = self._claimed_reqs.union(req_ids) & self._reqs_to_process
+        for req_id in req_ids:
             if req_id in self._reqs_to_send:
                 old = self._reqs_to_send[req_id]
                 self._reqs_to_send[req_id] = max(old, new_expiry)

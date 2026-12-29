@@ -69,6 +69,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HB_NOTIF_PREFIX,
     HeartbeatInfo,
     RemoteMeta,
     ReqMeta,
@@ -2567,7 +2568,9 @@ def recv_worker():
     )
     worker._physical_blocks_per_logical_kv_block = 1
     worker._physical_blocks_per_group = [1]
-    worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
+    meta = MagicMock(local_block_ids=([1, 2, 3],))
+    meta.remote.registration_generation = 0
+    worker._recving_metadata = {"request": meta}
     worker._engine_clock_offset = {}
     worker._remote_leases = {}
     worker._recving_transfers = defaultdict(list)
@@ -3211,6 +3214,7 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     assert payload is not None
     agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
     assert agent.agent_metadata == b"re-registered"
+    assert payload.registration_generation == 1
     connector.shutdown()
 
 
@@ -3380,6 +3384,11 @@ def test_registration_generation_bumps_on_changed_payload(
         params = scheduler.request_finished(request, ([0, 1, 2],))[1]
         assert params is not None
         generations.append(params["remote_registration_generation"])
+        # The handshake tells which registration it carries.
+        served = msgspec.msgpack.decode(
+            scheduler._handshake_data[(0, 0)], type=NixlHandshakePayload
+        )
+        assert served.registration_generation == generations[-1]
     assert generations[0] == generations[1] < generations[2]
 
 
@@ -3626,15 +3635,28 @@ class TestPeerReplacement:
         self.nixl.invalid_remote_agents.add("old")
         self.transport.check_xfer_state.return_value = "ERR"
 
-    def test_expired_send_lease_reaped_per_step(self):
-        """Leases are reaped in start_load_kv(), not by (possibly polled)
-        get_transfer_results(), which reports them next."""
-        self.worker._reqs_to_process.add("sent")
-        self.worker._reqs_to_send["sent"] = time.perf_counter() - 1
-        assert not self.worker.get_transfer_results().finished_sending
-        self.worker.start_load_kv(NixlConnectorMetadata())
-        assert self.worker.get_transfer_results().finished_sending == {"sent"}
-        assert not self.worker.get_transfer_results().finished_sending
+    @pytest.mark.parametrize("released", [False, True], ids=["expired", "released"])
+    def test_send_lease_ended_per_step(self, released):
+        """Leases are ended in start_load_kv(), not by (possibly polled)
+        get_transfer_results(), which reports them next. A release ends those
+        that no consumer has claimed or read, whatever is left of them."""
+        worker, metadata = self.worker, NixlConnectorMetadata()
+        metadata.release_unclaimed_kv = released
+        leases = {"sent": 30 if released else -1, "claimed": 30, "partly-read": 30}
+        worker._reqs_to_process.update(leases)
+        for req_id, left in leases.items():
+            worker._reqs_to_send[req_id] = time.perf_counter() + left
+        notifs = [(HB_NOTIF_PREFIX + "claimed").encode(), b"partly-read:2"]
+        if not released:
+            notifs = []
+        assert not worker.get_transfer_results().finished_sending
+        # Notifications that arrived since the last poll count.
+        self.transport.get_new_notifs.side_effect = [{"D": notifs}, {}, {}]
+        worker.start_load_kv(metadata)
+        assert set(worker._reqs_to_send) == {"claimed", "partly-read"}
+        assert worker._reqs_to_process == {"claimed", "partly-read"}
+        assert worker.get_transfer_results().finished_sending == {"sent"}
+        assert not worker.get_transfer_results().finished_sending
 
     def test_cleans_old_peer_after_confirmed_handshake(self):
         self._connect("healthy", host="other-host")

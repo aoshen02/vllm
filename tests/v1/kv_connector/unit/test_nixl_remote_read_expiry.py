@@ -146,17 +146,22 @@ def _assert_declined(worker, result, declined: bool):
 
 @_FAKE_WRAPPER
 @pytest.mark.parametrize(
-    "expiry_delta, expect_declined",
+    "expiry_delta, generation, expect_declined",
     [
-        (-10.0, True),  # lease ran out 10s ago
-        (_MARGIN / 2, True),  # inside the safety margin
-        (20.0, False),  # lease still live
-        (None, False),  # deadline not exported (older peer / router dropped it)
+        (-10.0, 2, True),  # lease ran out 10s ago
+        (_MARGIN / 2, 2, True),  # inside the safety margin
+        (20.0, 2, False),  # lease still live
+        (None, 2, False),  # deadline not exported (older peer / router dropped it)
+        (20.0, 1, True),  # live, but the remote slept since and we reconnected
+        (20.0, 0, False),  # generation not exported
     ],
 )
-def test_remote_prefill_read_gate(dist_init, expiry_delta, expect_declined):
+def test_remote_prefill_read_gate(dist_init, expiry_delta, generation, expect_declined):
     connector, worker = _make_connector()
-    result = _load(connector, _recv_meta(expiry_delta))
+    worker._remote_registration_generations[_REMOTE] = 2
+    meta = _recv_meta(expiry_delta)
+    meta.reqs_to_recv["req"].remote.registration_generation = generation
+    result = _load(connector, meta)
     _assert_declined(worker, result, expect_declined)
 
 
