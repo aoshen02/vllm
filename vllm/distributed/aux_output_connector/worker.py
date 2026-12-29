@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -29,9 +29,11 @@ from vllm.distributed.aux_output_connector.fields import (
     select_rows,
 )
 from vllm.distributed.aux_output_connector.object_store import (
+    MM_EMBEDS_FIELD,
     AuxObjects,
     AuxObjectWriter,
     create_aux_object_store,
+    is_mm_embeds_key,
 )
 from vllm.distributed.aux_output_connector.routed_experts import (
     RoutedExpertsBuffer,
@@ -548,6 +550,11 @@ class AuxOutputWorkerConnector(ABC):
         """Keys of the objects the writer dropped since the last call."""
         return None
 
+    def copy_aux_mm_embeds(  # noqa: B027
+        self, encoder_outputs: Mapping[str, torch.Tensor] | None
+    ) -> None:
+        """Snapshot and enqueue content-hashed multimodal embeddings."""
+
     def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
         """Wait for all queued auxiliary-output writes to finish."""
 
@@ -900,6 +907,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         self._submit_queue: deque[
             tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
         ] = deque()
+        self._pending_mm_writes: list[tuple[str, str]] = []
+        self._submitted_mm_keys: set[str] = set()
 
     def _drain_submit_queue(self) -> None:
         # Drain under _submit_lock so writer.put() preserves take_ready() FIFO order.
@@ -1031,10 +1040,60 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             self._drain_submit_queue()
         return {}
 
+    def copy_aux_mm_embeds(
+        self, encoder_outputs: Mapping[str, torch.Tensor] | None
+    ) -> None:
+        """Snapshot scheduled content-hashed `mm_embeds` into the object writer."""
+        if not encoder_outputs or self._writer is None:
+            return
+        objects: AuxObjects = []
+        has_submit = False
+        with self._lock:
+            if not self._pending_mm_writes or self._writer is None:
+                return
+            remaining: list[tuple[str, str]] = []
+            for key, mm_hash in self._pending_mm_writes:
+                if key in self._submitted_mm_keys:
+                    continue
+                tensor = encoder_outputs.get(mm_hash)
+                if tensor is None:
+                    remaining.append((key, mm_hash))
+                    continue
+                dtype_name = str(tensor.dtype).removeprefix("torch.")
+                src = (
+                    tensor.view(torch.int16)
+                    if tensor.dtype == torch.bfloat16
+                    else tensor
+                )
+                assert src.is_contiguous(), "mm_embeds output must be contiguous"
+                dst = torch.empty(src.shape, dtype=src.dtype, device="cpu")
+                dst.copy_(src.detach())
+                arr = dst.numpy()
+                objects.append(
+                    (
+                        key,
+                        {MM_EMBEDS_FIELD: arr},
+                        {f"{MM_EMBEDS_FIELD}_dtype": dtype_name, "mm_hash": mm_hash},
+                    )
+                )
+                self._submitted_mm_keys.add(key)
+            self._pending_mm_writes = remaining
+            if objects and self._writer is not None:
+                self._submit_queue.append((self._writer, objects, []))
+                has_submit = True
+        if has_submit:
+            self._drain_submit_queue()
+
     def take_dropped_objects(self) -> list[str] | None:
         """Keys of the objects the writer dropped since the last call."""
         writer = self._writer
-        return (writer.take_dropped() or None) if writer is not None else None
+        dropped = (writer.take_dropped() or None) if writer is not None else None
+        if dropped:
+            with self._lock:
+                for key in dropped:
+                    if is_mm_embeds_key(key):
+                        self._submitted_mm_keys.discard(key)
+        return dropped
 
     def flush(self, timeout_s: float | None = None) -> None:
         """Wait for all queued asynchronous object-store writes to complete."""
@@ -1062,7 +1121,13 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 "auxiliary output generation changed with output in flight"
             )
             self._runs.clear()
+            self._pending_mm_writes.clear()
+            self._submitted_mm_keys.clear()
             self._generation = metadata.generation
+        if metadata.object_mm_writes:
+            for key, mm_hash in metadata.object_mm_writes:
+                if key not in self._submitted_mm_keys:
+                    self._pending_mm_writes.append((key, mm_hash))
         # Step outputs in flight keep the runs they cover; blocks still
         # referenced by queued writer batches are released naturally via GC.
         for request_id in metadata.finished_requests:
