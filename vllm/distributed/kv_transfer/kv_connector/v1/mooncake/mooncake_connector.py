@@ -1737,6 +1737,9 @@ class MooncakeConnectorWorker:
                         "the extensible KV cache."
                     )
 
+        if vllm_config.model_config.enable_sleep_mode:
+            # Without an HCA it falls back to NVLink, whose mappings outlive a sleep.
+            os.environ.setdefault("MC_FORCE_HCA", "1")
         engine_cls = _load_transfer_engine() if cfg.transfer_engine == "te" else None
         if cfg.transfer_engine == "te" and engine_cls is None:
             logger.error("Mooncake is not available")

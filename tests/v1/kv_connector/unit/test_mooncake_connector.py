@@ -4037,7 +4037,10 @@ def _config_worker(
     "cls", [MooncakeConnector, mooncake_pull_connector.MooncakePullConnector]
 )
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
-def test_config_worker_pools(cls, role):
+@pytest.mark.parametrize("sleep_mode", [False, True])
+def test_config_worker_setup(monkeypatch, cls, role, sleep_mode):
+    monkeypatch.setenv("MC_FORCE_HCA", "")  # restores what the worker sets
+    monkeypatch.delenv("MC_FORCE_HCA")
     sender = role != "kv_consumer"
     reader = (
         cls is mooncake_pull_connector.MooncakePullConnector and role != "kv_producer"
@@ -4045,7 +4048,9 @@ def test_config_worker_pools(cls, role):
     count = 2 if sender or reader else None
     config = _make_worker_vllm_config(role, {"num_workers": count})
     config.kv_transfer_config.kv_connector = cls.__name__
+    config.model_config.enable_sleep_mode = sleep_mode
     with _config_worker(config, cls) as (worker, _):
+        assert ("MC_FORCE_HCA" in os.environ) == sleep_mode
         assert hasattr(worker, "_sender_executor") == sender
         assert hasattr(worker, "_reader_executor") == reader
         assert worker.worker_config.is_active("num_workers") == (sender or reader)
