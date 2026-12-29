@@ -1353,3 +1353,47 @@ def test_unwindowed_pd_unaligned_resume_writes_private_prefix_and_marks_dropped(
         sibling = _requests(["full-sibling"], 140, 1)[0]
         assert engine.connector.max_cache_hit(sibling) <= aligned
     engine.close()
+
+
+def test_unwindowed_pd_skipped_blocks_before_aux_output_start_all_marked_dropped():
+    """P0-1 regression: when aux_output_start skips past intermediate blocks
+    after a mid-block resume, every skipped block in [aligned, round_up(start))
+    must be marked dropped so siblings never reference missing shared objects."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    size = engine.connector._object_size
+    req = _requests(["pd-skip"], 100, 64, aux_output_start=130)[0]
+    req.num_computed_tokens = 99
+    engine.scheduler.kv_cache_manager.allocate_slots(req, 99)
+    engine.scheduler.add_request(req)
+    engine.run()
+    engine.pause()
+
+    # [96, 112), [112, 128), [128, 144) were never written as shared objects.
+    for start in range(96, 144, size):
+        bh = req.block_hashes[(start + size) // _BLOCK - 1]
+        assert bh in engine.connector._dropped
+    # [144, 160) was written as a shared object and must NOT remain dropped.
+    shared_bh = req.block_hashes[(144 + size) // _BLOCK - 1]
+    assert shared_bh not in engine.connector._dropped
+    engine.close()
+
+
+def test_unwindowed_pd_abort_before_settle_still_marks_hashed_partial_block_dropped():
+    """P0-2 regression: aborting a mid-block resume before the partial block
+    settles (limit=127 < block_end=128) must still mark the already-hashed
+    partial block [112, 128) as dropped."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    req = _requests(["pd-abort"], 128, 8, aux_output_start=127)[0]
+    req.num_computed_tokens = 127
+    # Start a run (emits metadata), then abort before any token settles (limit=127).
+    engine.connector._start_run(req)
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    req.status = RequestStatus.FINISHED_ABORTED
+    engine.connector.request_finished(req)
+
+    size = engine.connector._object_size
+    partial_bh = req.block_hashes[(128 // _BLOCK) - 1]
+    assert partial_bh in engine.connector._dropped
+    sibling = _requests(["full-sibling"], 140, 1)[0]
+    assert engine.connector.max_cache_hit(sibling) <= 127 - 127 % size
+    engine.close()

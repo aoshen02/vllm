@@ -605,8 +605,8 @@ class _ObjectRequest:
     # Finite windows only: their end, and the private objects written so far.
     emit_end: int | None = None
     listing: list[AuxObject] = field(default_factory=list)
-    # Non-window mid-block resume: start of the partial block lacking a shared object.
-    partial_block_start: int | None = None
+    # Mid-block resume: [start, end) of aligned blocks lacking shared objects.
+    unwritten_shared_range: tuple[int, int] | None = None
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -703,10 +703,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         state.running = state.in_worker = True
         start = request.num_computed_tokens
-        state.partial_block_start = None
+        state.unwritten_shared_range = None
         if state.emit_end is None:
             if start % self._object_size and state.prompt_start >= start:
-                state.partial_block_start = start - start % self._object_size
+                resume_aligned = start - start % self._object_size
+                first_shared = round_up(state.prompt_start, self._object_size)
+                state.unwritten_shared_range = (resume_aligned, first_shared)
                 start = state.prompt_start
             else:
                 start = round_up(start, self._object_size)
@@ -723,17 +725,19 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return params.aux_output_start
         return self._emit_start(request)
 
-    def _mark_partial_block_dropped(self, state: _ObjectRequest, limit: int) -> None:
-        block_start = state.partial_block_start
-        if block_start is None:
+    def _mark_unwritten_shared_dropped(self, state: _ObjectRequest) -> None:
+        span = state.unwritten_shared_range
+        if span is None:
             return
-        block_end = block_start + self._object_size
-        if limit < block_end:
-            return
-        idx = block_end // self._hash_block_size - 1
-        if idx < len(state.request.block_hashes):
+        start, end = span
+        size = self._object_size
+        hashed = len(state.request.block_hashes) * self._hash_block_size
+        mark_end = min(end, hashed - hashed % size)
+        while start < mark_end:
+            idx = (start + size) // self._hash_block_size - 1
             self._dropped.add(state.request.block_hashes[idx])
-            state.partial_block_start = None
+            start += size
+        state.unwritten_shared_range = (start, end) if start < end else None
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
         block_hash = state.request.block_hashes[
@@ -752,7 +756,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._write_window(state, end)
             return
         request, size = state.request, self._object_size
-        self._mark_partial_block_dropped(state, limit)
+        self._mark_unwritten_shared_dropped(state)
         if state.written % size:
             stop = state.written - state.written % size + size
             if limit >= stop:
@@ -918,6 +922,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         state = self._requests.get(request_id)
         if state is None:
             return
+        self._mark_unwritten_shared_dropped(state)
         num_computed = request.num_computed_tokens
         if not request.is_finished():
             self._write_blocks(state, num_computed)
