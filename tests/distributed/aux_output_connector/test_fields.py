@@ -24,16 +24,21 @@ from vllm.distributed.aux_output_connector.connector import (
 )
 from vllm.distributed.aux_output_connector.fields import (
     FIELD_BINDERS,
+    FP8_E4M3_QUANT,
     HIDDEN_STATES,
+    HIDDEN_STATES_SCALE,
     TOPK_LOGPROBS,
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
 )
 from vllm.distributed.aux_output_connector.object_store import (
+    AuxObjectCorrupted,
     AuxObjectWriter,
     AuxRowsMisaligned,
     cp_token_ranges,
+    read_aux_fields_batch,
+    read_aux_rows,
     read_aux_tensors,
     read_aux_tensors_batch,
     verify_aux_rows,
@@ -997,3 +1002,306 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
         assert torch.equal(got_hidden, hidden[3:6])
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize("num_rows", [0, 1, 7, 64])
+@pytest.mark.parametrize("ndim", [2, 3], ids=["2d", "3d"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_hidden_states_fp8_e4m3_snapshot_shapes_and_accuracy(num_rows, ndim, dtype):
+    """Per-row FP8 E4M3 quantization covers {0,1,odd,64} rows, 2D/3D, and zeros."""
+    torch.manual_seed(42 + num_rows + ndim)
+    hidden_dim = 256
+    layer_ids = None if ndim == 2 else [1, 3, -1]
+    aux_cfg = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        hidden_state_layer_ids=layer_ids,
+        hidden_states_dtype="fp8_e4m3",
+        object_key_prefix="fp8-snap",
+    )
+    capturer = AuxFieldCapturer(torch.nn.Linear(8, 8), _make_vllm_config(aux_cfg))  # type: ignore[arg-type]
+
+    if ndim == 2:
+        hs = torch.randn((max(num_rows, 1), hidden_dim), dtype=dtype)
+        if num_rows > 1:
+            hs[0].zero_()
+        ctx = FieldCaptureContext(hidden_states=hs)
+        ref = hs[:num_rows]
+    else:
+        s0 = torch.randn((max(num_rows, 1), hidden_dim), dtype=dtype)
+        s1 = torch.randn((max(num_rows, 1), hidden_dim), dtype=dtype) * 5.0
+        sf = torch.randn((max(num_rows, 1), hidden_dim), dtype=dtype) * 0.2
+        if num_rows > 1:
+            s0[0].zero_()
+        ctx = FieldCaptureContext(hidden_states=(sf, [s0, s1]))
+        ref = torch.stack([s0[:num_rows], s1[:num_rows], sf[:num_rows]], dim=1)
+
+    tensors, meta = capturer.snapshot(num_rows, ctx)
+    assert set(tensors) == {HIDDEN_STATES, HIDDEN_STATES_SCALE}
+    assert meta[f"{HIDDEN_STATES}_quant"] == FP8_E4M3_QUANT
+    assert meta[f"{HIDDEN_STATES}_dtype"] == str(dtype).removeprefix("torch.")
+    q_u8 = tensors[HIDDEN_STATES]
+    scale = tensors[HIDDEN_STATES_SCALE]
+    assert q_u8.dtype == torch.uint8 and q_u8.is_contiguous()
+    assert scale.dtype == torch.float32 and scale.is_contiguous()
+    assert q_u8.shape == ref.shape
+    assert scale.shape == (*ref.shape[:-1], 1)
+
+    dequant = (q_u8.view(torch.float8_e4m3fn).to(torch.float32) * scale).to(dtype)
+    assert torch.isfinite(dequant).all()
+    if num_rows > 0:
+        ref_f = ref.to(torch.float32).reshape(-1, hidden_dim)
+        deq_f = dequant.to(torch.float32).reshape(-1, hidden_dim)
+        nonzero = ref_f.abs().amax(dim=-1) > 0
+        if nonzero.any():
+            cos = torch.nn.functional.cosine_similarity(
+                ref_f[nonzero], deq_f[nonzero], dim=-1
+            )
+            assert cos.min().item() > 0.999
+            rel_err = (ref_f[nonzero] - deq_f[nonzero]).norm(dim=-1) / ref_f[
+                nonzero
+            ].norm(dim=-1)
+            assert rel_err.max().item() < 0.05
+        if (~nonzero).any():
+            assert torch.equal(deq_f[~nonzero], torch.zeros_like(deq_f[~nonzero]))
+
+
+@pytest.mark.parametrize("ndim", [2, 3], ids=["2d", "3d"])
+def test_hidden_states_fp8_e4m3_end_to_end_ratio_cp_window_and_readers(
+    monkeypatch, ndim
+):
+    """End-to-end FP8 export checks <=0.52x ratio, CP=4, window, and readers."""
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+
+    torch.manual_seed(7 + ndim)
+    n_tok, block_size, hidden_dim = 64, 16, 1024
+    layer_ids = None if ndim == 2 else [0, 2, -1]
+    token_ids = torch.arange(1000, 1000 + n_tok, dtype=torch.int32)
+    if ndim == 2:
+        hs = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16)
+        ctx = FieldCaptureContext(hidden_states=hs)
+        ref = hs
+    else:
+        s0 = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16)
+        s1 = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16) * 3.0
+        sf = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16) * 0.5
+        ctx = FieldCaptureContext(hidden_states=(sf, [s0, s1]))
+        ref = torch.stack([s0, s1, sf], dim=1)
+
+    def _run_export(hs_dtype: str, window: tuple[int, int] | None = None):
+        store = DictObjectStore()
+        monkeypatch.setattr(
+            "vllm.distributed.aux_output_connector.worker.create_aux_object_store",
+            lambda _name, _extra, _s=store: _s,
+        )
+        aux_cfg = AuxOutputConfig(
+            enable_return_routed_experts=False,
+            enable_return_hidden_states=True,
+            hidden_state_layer_ids=layer_ids,
+            hidden_states_dtype=hs_dtype,  # type: ignore[arg-type]
+            object_key_prefix=f"hs-{hs_dtype}",
+        )
+        worker = ObjectAuxOutputWorkerConnector(
+            vllm_config=_make_vllm_config(aux_cfg),  # type: ignore[arg-type]
+            model=_FakeEagle3Model()
+            if layer_ids is not None
+            else torch.nn.Linear(8, 8),
+        )
+        worker.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+        if window is None:
+            spans = [
+                (f"hs-{hs_dtype}/g0/b{i}", i * block_size, (i + 1) * block_size)
+                for i in range(n_tok // block_size)
+            ]
+            obj_win = None
+        else:
+            spans = [(f"hs-{hs_dtype}/g0/win", window[0], window[1])]
+            obj_win = {"req-1": window}
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                generation=0,
+                requests={"req-1": 0},
+                block_hashes={},
+                finished_requests=(),
+                object_runs=["req-1"],
+                object_block_size=block_size,
+                object_windows=obj_win,
+            )
+        )
+        input_batch = SimpleNamespace(
+            req_ids=["req-1"],
+            query_start_loc_np=np.array([0, n_tok], dtype=np.int32),
+            num_computed_tokens_np=np.array([0], dtype=np.int32),
+            input_ids=token_ids,
+        )
+        pending = worker.prepare_output(input_batch, ctx)  # type: ignore[arg-type]
+        assert pending is not None
+        pending.enqueue_cpu_copy(
+            num_sampled=np.array([1], dtype=np.int32),
+            num_rejected=np.array([0], dtype=np.int32),
+        )
+        worker.process_output(pending)
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                generation=0,
+                requests={},
+                block_hashes={},
+                finished_requests={"req-1"},
+                object_writes={"req-1": spans},
+            )
+        )
+        assert worker._writer is not None
+        wait_for_writer(worker._writer)
+        worker.close()
+        return store, spans
+
+    auto_store, auto_spans = _run_export("auto")
+    fp8_store, fp8_spans = _run_export("fp8_e4m3")
+
+    # 1) auto path is bit-exact.
+    got_auto, tids_a, pos_a = read_aux_tensors(auto_store, auto_spans, HIDDEN_STATES)
+    assert got_auto.dtype == torch.bfloat16
+    assert torch.equal(got_auto, ref)
+    verify_aux_rows(token_ids.numpy(), np.arange(n_tok), tids_a, pos_a)
+
+    # 2) Compression ratio <= 0.52x on serialized store payload bytes.
+    auto_bytes = sum(len(v) for v in auto_store.objects.values())
+    fp8_bytes = sum(len(v) for v in fp8_store.objects.values())
+    assert fp8_bytes / auto_bytes <= 0.52
+
+    # 3) read_aux_fields_batch auto-dequantize + dequantize=False + out buffer.
+    out_buf = torch.empty_like(ref)
+    [(fields_deq, tids_f, pos_f)] = read_aux_fields_batch(
+        fp8_store, [fp8_spans], [HIDDEN_STATES], out=[{HIDDEN_STATES: out_buf}]
+    )
+    got_fp8 = fields_deq[HIDDEN_STATES]
+    assert got_fp8.dtype == torch.bfloat16 and got_fp8.data_ptr() == out_buf.data_ptr()
+    verify_aux_rows(token_ids.numpy(), np.arange(n_tok), tids_f, pos_f)
+    cos = torch.nn.functional.cosine_similarity(
+        ref.float().reshape(-1, hidden_dim),
+        got_fp8.float().reshape(-1, hidden_dim),
+        dim=-1,
+    )
+    assert cos.min().item() > 0.999
+
+    [(fields_raw, _, _)] = read_aux_fields_batch(
+        fp8_store, [fp8_spans], [HIDDEN_STATES], dequantize=False
+    )
+    q_raw, s_raw = fields_raw[HIDDEN_STATES]
+    assert q_raw.dtype == torch.float8_e4m3fn and q_raw.shape == ref.shape
+    assert s_raw.dtype == torch.float32 and s_raw.shape == (*ref.shape[:-1], 1)
+    assert torch.equal((q_raw.to(torch.float32) * s_raw).to(torch.bfloat16), got_fp8)
+
+    # 4) read_aux_rows auto-dequantize and dequantize=False.
+    keys = [k for k, _, _ in fp8_spans]
+    rows_deq = read_aux_rows(fp8_store, keys, HIDDEN_STATES)
+    assert isinstance(rows_deq, torch.Tensor) and torch.equal(rows_deq, got_fp8)
+    q_r, s_r = read_aux_rows(fp8_store, keys, HIDDEN_STATES, dequantize=False)
+    assert torch.equal(q_r.view(torch.uint8), q_raw.view(torch.uint8))
+    assert torch.equal(s_r, s_raw)
+
+    # 5) CP=4 zigzag slicing matches exact rows.
+    for cp_rank in range(4):
+        ranges = cp_token_ranges(n_tok, cp_rank, 4, zigzag=True)
+        [(cp_fields, cp_tids, cp_pos)] = read_aux_fields_batch(
+            fp8_store, [fp8_spans], [HIDDEN_STATES], token_ranges_list=[ranges]
+        )
+        expected_idx = np.concatenate([np.arange(a, b) for a, b in ranges])
+        assert torch.equal(cp_fields[HIDDEN_STATES], got_fp8[expected_idx])
+        verify_aux_rows(token_ids.numpy()[expected_idx], expected_idx, cp_tids, cp_pos)
+
+    # 6) Window slicing [13, 35) matches exact unwindowed dequantized rows.
+    win_store, win_spans = _run_export("fp8_e4m3", window=(13, 35))
+    [(win_fields, _, win_pos)] = read_aux_fields_batch(
+        win_store, [win_spans], [HIDDEN_STATES]
+    )
+    assert win_pos.tolist() == list(range(13, 35))
+    assert torch.equal(win_fields[HIDDEN_STATES], got_fp8[13:35])
+
+
+def test_hidden_states_fp8_e4m3_validation_and_corruption():
+    """Invalid config dtype and corrupted/missing scale fail loudly."""
+    with pytest.raises(ValueError):
+        AuxOutputConfig(
+            enable_return_hidden_states=True,
+            hidden_states_dtype="int4",  # type: ignore[arg-type]
+            object_key_prefix="bad-cfg",
+        )
+
+    store = DictObjectStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    writer.put(
+        [
+            (
+                "bad/0",
+                {
+                    "token_ids": np.arange(4, dtype=np.int32),
+                    HIDDEN_STATES: np.zeros((4, 8), dtype=np.uint8),
+                },
+                {
+                    "start": "0",
+                    f"{HIDDEN_STATES}_dtype": "bfloat16",
+                    f"{HIDDEN_STATES}_quant": FP8_E4M3_QUANT,
+                },
+            )
+        ]
+    )
+    wait_for_writer(writer)
+    writer.close()
+
+    with pytest.raises(AuxObjectCorrupted, match="missing quantization scale"):
+        read_aux_fields_batch(store, [[("bad/0", 0, 4)]], [HIDDEN_STATES])
+    with pytest.raises(AuxObjectCorrupted, match="missing quantization scale"):
+        read_aux_rows(store, ["bad/0"], HIDDEN_STATES)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_hidden_states_fp8_e4m3_zero_d2h_sync_and_cudagraph():
+    """FP8 quantization on GPU triggers zero D2H syncs under SyncDebugMode."""
+    aux_cfg = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        hidden_states_dtype="fp8_e4m3",
+        object_key_prefix="cuda-fp8",
+    )
+    capturer = AuxFieldCapturer(torch.nn.Linear(8, 8), _make_vllm_config(aux_cfg))  # type: ignore[arg-type]
+    hs = torch.randn((32, 256), dtype=torch.bfloat16, device="cuda")
+    # Warm up allocator/kernels outside SyncDebugMode.
+    capturer.snapshot(32, FieldCaptureContext(hidden_states=hs))
+    torch.accelerator.synchronize()
+
+    prev = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode(2)
+    try:
+        tensors, meta = capturer.snapshot(32, FieldCaptureContext(hidden_states=hs))
+    finally:
+        torch.cuda.set_sync_debug_mode(prev)
+    torch.accelerator.synchronize()
+    assert meta[f"{HIDDEN_STATES}_quant"] == FP8_E4M3_QUANT
+    assert tensors[HIDDEN_STATES].is_cuda and tensors[HIDDEN_STATES_SCALE].is_cuda
+
+    # Verify compatibility with CUDA Graph capture/replay without rebinding.
+    static_hs = torch.randn((16, 256), dtype=torch.bfloat16, device="cuda")
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_tensors, _ = capturer.snapshot(
+            16, FieldCaptureContext(hidden_states=static_hs)
+        )
+    static_hs.copy_(torch.randn((16, 256), dtype=torch.bfloat16, device="cuda"))
+    g.replay()
+    torch.accelerator.synchronize()
+    deq = (
+        g_tensors[HIDDEN_STATES].view(torch.float8_e4m3fn).float()
+        * g_tensors[HIDDEN_STATES_SCALE]
+    ).to(torch.bfloat16)
+    cos = torch.nn.functional.cosine_similarity(static_hs.float(), deq.float(), dim=-1)
+    assert cos.min().item() > 0.999

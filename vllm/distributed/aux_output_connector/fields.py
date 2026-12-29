@@ -23,8 +23,13 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 HIDDEN_STATES = "hidden_states"
+HIDDEN_STATES_SCALE = "hidden_states_scale"
+FP8_E4M3_QUANT = "fp8_e4m3"
 TOPK_LOGPROBS = "topk_logprobs"
 TOPK_TOKEN_IDS = "topk_token_ids"
+
+_FP8_E4M3_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
+_FP8_E4M3_MIN_SCALE = 1e-12
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,17 +100,41 @@ def snapshot_field_tensor(
     return rows, {f"{field}_dtype": dtype_name}
 
 
+def _quantize_fp8_e4m3_per_row(
+    rows: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row dynamic FP8 E4M3 quantization along the last dimension."""
+    rows_f32 = rows.to(torch.float32)
+    amax = rows_f32.abs().amax(dim=-1, keepdim=True)
+    scale = (amax / _FP8_E4M3_MAX).clamp(min=_FP8_E4M3_MIN_SCALE)
+    q = (rows_f32 / scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    return q.view(torch.uint8), scale
+
+
 def _snapshot_hidden_states(
     num_rows: int,
     ctx: FieldCaptureContext,
+    *,
+    fp8_e4m3: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     final_hidden, _ = _unpack_hidden_states(ctx)
     if final_hidden is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(
-        HIDDEN_STATES, final_hidden, num_rows, ctx.row_slices
+    if not fp8_e4m3:
+        tensor, meta = snapshot_field_tensor(
+            HIDDEN_STATES, final_hidden, num_rows, ctx.row_slices
+        )
+        return {HIDDEN_STATES: tensor}, meta
+    rows = select_rows(final_hidden[:num_rows], ctx.row_slices)
+    dtype_name = str(rows.dtype).removeprefix("torch.")
+    q_u8, scale = _quantize_fp8_e4m3_per_row(rows)
+    return (
+        {HIDDEN_STATES: q_u8, HIDDEN_STATES_SCALE: scale},
+        {
+            f"{HIDDEN_STATES}_dtype": dtype_name,
+            f"{HIDDEN_STATES}_quant": FP8_E4M3_QUANT,
+        },
     )
-    return {HIDDEN_STATES: tensor}, meta
 
 
 def _snapshot_hidden_state_layers(
@@ -113,6 +142,7 @@ def _snapshot_hidden_state_layers(
     ctx: FieldCaptureContext,
     *,
     layer_ids: tuple[int, ...],
+    fp8_e4m3: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     final_hidden, states = _unpack_hidden_states(ctx)
     include_final = layer_ids[-1] == -1
@@ -135,18 +165,42 @@ def _snapshot_hidden_state_layers(
     rows = torch.stack(
         [select_rows(state, ctx.row_slices) for state in selected], dim=1
     )
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, rows.shape[0], copy=False)
-    meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
-    return {HIDDEN_STATES: tensor}, meta
+    if not fp8_e4m3:
+        tensor, meta = snapshot_field_tensor(
+            HIDDEN_STATES, rows, rows.shape[0], copy=False
+        )
+        meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
+        return {HIDDEN_STATES: tensor}, meta
+    dtype_name = str(rows.dtype).removeprefix("torch.")
+    q_u8, scale = _quantize_fp8_e4m3_per_row(rows)
+    return (
+        {HIDDEN_STATES: q_u8, HIDDEN_STATES_SCALE: scale},
+        {
+            f"{HIDDEN_STATES}_dtype": dtype_name,
+            f"{HIDDEN_STATES}_quant": FP8_E4M3_QUANT,
+            "hidden_state_layer_ids": json.dumps(layer_ids),
+        },
+    )
 
 
 def _bind_hidden_states(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> FieldSnapshot:
-    layers = getattr(vllm_config.aux_output_config, "hidden_state_layer_ids", None)
+    aux_cfg = vllm_config.aux_output_config
+    layers = getattr(aux_cfg, "hidden_state_layer_ids", None)
+    hs_dtype = getattr(aux_cfg, "hidden_states_dtype", "auto")
+    if hs_dtype not in ("auto", FP8_E4M3_QUANT):
+        raise ValueError(f"Unsupported hidden_states_dtype {hs_dtype!r}.")
+    fp8_e4m3 = hs_dtype == FP8_E4M3_QUANT
     if layers is None:
-        return _snapshot_hidden_states
-    return partial(_snapshot_hidden_state_layers, layer_ids=tuple(layers))
+        return (
+            partial(_snapshot_hidden_states, fp8_e4m3=True)
+            if fp8_e4m3
+            else _snapshot_hidden_states
+        )
+    return partial(
+        _snapshot_hidden_state_layers, layer_ids=tuple(layers), fp8_e4m3=fp8_e4m3
+    )
 
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration for execution auxiliary outputs."""
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -24,6 +24,11 @@ class AuxOutputConfig:
     """Store hidden states in shared objects under `object_key_prefix`.
     When `hidden_state_layer_ids` is `None`, stores the final post-norm LM-head
     input as 2D `[rows, hidden_size]`."""
+
+    hidden_states_dtype: Literal["auto", "fp8_e4m3"] = "auto"
+    """Storage dtype for exported `hidden_states`: `"auto"` keeps the model
+    dtype bit-exact, while `"fp8_e4m3"` applies per-row dynamic FP8 E4M3
+    quantization with per-row FP32 scales."""
 
     hidden_state_layer_ids: list[int] | None = Field(default=None, min_length=1)
     """Layer indices exported in `hidden_states` as `[rows, layers, hidden_size]`.
@@ -108,6 +113,7 @@ class AuxOutputConfig:
         """
         ignored_factors = {
             "enable_return_hidden_states",
+            "hidden_states_dtype",
             "return_topk_logprobs",
             "max_bytes",
             "object_key_prefix",

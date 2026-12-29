@@ -340,18 +340,132 @@ def _get_batch(
     return results
 
 
+_FP8_E4M3_QUANT = "fp8_e4m3"
+
+
+def _validate_quant_scale(
+    key: str,
+    name: str,
+    fields: dict[str, np.ndarray],
+    quant: str,
+) -> np.ndarray:
+    if quant != _FP8_E4M3_QUANT:
+        raise AuxObjectCorrupted(
+            f"auxiliary-output object {key!r} field {name!r} has unsupported "
+            f"quantization {quant!r}"
+        )
+    arr = fields[name]
+    if arr.dtype != np.uint8:
+        raise AuxObjectCorrupted(
+            f"auxiliary-output object {key!r} field {name!r} has dtype "
+            f"{arr.dtype}, expected uint8 for {quant!r}"
+        )
+    scale_name = f"{name}_scale"
+    if scale_name not in fields:
+        raise AuxObjectCorrupted(
+            f"auxiliary-output object {key!r} field {name!r} is missing "
+            f"quantization scale {scale_name!r}"
+        )
+    scale = fields[scale_name]
+    expected_shape = (*arr.shape[:-1], 1)
+    if scale.dtype != np.float32 or scale.shape != expected_shape:
+        raise AuxObjectCorrupted(
+            f"auxiliary-output object {key!r} scale {scale_name!r} has shape "
+            f"{scale.shape} and dtype {scale.dtype}, expected {expected_shape} "
+            "and float32"
+        )
+    return scale
+
+
+def _dequantize_fp8_e4m3(
+    q_u8: np.ndarray,
+    scale: np.ndarray,
+    metadata: dict[str, str],
+    field: str,
+    *,
+    dequantize: bool = True,
+    orig_out: torch.Tensor | np.ndarray | None = None,
+) -> Any:
+    import torch
+
+    q_tensor = torch.from_numpy(np.ascontiguousarray(q_u8)).view(torch.float8_e4m3fn)
+    scale_tensor = torch.from_numpy(np.ascontiguousarray(scale))
+    if not dequantize:
+        return q_tensor, scale_tensor
+    dtype_name = metadata.get(f"{field}_dtype", "bfloat16")
+    target = getattr(torch, dtype_name, None)
+    if not isinstance(target, torch.dtype):
+        raise AuxObjectCorrupted(
+            f"auxiliary-output field {field!r} has invalid metadata dtype "
+            f"{dtype_name!r}"
+        )
+    dequant = (q_tensor.to(torch.float32) * scale_tensor).to(target)
+    if orig_out is None:
+        return dequant
+    n_rows = dequant.shape[0]
+    dst_t = torch.from_numpy(orig_out) if isinstance(orig_out, np.ndarray) else orig_out
+    if (
+        dst_t.ndim != dequant.ndim
+        or dst_t.shape[0] < n_rows
+        or dst_t.shape[1:] != dequant.shape[1:]
+        or dst_t.dtype != target
+    ):
+        raise ValueError(
+            f"Pre-allocated `out` has shape {tuple(dst_t.shape)} and dtype "
+            f"{dst_t.dtype}, expected (>= {n_rows}, *{dequant.shape[1:]}) "
+            f"and {target}"
+        )
+    dst_slice = dst_t[:n_rows]
+    dst_slice.copy_(dequant)
+    return dst_slice
+
+
 def read_aux_rows(
     store: AuxObjectStore,
     keys: Sequence[str],
     field: str,
     timeout_s: float = 600.0,
-) -> np.ndarray:
+    *,
+    dequantize: bool = True,
+) -> Any:
     """Concatenate `field` of the objects `keys`; wait up to `timeout_s` in
     total for objects still being written, unless the engine dropped them."""
     if not keys:
         return np.empty(0)
     raw = _get_batch(store, keys, time.monotonic() + timeout_s, timeout_s)
-    return np.concatenate([_load(key, raw[key])[0][field] for key in keys])
+    loaded = [_load(key, raw[key]) for key in keys]
+    quant = loaded[0][1].get(f"{field}_quant")
+    if quant is None:
+        for key, (_, meta) in zip(keys, loaded, strict=True):
+            if meta.get(f"{field}_quant") is not None:
+                raise AuxObjectCorrupted(
+                    f"auxiliary-output object {key!r} field {field!r} has "
+                    "inconsistent quantization metadata"
+                )
+        return np.concatenate([fields[field] for fields, _ in loaded])
+    target_dtype = loaded[0][1].get(f"{field}_dtype")
+    q_parts: list[np.ndarray] = []
+    scale_parts: list[np.ndarray] = []
+    for key, (fields, meta) in zip(keys, loaded, strict=True):
+        if meta.get(f"{field}_quant") != quant:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} field {field!r} has "
+                f"quantization {meta.get(f'{field}_quant')!r}, expected {quant!r}"
+            )
+        if meta.get(f"{field}_dtype") != target_dtype:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} field {field!r} has "
+                f"dtype {meta.get(f'{field}_dtype')!r}, expected {target_dtype!r}"
+            )
+        scale_parts.append(_validate_quant_scale(key, field, fields, quant))
+        q_parts.append(fields[field])
+    return _dequantize_fp8_e4m3(
+        np.concatenate(q_parts),
+        np.concatenate(scale_parts),
+        loaded[0][1],
+        field,
+        dequantize=dequantize,
+    )
 
 
 def cp_token_ranges(
@@ -477,9 +591,26 @@ def _rows_to_tensor(
     field: str,
     *,
     orig_out: torch.Tensor | np.ndarray | None = None,
-) -> torch.Tensor:
+    scale: np.ndarray | None = None,
+    dequantize: bool = True,
+) -> Any:
     import torch
 
+    quant = metadata.get(f"{field}_quant")
+    if quant is not None:
+        if quant != _FP8_E4M3_QUANT or scale is None:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output field {field!r} has unsupported or "
+                f"incomplete quantization {quant!r}"
+            )
+        return _dequantize_fp8_e4m3(
+            rows,
+            scale,
+            metadata,
+            field,
+            dequantize=dequantize,
+            orig_out=orig_out,
+        )
     if len(rows) == 0 and isinstance(orig_out, torch.Tensor):
         return orig_out[:0]
     tensor = torch.from_numpy(np.ascontiguousarray(rows))
@@ -502,7 +633,8 @@ def read_aux_tensors(
     *,
     out: torch.Tensor | np.ndarray | None = None,
     token_ranges: Sequence[tuple[int, int]] | None = None,
-) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
+    dequantize: bool = True,
+) -> tuple[Any, np.ndarray, np.ndarray]:
     """Read `field` spans as a CPU `torch.Tensor` with its original dtype
     restored from `f"{field}_dtype"` metadata (e.g. `bfloat16` stored as
     `int16` bit patterns), plus bound `token_ids` and `positions`."""
@@ -513,6 +645,7 @@ def read_aux_tensors(
         timeout_s=timeout_s,
         out=[out] if out is not None else None,
         token_ranges_list=[token_ranges] if token_ranges is not None else None,
+        dequantize=dequantize,
     )[0]
 
 
@@ -688,6 +821,7 @@ def _read_aux_fields_batch(
     out_bf16: Sequence[Mapping[str, bool | None] | None] | None = None,
     flat_out: bool = False,
     token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+    scales_out: list[dict[str, np.ndarray]] | None = None,
 ) -> list[tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, str]]]:
     """Batch-read one or more `field_names` per sequence in a single object-store
     fetch and decode pass."""
@@ -731,12 +865,21 @@ def _read_aux_fields_batch(
         for out_i in (out if out is not None else (None,) * len(spans_list))
     ]
     if not all_keys:
+        if scales_out is not None:
+            scales_out.extend({} for _ in seq_rows)
         return [_empty_fields_result(field_names, r_map) for r_map in seq_rows]
 
-    # Each sequence publishes an immutable (r_map, t_buf, p_buf, field_dtypes)
-    # tuple under alloc_lock once validated/allocated, avoiding unlocked races.
+    # Each sequence publishes an immutable (r_map, s_map, t_buf, p_buf, dtypes,
+    # quants) tuple under alloc_lock once validated/allocated.
     seq_ready: list[
-        tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict[str, str | None]]
+        tuple[
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+            np.ndarray,
+            np.ndarray,
+            dict[str, str | None],
+            dict[str, str | None],
+        ]
         | None
     ] = [None] * len(spans_list)
     seq_meta: list[dict[str, str]] = [{} for _ in spans_list]
@@ -749,7 +892,7 @@ def _read_aux_fields_batch(
         fields: dict[str, np.ndarray],
         metadata: dict[str, str],
         tid_dtype: np.dtype[Any],
-    ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray, np.ndarray]:
         ready = seq_ready[seq_idx]
         if ready is None:
             with alloc_lock:
@@ -757,14 +900,31 @@ def _read_aux_fields_batch(
                 if ready is None:
                     n_rows = seq_total_rows[seq_idx]
                     r_map = seq_rows[seq_idx]
+                    s_map: dict[str, np.ndarray] = {}
                     bf16_map = out_bf16[seq_idx] if out_bf16 is not None else None
                     field_dtypes: dict[str, str | None] = {}
+                    field_quants: dict[str, str | None] = {}
                     for name in field_names:
                         val_arr = fields[name]
                         row_dtype = val_arr.dtype
                         row_tail = val_arr.shape[1:]
                         meta_dtype = metadata.get(f"{name}_dtype")
+                        meta_quant = metadata.get(f"{name}_quant")
                         field_dtypes[name] = meta_dtype
+                        field_quants[name] = meta_quant
+                        if meta_quant is not None:
+                            scale_arr = _validate_quant_scale(
+                                key, name, fields, meta_quant
+                            )
+                            s_map[name] = np.empty(
+                                (n_rows, *scale_arr.shape[1:]), dtype=scale_arr.dtype
+                            )
+                            # Quantized payloads decode uint8 then dequantize into out.
+                            if scales_out is not None:
+                                r_map[name] = np.empty(
+                                    (n_rows, *row_tail), dtype=row_dtype
+                                )
+                                continue
                         r_buf = r_map.get(name)
                         if r_buf is None:
                             r_map[name] = np.empty((n_rows, *row_tail), dtype=row_dtype)
@@ -801,10 +961,17 @@ def _read_aux_fields_batch(
                                 )
                     t_buf = np.empty(n_rows, dtype=tid_dtype)
                     p_buf = np.empty(n_rows, dtype=np.int64)
-                    ready = seq_ready[seq_idx] = (r_map, t_buf, p_buf, field_dtypes)
-                    return r_map, t_buf, p_buf
+                    ready = seq_ready[seq_idx] = (
+                        r_map,
+                        s_map,
+                        t_buf,
+                        p_buf,
+                        field_dtypes,
+                        field_quants,
+                    )
+                    return r_map, s_map, t_buf, p_buf
 
-        r_map, t_buf, p_buf, field_dtypes = ready
+        r_map, s_map, t_buf, p_buf, field_dtypes, field_quants = ready
         if tid_dtype != t_buf.dtype:
             raise AuxObjectCorrupted(
                 f"auxiliary-output object {key!r} has token_ids dtype "
@@ -813,20 +980,26 @@ def _read_aux_fields_batch(
         for name in field_names:
             val_arr = fields[name]
             r_buf = r_map[name]
+            meta_quant = metadata.get(f"{name}_quant")
             if (
                 val_arr.ndim != r_buf.ndim
                 or val_arr.shape[1:] != r_buf.shape[1:]
                 or val_arr.dtype != r_buf.dtype
                 or metadata.get(f"{name}_dtype") != field_dtypes[name]
+                or meta_quant != field_quants[name]
             ):
                 raise AuxObjectCorrupted(
                     f"auxiliary-output object {key!r} field {name!r} has "
                     f"shape {val_arr.shape}, dtype {val_arr.dtype}, "
-                    f"metadata dtype {metadata.get(f'{name}_dtype')!r}; "
-                    f"expected trailing shape {r_buf.shape[1:]}, "
-                    f"dtype {r_buf.dtype}, metadata dtype {field_dtypes[name]!r}"
+                    f"metadata dtype {metadata.get(f'{name}_dtype')!r}, "
+                    f"quant {meta_quant!r}; expected trailing shape "
+                    f"{r_buf.shape[1:]}, dtype {r_buf.dtype}, "
+                    f"metadata dtype {field_dtypes[name]!r}, "
+                    f"quant {field_quants[name]!r}"
                 )
-        return r_map, t_buf, p_buf
+            if meta_quant is not None:
+                _validate_quant_scale(key, name, fields, meta_quant)
+        return r_map, s_map, t_buf, p_buf
 
     deadline = time.monotonic() + timeout_s
     use_mr_pipe = (
@@ -852,7 +1025,7 @@ def _read_aux_fields_batch(
                         f"positions [{start}, {end}) are not in "
                         f"auxiliary-output object {k!r}, which holds [{first}, {last})"
                     )
-                r_map, t_buf, p_buf = _ensure_seq_buffers(
+                r_map, s_map, t_buf, p_buf = _ensure_seq_buffers(
                     seq_idx, k, fields, metadata, tid_arr.dtype
                 )
                 n = end - start
@@ -862,6 +1035,12 @@ def _read_aux_fields_batch(
                         fields[name][start - first : end - first],
                         casting="no",
                     )
+                    if name in s_map:
+                        np.copyto(
+                            s_map[name][dst_off : dst_off + n],
+                            fields[f"{name}_scale"][start - first : end - first],
+                            casting="no",
+                        )
                 np.copyto(
                     t_buf[dst_off : dst_off + n],
                     tid_arr[start - first : end - first],
@@ -891,8 +1070,10 @@ def _read_aux_fields_batch(
     ):
         if ready is None:
             results.append(_empty_fields_result(field_names, r_orig))
+            if scales_out is not None:
+                scales_out.append({})
         else:
-            r_map, t_buf, p_buf, _ = ready
+            r_map, s_map, t_buf, p_buf, _, _ = ready
             results.append(
                 (
                     {name: r_map[name][:n_rows] for name in field_names},
@@ -901,6 +1082,8 @@ def _read_aux_fields_batch(
                     meta,
                 )
             )
+            if scales_out is not None:
+                scales_out.append({name: s[:n_rows] for name, s in s_map.items()})
     return results
 
 
@@ -937,7 +1120,8 @@ def read_aux_tensors_batch(
     *,
     out: Sequence[torch.Tensor | np.ndarray] | torch.Tensor | np.ndarray | None = None,
     token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
-) -> list[tuple[torch.Tensor, np.ndarray, np.ndarray]]:
+    dequantize: bool = True,
+) -> list[tuple[Any, np.ndarray, np.ndarray]]:
     """Batch-read `field` as CPU `torch.Tensor`s using double-buffered RDMA
     `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
     CPU `torch.Tensor` (including `bfloat16`) or NumPy `out` buffers."""
@@ -950,6 +1134,7 @@ def read_aux_tensors_batch(
             arr, is_bf16 = _tensor_out_to_numpy(b)
             out_maps.append({field: arr})
             bf16_maps.append({field: is_bf16})
+    scales_out: list[dict[str, np.ndarray]] = []
     raw = _read_aux_fields_batch(
         store,
         spans_list,
@@ -959,6 +1144,7 @@ def read_aux_tensors_batch(
         out_bf16=bf16_maps,
         flat_out=True,
         token_ranges_list=token_ranges_list,
+        scales_out=scales_out,
     )
     return [
         (
@@ -967,6 +1153,8 @@ def read_aux_tensors_batch(
                 meta,
                 field,
                 orig_out=out[i] if out is not None else None,
+                scale=scales_out[i].get(field),
+                dequantize=dequantize,
             ),
             tids,
             pos,
@@ -983,7 +1171,8 @@ def read_aux_fields(
     *,
     out: Mapping[str, torch.Tensor | np.ndarray] | None = None,
     token_ranges: Sequence[tuple[int, int]] | None = None,
-) -> tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray]:
+    dequantize: bool = True,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """Read multiple `fields` as CPU `torch.Tensor`s in a single object-store
     fetch and decode pass (e.g. `(TOPK_TOKEN_IDS, TOPK_LOGPROBS)`), restoring
     dtypes from `f"{field}_dtype"` metadata. Duplicate field names are
@@ -995,6 +1184,7 @@ def read_aux_fields(
         timeout_s=timeout_s,
         out=[out] if out is not None else None,
         token_ranges_list=[token_ranges] if token_ranges is not None else None,
+        dequantize=dequantize,
     )[0]
 
 
@@ -1006,7 +1196,8 @@ def read_aux_fields_batch(
     *,
     out: Sequence[Mapping[str, torch.Tensor | np.ndarray] | None] | None = None,
     token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
-) -> list[tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray]]:
+    dequantize: bool = True,
+) -> list[tuple[dict[str, Any], np.ndarray, np.ndarray]]:
     """Batch-read multiple `fields` as CPU `torch.Tensor`s in a single RDMA
     fetch and decode pass, with optional CP `token_ranges_list` pruning and
     per-field pre-allocated CPU `out` buffers (all or a subset of `fields`)."""
@@ -1054,6 +1245,7 @@ def read_aux_fields_batch(
                 arr_map[k], bf16_map[k] = _tensor_out_to_numpy(v)
             np_out.append(arr_map)
             bf16_out.append(bf16_map)
+    scales_out: list[dict[str, np.ndarray]] = []
     raw = _read_aux_fields_batch(
         store,
         spans_list,
@@ -1062,8 +1254,9 @@ def read_aux_fields_batch(
         out=np_out,
         out_bf16=bf16_out,
         token_ranges_list=token_ranges_list,
+        scales_out=scales_out,
     )
-    results: list[tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray]] = []
+    results: list[tuple[dict[str, Any], np.ndarray, np.ndarray]] = []
     for i, (rows, tids, pos, meta) in enumerate(raw):
         out_i = out[i] if out is not None else None
         results.append(
@@ -1074,6 +1267,8 @@ def read_aux_fields_batch(
                         meta,
                         name,
                         orig_out=out_i.get(name) if out_i is not None else None,
+                        scale=scales_out[i].get(name),
+                        dequantize=dequantize,
                     )
                     for name in field_names
                 },
