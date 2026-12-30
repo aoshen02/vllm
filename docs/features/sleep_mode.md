@@ -156,13 +156,15 @@ llm.release_kv_cache_memory()
 llm.wake_up(tags=["kv_cache"])  # Reallocate KV cache and resume scheduling.
 ```
 
-#### Read KV over CUDA IPC between instances on one host
+#### Read KV over CUDA IPC
 
-With sleep mode, `NixlConnector` does not use CUDA IPC, because a decode instance keeps the KV cache memory that it read mapped. If the prefill and decode instances share a host and always sleep together, allow it on both:
+With sleep mode, `NixlConnector` does not use CUDA IPC, because a decode instance keeps the KV cache memory that it read mapped. Where RDMA works, this costs little. Without RDMA, KV transfers fall back to TCP; if the prefill and decode instances always sleep together, allow CUDA IPC on all of them instead:
 
 ```bash
 --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"ucx_backend_params": {"engine_config": "RCACHE_ENABLE=n"}}}'
 ```
+
+This needs an IMEX channel in every process, and connects GPUs on one host or across the hosts of an NVLink domain, such as GB200 NVL72.
 
 Put every instance to sleep before you use the memory or wake one up. If only the prefill instance sleeps, its KV cache memory is not freed, and its wake-up can run out of memory. Keep `RCACHE_ENABLE=n`: with the UCX registration cache, sleep may not free the memory. `UCX_TLS` takes precedence over the default too, so a value that includes `cuda_ipc` has the same effect.
 
