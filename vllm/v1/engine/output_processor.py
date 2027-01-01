@@ -575,19 +575,12 @@ class RequestState:
             routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
 
         aux_outputs = None
-        if (delta or finished) and self.aux_outputs_chunks:
-            if len(self.aux_outputs_chunks) == 1:
-                aux_outputs = self.aux_outputs_chunks[0]
-            else:
-                keys = dict.fromkeys(
-                    k for chunk in self.aux_outputs_chunks for k in chunk
-                )
-                aux_outputs = {
-                    k: np.concatenate(
-                        [c[k] for c in self.aux_outputs_chunks if k in c], axis=0
-                    )
-                    for k in keys
-                }
+        if self.aux_outputs_chunks:
+            from vllm.distributed.aux_output_connector.connector import (
+                merge_aux_outputs,
+            )
+
+            aux_outputs = merge_aux_outputs(self.aux_outputs_chunks)
             if delta:
                 self.aux_outputs_chunks.clear()
 
@@ -996,6 +989,15 @@ class OutputProcessor:
             )
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:-num_dropped]
+        if output.aux_outputs is not None and req_state.aux_outputs_chunks:
+            last = req_state.aux_outputs_chunks[-1]
+            trimmed = {
+                k: v[:-num_dropped] for k, v in last.items() if len(v) > num_dropped
+            }
+            if trimmed:
+                req_state.aux_outputs_chunks[-1] = trimmed
+            else:
+                req_state.aux_outputs_chunks.pop()
 
     def _finish_request(self, req_state: RequestState) -> None:
         req_id = req_state.request_id

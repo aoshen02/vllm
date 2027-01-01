@@ -286,6 +286,8 @@ def _bind_plugin_outputs(
             "SupportsAuxOutputs."
         )
 
+    stream_inline = vllm_config.aux_output_config.stream_inline
+
     def _snapshot(
         num_rows: int, ctx: FieldCaptureContext
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
@@ -298,9 +300,12 @@ def _bind_plugin_outputs(
                     f"Plugin aux output {name!r} has shape {tuple(tensor.shape)}, "
                     f"expected leading dim >= {num_rows}."
                 )
-            snap, meta = snapshot_field_tensor(
-                name, tensor.detach(), num_rows, ctx.row_slices
-            )
+            src = tensor.detach()
+            if stream_inline and src.dtype == torch.bfloat16:
+                snap = select_rows(src[:num_rows], ctx.row_slices).float().contiguous()
+                meta = {f"{name}_dtype": "float32"}
+            else:
+                snap, meta = snapshot_field_tensor(name, src, num_rows, ctx.row_slices)
             tensors[name] = snap
             metadata.update(meta)
         return tensors, metadata

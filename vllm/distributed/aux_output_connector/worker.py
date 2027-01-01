@@ -361,9 +361,6 @@ class AuxOutputWorkerConnector(ABC):
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
     _pcp_manager: PCPManager | None = None
-    _capture_mode: str = "all"
-    _decode_only_prompt_lens: dict[str, int] | None = None
-    _prompt_len_generation: int = -1
 
     def __init__(
         self,
@@ -414,9 +411,6 @@ class AuxOutputWorkerConnector(ABC):
         # Ring buffer of pinned host slabs for asynchronous device-to-host copies.
         self._d2h_slot_cursor = 0
         self._pinned_slabs = {}
-        self._capture_mode = getattr(aux_cfg, "capture_mode", "all")
-        self._decode_only_prompt_lens = {}
-        self._prompt_len_generation = -1
 
     @property
     def uses_aux_hidden_states(self) -> bool:
@@ -488,25 +482,7 @@ class AuxOutputWorkerConnector(ABC):
     def _close_output_storage(self) -> Callable[[], None] | None: ...
 
     def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
-        return self._decode_only_slices(input_batch)
-
-    def _decode_only_slices(self, input_batch: InputBatch) -> list[slice] | None:
-        if self._capture_mode != "decode_only":
-            return None
-        prompt_lens = self._decode_only_prompt_lens or {}
-        selected: list[slice] = []
-        for i, request_id in enumerate(input_batch.req_ids):
-            lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
-            prompt_len = prompt_lens.get(request_id, 0)
-            upper = int(input_batch.num_computed_tokens_np[i])
-            lo = lo + max(0, prompt_len - upper)
-            if lo < hi:
-                if selected and selected[-1].stop == lo:
-                    selected[-1] = slice(selected[-1].start, hi)
-                else:
-                    selected.append(slice(lo, hi))
-        num_rows = int(input_batch.query_start_loc_np[len(input_batch.req_ids)])
-        return None if selected == [slice(0, num_rows)] else selected
+        return None
 
     def prepare_output(
         self,
@@ -582,16 +558,6 @@ class AuxOutputWorkerConnector(ABC):
         deferred to that step's process_output.
         """
         self._step_metadata = metadata
-        if metadata is not None:
-            if self._decode_only_prompt_lens is None:
-                self._decode_only_prompt_lens = {}
-            if metadata.generation > self._prompt_len_generation:
-                self._decode_only_prompt_lens.clear()
-                self._prompt_len_generation = metadata.generation
-            for request_id in metadata.finished_requests:
-                self._decode_only_prompt_lens.pop(request_id, None)
-            if metadata.prompt_lens:
-                self._decode_only_prompt_lens.update(metadata.prompt_lens)
         if not self._owns_output() or metadata is None:
             return
         assert not metadata.requests.keys() & metadata.finished_requests, (
@@ -648,25 +614,17 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
         self._store: BackgroundBlockObjectStore | None = None
         self._buffer: RoutedExpertsBuffer | None = None
-        self._inline_stream_active: bool = False
         self._requests: dict[str, _WorkerRequestState] = {}
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Create the output data plane once the KV cache layout is resolved."""
-        is_output_rank = self._is_output_rank()
+        # Every TP and PCP rank participates in capture collectives, but only
+        # the executor output rank owns the auxiliary output data plane.
+        if not self._is_output_rank():
+            return
+
         vllm_config = self._vllm_config
-        aux_cfg = vllm_config.aux_output_config
-        if aux_cfg.aux_fields and get_pp_group().is_last_rank:
-            capturer = AuxFieldCapturer(
-                self._model, vllm_config, is_output_rank=is_output_rank
-            )
-            if capturer.has_fields:
-                self._field_capturer = capturer
-        if not is_output_rank:
-            return
-        self._inline_stream_active = bool(aux_cfg.stream_inline)
-        if self._capturer is None:
-            return
+        assert self._capturer is not None
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
         num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
@@ -686,7 +644,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         )
 
     def _owns_output(self) -> bool:
-        return self._buffer is not None or self._inline_stream_active
+        return self._buffer is not None
 
     def _track_output(self, pending: PendingAuxOutput) -> None:
         for request_id in pending.request_ids:
@@ -700,22 +658,17 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         """
         with self._lock:
             if (
-                not self._owns_output()
+                self._buffer is None
+                or self._store is None
                 or pending not in self._pending_outputs
             ):
                 return {}
             teardown = []
             release_keys: list[str] = []
             try:
-                outputs = (
-                    self._commit_output(pending)
-                    if self._buffer is not None and self._store is not None
-                    else self._commit_inline_fields(pending)
-                )
+                outputs = self._commit_output(pending)
             finally:
                 self._pending_outputs.remove(pending)
-                pending.routed_experts_gpu = None
-                pending.field_tensors_gpu.clear()
                 for request_id in pending.request_ids:
                     state = self._requests[request_id]
                     state.pending_outputs -= 1
@@ -723,54 +676,9 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         teardown.append(request_id)
                         release_keys.extend(reversed(state.aux_output_keys))
             if teardown:
-                if self._store is not None and self._buffer is not None:
-                    self._publish_blocks([], release_keys=release_keys)
+                self._publish_blocks([], release_keys=release_keys)
                 self._teardown(teardown)
             return outputs
-
-    def _extract_inline_fields(
-        self, pending: PendingAuxOutput
-    ) -> dict[str, dict[str, np.ndarray]]:
-        if not pending.field_arrays or pending.copy_slices == []:
-            return {}
-        captured = None
-        if spans := pending.copy_slices:
-            captured = np.concatenate([np.arange(s.start, s.stop) for s in spans])
-        per_req: dict[str, dict[str, np.ndarray]] = {}
-        for request_id, _, _, _, kept in pending.kept_slices():
-            selected = kept
-            if captured is not None:
-                lo = int(np.searchsorted(captured, kept.start))
-                hi = int(np.searchsorted(captured, kept.stop))
-                selected = slice(lo, hi)
-            if selected.stop > selected.start:
-                req_dict: dict[str, np.ndarray] = {}
-                for name, arr in pending.field_arrays.items():
-                    sliced = arr[selected].copy()
-                    if pending.extra_metadata.get(f"{name}_dtype") == "bfloat16":
-                        # NumPy lacks native bfloat16; emit numeric float32 values.
-                        sliced = (
-                            torch.from_numpy(sliced)
-                            .view(torch.bfloat16)
-                            .float()
-                            .numpy()
-                        )
-                    req_dict[name] = sliced
-                per_req[request_id] = req_dict
-        return per_req
-
-    def _commit_inline_fields(
-        self, pending: PendingAuxOutput
-    ) -> dict[str, AuxRequestOutput]:
-        per_req = self._extract_inline_fields(pending)
-        if not per_req:
-            return {}
-        empty = np.empty(0)
-        return {
-            request_id: AuxRequestOutput(token_start, empty, aux_outputs=aux)
-            for request_id, token_start, _, _, _ in pending.kept_slices()
-            if (aux := per_req.get(request_id)) is not None
-        }
 
     def _commit_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         buffer = self._buffer
@@ -825,16 +733,6 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             rows = self._read_rows(request_id, emit_start, token_end)
             outputs[request_id] = AuxRequestOutput(emit_start, rows)
             self._requests[request_id].emit_cursor = token_end
-        if pending.field_arrays:
-            for request_id, aux in self._extract_inline_fields(pending).items():
-                if request_id in outputs:
-                    outputs[request_id].aux_outputs = aux
-                else:
-                    outputs[request_id] = AuxRequestOutput(
-                        self._requests[request_id].emit_cursor,
-                        np.empty(0),
-                        aux_outputs=aux,
-                    )
         return outputs
 
     def _read_rows(self, request_id: str, position: int, token_end: int) -> np.ndarray:
@@ -906,14 +804,15 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     def _teardown(self, request_ids: Iterable[str]) -> None:
         """Drop finished requests' temporary state after publishing key releases."""
         buffer = self._buffer
+        assert buffer is not None
         for request_id in request_ids:
             state = self._requests.pop(request_id)
-            if buffer is not None:
-                for _, rows in state.pending_blocks:
-                    buffer.release_block(rows)
-                buffer.discard(request_id)
+            for _, rows in state.pending_blocks:
+                buffer.release_block(rows)
+            buffer.discard(request_id)
 
     def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
+        assert self._buffer is not None
         namespace = str(self._generation)
         hashes = metadata.retained_block_hashes or ()
         retained_keys = routed_experts_keys(hashes, namespace)
@@ -930,15 +829,14 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 for state in self._requests.values()
                 for key in reversed(state.aux_output_keys)
             )
-            if self._buffer is not None:
-                self._buffer.reset()
+            self._buffer.reset()
             self._requests.clear()
             self._generation = metadata.generation
         for request_id, emit_start in metadata.requests.items():
             state = self._requests.setdefault(
                 request_id, _WorkerRequestState(emit_cursor=emit_start)
             )
-            if state.pending_outputs == 0 and self._buffer is not None:
+            if state.pending_outputs == 0:
                 # In-flight steps leave the worker cursor behind the
                 # scheduler's optimistic view; only check settled requests.
                 assert emit_start <= state.emit_cursor, (
@@ -947,25 +845,21 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         block_batches: list[
             tuple[_WorkerRequestState, list[tuple[int, np.ndarray]]]
         ] = []
-        if self._buffer is not None:
-            for request_id, block_hashes in metadata.block_hashes.items():
-                state = self._requests[request_id]
-                keys = routed_experts_keys(block_hashes, str(self._generation))
-                state.aux_output_keys.extend(keys)
-                retained_keys.extend(keys)
-                block_batches.append((state, []))
+        for request_id, block_hashes in metadata.block_hashes.items():
+            state = self._requests[request_id]
+            keys = routed_experts_keys(block_hashes, str(self._generation))
+            state.aux_output_keys.extend(keys)
+            retained_keys.extend(keys)
+            block_batches.append((state, []))
         finished_now: list[str] = []
         for request_id in metadata.finished_requests:
-            state = self._requests.get(request_id)
-            if state is None:
-                continue
+            state = self._requests[request_id]
             state.finished = True
             if state.pending_outputs:
                 continue
             finished_now.append(request_id)
             release_keys.extend(reversed(state.aux_output_keys))
-        if self._buffer is not None and self._store is not None:
-            self._publish_blocks(block_batches, retained_keys, release_keys)
+        self._publish_blocks(block_batches, retained_keys, release_keys)
         self._teardown(finished_now)
 
     def _close_output_storage(self) -> None:
@@ -1061,25 +955,17 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
         if not self._capture_windows:
-            return self._decode_only_slices(input_batch)
-        prompt_lens = (
-            self._decode_only_prompt_lens or {}
-            if self._capture_mode == "decode_only"
-            else {}
-        )
+            return None
         selected: list[slice] = []
         for i, request_id in enumerate(input_batch.req_ids):
             lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
-            upper = int(input_batch.num_computed_tokens_np[i])
             if (window := self._capture_windows.get(request_id)) is not None:
                 if window[1] <= window[0]:
                     continue
+                upper = int(input_batch.num_computed_tokens_np[i])
                 # Unresolved draft rejections can lower the position by the slack.
                 lower = max(0, upper - self._position_slack)
                 lo, hi = lo + max(0, window[0] - upper), min(hi, lo + window[1] - lower)
-            if prompt_len := prompt_lens.get(request_id, 0):
-                base_lo = int(input_batch.query_start_loc_np[i])
-                lo = max(lo, base_lo + max(0, prompt_len - upper))
             if lo < hi:
                 if selected and selected[-1].stop == lo:
                     selected[-1] = slice(selected[-1].start, hi)
@@ -1249,15 +1135,112 @@ def configure_hidden_state_layers(
         model.set_aux_hidden_state_layers(layers)
 
 
+class StreamAuxOutputWorkerConnector(AuxOutputWorkerConnector):
+    """Stateless per-step inline streamer for plugin auxiliary outputs."""
+
+    _EMPTY_ROWS = np.empty(0)
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
+    ) -> None:
+        super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
+        self._capture_mode = vllm_config.aux_output_config.capture_mode
+        self._active = False
+
+    def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
+        if not get_pp_group().is_last_rank:
+            return
+        is_output_rank = self._is_output_rank()
+        capturer = AuxFieldCapturer(
+            self._model, self._vllm_config, is_output_rank=is_output_rank
+        )
+        if capturer.has_fields:
+            self._field_capturer = capturer
+        self._active = is_output_rank
+
+    def _owns_output(self) -> bool:
+        return self._active
+
+    def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
+        if self._capture_mode != "decode_only":
+            return None
+        selected: list[slice] = []
+        for i in range(len(input_batch.req_ids)):
+            lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
+            skip = int(input_batch.prefill_len_np[i]) - int(
+                input_batch.num_computed_tokens_np[i]
+            )
+            lo += max(0, skip)
+            if lo < hi:
+                if selected and selected[-1].stop == lo:
+                    selected[-1] = slice(selected[-1].start, hi)
+                else:
+                    selected.append(slice(lo, hi))
+        num_rows = int(input_batch.query_start_loc_np[len(input_batch.req_ids)])
+        return None if selected == [slice(0, num_rows)] else selected
+
+    def _track_output(self, pending: PendingAuxOutput) -> None:
+        """Stateless streamer tracks no per-request buffers."""
+
+    def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+        with self._lock:
+            if not self._active or pending not in self._pending_outputs:
+                return {}
+            try:
+                if not pending.field_arrays or pending.copy_slices == []:
+                    return {}
+                captured = (
+                    np.concatenate(
+                        [np.arange(s.start, s.stop) for s in pending.copy_slices]
+                    )
+                    if pending.copy_slices
+                    else None
+                )
+                outputs: dict[str, AuxRequestOutput] = {}
+                for request_id, token_start, _, _, kept in pending.kept_slices():
+                    selected = kept
+                    if captured is not None:
+                        lo = int(np.searchsorted(captured, kept.start))
+                        hi = int(np.searchsorted(captured, kept.stop))
+                        selected = slice(lo, hi)
+                    if selected.stop > selected.start:
+                        outputs[request_id] = AuxRequestOutput(
+                            token_start,
+                            self._EMPTY_ROWS,
+                            aux_outputs={
+                                k: v[selected].copy()
+                                for k, v in pending.field_arrays.items()
+                            },
+                        )
+                return outputs
+            finally:
+                self._pending_outputs.remove(pending)
+                pending.field_tensors_gpu.clear()
+
+    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
+        self._generation = metadata.generation
+
+    def _close_output_storage(self) -> None:
+        self._active = False
+
+
 def get_aux_output_connector(
     model: torch.nn.Module,
     vllm_config: VllmConfig,
     pcp_manager: PCPManager | None = None,
 ) -> AuxOutputWorkerConnector:
     """The worker connector of the instance's delivery: objects when
-    `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
-    if vllm_config.aux_output_config.object_key_prefix is not None:
+    `AuxOutputConfig.object_key_prefix` is set, streamed plugin outputs when
+    `AuxOutputConfig.stream_inline` is set, else inline R3 rows."""
+    aux_cfg = vllm_config.aux_output_config
+    if aux_cfg.object_key_prefix is not None:
         cls: type[AuxOutputWorkerConnector] = ObjectAuxOutputWorkerConnector
+    elif aux_cfg.stream_inline:
+        cls = StreamAuxOutputWorkerConnector
     else:
         cls = InlineAuxOutputWorkerConnector
     return cls(model=model, vllm_config=vllm_config, pcp_manager=pcp_manager)

@@ -2954,11 +2954,12 @@ class Scheduler(SchedulerInterface):
                     routed_experts = self.aux_output_connector.take_output(
                         request, model_runner_output.aux_output_connector_output
                     )
-                aux_outputs = self.aux_output_connector.take_aux_outputs(
-                    request,
-                    model_runner_output.aux_output_connector_output,
-                    emit=should_emit_output,
-                )
+                if not output_is_stale or should_emit_output:
+                    aux_outputs = self.aux_output_connector.take_aux_outputs(
+                        request,
+                        model_runner_output.aux_output_connector_output,
+                        emit=should_emit_output,
+                    )
             if should_emit_output:
                 prefill_stats = request.take_prefill_stats()
                 if prefill_stats is not None:

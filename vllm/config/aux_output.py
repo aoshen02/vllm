@@ -81,13 +81,17 @@ class AuxOutputConfig:
                     "indices with optional trailing -1 for the final hidden state."
                 )
         if self.stream_inline and not self.enable_plugin_aux_outputs:
+            raise ValueError("stream_inline requires enable_plugin_aux_outputs=True.")
+        if self.stream_inline and self.enable_return_routed_experts:
             raise ValueError(
-                "stream_inline requires enable_plugin_aux_outputs=True."
-            )
-        if self.capture_mode == "decode_only" and self.enable_return_routed_experts:
-            raise ValueError(
-                "capture_mode='decode_only' is incompatible with "
+                "stream_inline=True is incompatible with "
                 "enable_return_routed_experts=True."
+            )
+        if self.capture_mode == "decode_only" and not self.stream_inline:
+            raise ValueError(
+                "capture_mode='decode_only' requires stream_inline=True "
+                "(use per-request aux_output_start/aux_output_end with "
+                "object_key_prefix)."
             )
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
