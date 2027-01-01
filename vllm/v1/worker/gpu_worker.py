@@ -2038,6 +2038,60 @@ class Worker(WorkerBase):
                 self._end_weight_update(refresh=False)
                 raise
 
+    @torch.no_grad()
+    def update_kv_cache_scales(self, kv_scales: dict[str, float]) -> int:
+        """Update per-tensor FP8 KV-cache scale parameters in place.
+
+        Preserves static device tensor storage (CUDA-graph safe) and refreshes
+        derived host/device scale copies via ``BaseKVCacheMethod``.
+        """
+        from vllm.model_executor.model_loader.reload.direct import mark_loaded
+
+        if not kv_scales:
+            return 0
+        valid_attrs = ("k_scale", "v_scale", "q_scale", "prob_scale")
+        model = (
+            self.weight_transfer_engine.model
+            if self._weight_update_active and self.weight_transfer_engine is not None
+            else self.model_runner.get_model()
+        )
+        modules = dict(model.named_modules())
+        touched: dict[int, torch.nn.Module] = {}
+        updated = 0
+        for full_name, raw_val in kv_scales.items():
+            mod_name, _, attr = full_name.rpartition(".")
+            if attr not in valid_attrs:
+                raise ValueError(
+                    f"Unsupported KV-cache scale parameter {full_name!r}; "
+                    f"expected suffix in {valid_attrs}"
+                )
+            val = float(raw_val)
+            if not (val > 0.0):
+                raise ValueError(
+                    f"KV-cache scale {full_name!r} must be positive, got {raw_val!r}"
+                )
+            module = modules.get(mod_name)
+            if module is None:
+                continue
+            param = getattr(module, attr, None)
+            if not isinstance(param, torch.Tensor):
+                raise ValueError(
+                    f"Module {mod_name!r} has no tensor attribute {attr!r}"
+                )
+            param.data.fill_(val)
+            if self._weight_update_active:
+                mark_loaded(model, full_name)
+            else:
+                touched[id(module)] = module
+            updated += 1
+        if touched:
+            with set_current_vllm_config(self.vllm_config):
+                for module in touched.values():
+                    qm = getattr(module, "quant_method", None)
+                    if qm is not None:
+                        qm.process_weights_after_loading(module)
+        return updated
+
     def _local_update_info(self, update_info: dict | list[dict]) -> dict:
         """This worker's entry of a list indexed by global worker rank."""
         if not isinstance(update_info, list):
