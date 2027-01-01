@@ -2074,15 +2074,24 @@ class Worker(WorkerBase):
             if module is None:
                 continue
             param = getattr(module, attr, None)
-            if not isinstance(param, torch.Tensor):
-                raise ValueError(
-                    f"Module {mod_name!r} has no tensor attribute {attr!r}"
-                )
-            param.data.fill_(val)
-            if self._weight_update_active:
-                mark_loaded(model, full_name)
+            if isinstance(param, torch.Tensor):
+                param.data.fill_(val)
+                if self._weight_update_active:
+                    mark_loaded(model, full_name)
+                else:
+                    touched[id(module)] = module
+            elif isinstance((buf := getattr(module, f"_{attr}", None)), torch.Tensor):
+                # Runtime-only kv_cache_dtype="fp8" exposes _k_scale/_v_scale buffers directly.
+                buf.data.fill_(val)
+                if hasattr(module, f"_{attr}_float"):
+                    setattr(module, f"_{attr}_float", val)
+                cpu_buf = getattr(module, f"_{attr}_cpu", None)
+                if isinstance(cpu_buf, torch.Tensor):
+                    cpu_buf.fill_(val)
             else:
-                touched[id(module)] = module
+                raise ValueError(
+                    f"Module {mod_name!r} has no tensor attribute {attr!r} or _{attr!r}"
+                )
             updated += 1
         if touched:
             with set_current_vllm_config(self.vllm_config):
