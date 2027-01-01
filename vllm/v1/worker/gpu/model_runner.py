@@ -2505,6 +2505,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
+            if self.encoder_cache is not None:
+                self.aux_output_connector.copy_aux_mm_embeds(
+                    self.encoder_cache.encoder_outputs
+                )
             aux_hidden = (
                 (hidden_states, aux_hidden_states)
                 if aux_hidden_states is not None

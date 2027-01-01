@@ -1462,6 +1462,14 @@ class VllmConfig:
                 "pipeline parallelism (PP > 1)."
             )
         if (
+            self.aux_output_config.enable_return_mm_embeds
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
+            raise ValueError(
+                "AuxOutputConfig.enable_return_mm_embeds is incompatible with "
+                "pipeline parallelism (PP > 1)."
+            )
+        if (
             self.aux_output_config.intermediate_hidden_state_layers
             and self.parallel_config.pipeline_parallel_size > 1
         ):

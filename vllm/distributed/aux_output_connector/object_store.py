@@ -217,6 +217,37 @@ def aux_salt_prefix(key_prefix: str, cache_salt: str | None) -> str:
     return f"{key_prefix}/{aux_salt_dir(cache_salt)}/"
 
 
+MM_EMBEDS_KEY_MARKER = "/mm-content:"
+MM_EMBEDS_FIELD = "mm_embeds"
+
+
+def aux_mm_embeds_key(key_prefix: str, cache_salt: str | None, mm_hash: str) -> str:
+    """Content-addressed object key for a multimodal item's embeddings."""
+    if not mm_hash:
+        raise ValueError("mm_hash must be non-empty.")
+    prefix = aux_salt_prefix(key_prefix, cache_salt)
+    return f"{prefix}mm-content:{quote(mm_hash, safe='')}"
+
+
+def is_mm_embeds_key(key: str) -> bool:
+    """Whether `key` addresses a content-hashed `mm_embeds` object."""
+    return MM_EMBEDS_KEY_MARKER in key
+
+
+def split_aux_objects(
+    spans: Sequence[tuple[str, int, int]],
+) -> tuple[list[tuple[str, int, int]], list[tuple[str, int, int]]]:
+    """Split `aux_objects` into `(token_spans, mm_embed_spans)`."""
+    token_spans: list[tuple[str, int, int]] = []
+    mm_spans: list[tuple[str, int, int]] = []
+    for span in spans:
+        if is_mm_embeds_key(span[0]):
+            mm_spans.append(span)
+        else:
+            token_spans.append(span)
+    return token_spans, mm_spans
+
+
 _SALT_MARKER = "@"
 
 
@@ -1206,6 +1237,67 @@ def verify_aux_rows(
     )
 
 
+def read_aux_mm_embeds(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    timeout_s: float = 600.0,
+) -> list[tuple[str, int, int, torch.Tensor]]:
+    """Read content-hashed `mm_embeds` objects listed in `spans`.
+
+    Returns `(mm_hash, start, end, tensor)` per span with original dtype restored.
+    """
+    return read_aux_mm_embeds_batch(store, [spans], timeout_s=timeout_s)[0]
+
+
+def read_aux_mm_embeds_batch(
+    store: AuxObjectStore,
+    spans_list: Sequence[Sequence[tuple[str, int, int]]],
+    timeout_s: float = 600.0,
+) -> list[list[tuple[str, int, int, torch.Tensor]]]:
+    """Batch-read content-hashed `mm_embeds` objects, deduplicating shared keys."""
+    if not spans_list:
+        return []
+    unique_keys: list[str] = []
+    seen: set[str] = set()
+    for spans in spans_list:
+        for key, start, end in spans:
+            if not is_mm_embeds_key(key):
+                raise ValueError(f"Expected mm_embeds object key, got {key!r}")
+            if end < start:
+                raise ValueError(f"Invalid mm_embeds span [{start}, {end}) for {key!r}")
+            if key not in seen:
+                seen.add(key)
+                unique_keys.append(key)
+    if not unique_keys:
+        return [[] for _ in spans_list]
+    deadline = time.monotonic() + timeout_s
+    raw = _get_batch(store, unique_keys, deadline, timeout_s)
+    decoded: dict[str, tuple[str, torch.Tensor]] = {}
+    for key in unique_keys:
+        fields, metadata = _load(key, raw[key])
+        if _metadata_checksum_algo(metadata) is None or MM_EMBEDS_FIELD not in fields:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output mm_embeds object {key!r} is missing data or checksum"
+            )
+        tensor = _rows_to_tensor(fields[MM_EMBEDS_FIELD], metadata, MM_EMBEDS_FIELD)
+        mm_hash = metadata.get("mm_hash", key.partition(MM_EMBEDS_KEY_MARKER)[2])
+        decoded[key] = (mm_hash, tensor)
+    results: list[list[tuple[str, int, int, torch.Tensor]]] = []
+    for spans in spans_list:
+        seq_out: list[tuple[str, int, int, torch.Tensor]] = []
+        for key, start, end in spans:
+            mm_hash, tensor = decoded[key]
+            expected_rows = end - start
+            if tensor.shape[0] != expected_rows:
+                raise AuxObjectCorrupted(
+                    f"mm_embeds object {key!r} has {tensor.shape[0]} rows, "
+                    f"expected {expected_rows} for span [{start}, {end})"
+                )
+            seq_out.append((mm_hash, start, end, tensor))
+        results.append(seq_out)
+    return results
+
+
 def _drop_marker(key: str) -> str:
     return f"{key}.dropped"
 
@@ -1260,6 +1352,11 @@ class AuxSampleReleaser:
                     own.add(key)
                     self._counts[key] = self._counts.get(key, 0) + 1
 
+    def refcount(self, key: str) -> int:
+        """Current active sample reference count tracked for `key`."""
+        with self._lock:
+            return self._counts.get(key, 0)
+
     def release(self, sample: Any) -> None:
         """Release `sample` and remove the objects no remaining sample lists."""
         with self._lock:
@@ -1291,6 +1388,7 @@ class _Batch:
     objects: AuxObjects
     deadline: float
     on_done: Any = None
+    ready_event: Any = None
 
 
 @dataclass(slots=True)
@@ -1415,7 +1513,13 @@ class AuxObjectWriter:
         )
         self._thread.start()
 
-    def put(self, objects: Sequence[Any], *, on_done: Any = None) -> None:
+    def put(
+        self,
+        objects: Sequence[Any],
+        *,
+        on_done: Any = None,
+        ready_event: Any = None,
+    ) -> None:
         """Queue `(key, fields)` or `(key, fields, metadata)` objects as one
         batch: a caller that puts once per step waits at most once per step."""
         normalized: AuxObjects = [
@@ -1459,7 +1563,14 @@ class AuxObjectWriter:
             for chunk in chunks:
                 for key, *_ in chunk:
                     self._markers.pop(_drop_marker(key), None)
-                self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
+                self._pending.append(
+                    _Batch(
+                        chunk,
+                        deadline,
+                        on_done=chunk_done,
+                        ready_event=ready_event,
+                    )
+                )
             self._cond.notify_all()
 
     def flush(self, timeout_s: float | None = None) -> None:
@@ -1543,6 +1654,8 @@ class AuxObjectWriter:
         )
 
     def _prepare_batch(self, batch: _Batch, slot: int | None) -> _PreparedBatch:
+        if batch.ready_event is not None:
+            batch.ready_event.synchronize()
         algo = self._checksum_algo
         objects = batch.objects
         if existing := self._existing_content_keys([k for k, _, _ in objects]):
@@ -1615,8 +1728,11 @@ class AuxObjectWriter:
         merged_keys = {k for k, _, _ in merged_objs}
         callbacks = [batch.on_done] if batch.on_done is not None else []
         min_deadline = batch.deadline
+        if batch.ready_event is not None:
+            return batch
         while (
             self._pending
+            and self._pending[0].ready_event is None
             and len(merged_objs) + len(self._pending[0].objects)
             <= _MR_COALESCE_MAX_OBJECTS
         ):

@@ -37,6 +37,10 @@ class AuxOutputConfig:
     log-probabilities (`topk_logprobs`, float32 `[k]`, log-softmax of the raw
     logits) in shared objects under `object_key_prefix`."""
 
+    enable_return_mm_embeds: bool = False
+    """Store content-hashed multimodal encoder embeddings (`mm_embeds`) in
+    shared objects under `object_key_prefix`, deduplicated by media hash."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -73,11 +77,12 @@ class AuxOutputConfig:
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
-        if self.aux_fields and prefix is None:
-            raise ValueError(
-                f"Aux output fields {sorted(self.aux_fields)} "
-                "require object_key_prefix."
+        if (self.aux_fields or self.enable_return_mm_embeds) and prefix is None:
+            needed = sorted(
+                self.aux_fields
+                | ({"mm_embeds"} if self.enable_return_mm_embeds else set())
             )
+            raise ValueError(f"Aux output fields {needed} require object_key_prefix.")
         return self
 
     @property
@@ -100,7 +105,11 @@ class AuxOutputConfig:
     @property
     def enabled(self) -> bool:
         """Whether any execution auxiliary output is enabled."""
-        return self.enable_return_routed_experts or bool(self.aux_fields)
+        return (
+            self.enable_return_routed_experts
+            or bool(self.aux_fields)
+            or self.enable_return_mm_embeds
+        )
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
@@ -109,6 +118,7 @@ class AuxOutputConfig:
         ignored_factors = {
             "enable_return_hidden_states",
             "return_topk_logprobs",
+            "enable_return_mm_embeds",
             "max_bytes",
             "object_key_prefix",
             "object_store",

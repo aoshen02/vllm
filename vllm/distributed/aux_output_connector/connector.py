@@ -17,8 +17,10 @@ import numpy as np
 
 import vllm.envs as envs
 from vllm.distributed.aux_output_connector.object_store import (
+    aux_mm_embeds_key,
     aux_salt_dir,
     client_cache_salt,
+    is_mm_embeds_key,
 )
 from vllm.distributed.aux_output_connector.params import aux_output_window
 from vllm.logger import init_logger
@@ -192,7 +194,11 @@ def create_aux_output_scheduler_connector(
     `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
     key_prefix = vllm_config.aux_output_config.object_key_prefix
     if key_prefix is not None:
-        return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
+        return ObjectAuxOutputSchedulerConnector(
+            kv_cache_manager,
+            key_prefix,
+            enable_mm_embeds=vllm_config.aux_output_config.enable_return_mm_embeds,
+        )
     num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
     return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
 
@@ -229,6 +235,7 @@ class AuxOutputConnectorMetadata:
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
     object_windows: dict[str, tuple[int, int]] | None = None
+    object_mm_writes: dict[str, list[tuple[str, str]]] | None = None
 
 
 @dataclass(slots=True)
@@ -605,6 +612,8 @@ class _ObjectRequest:
     # Finite windows only: their end, and the private objects written so far.
     emit_end: int | None = None
     listing: list[AuxObject] = field(default_factory=list)
+    mm_listing: list[AuxObject] = field(default_factory=list)
+    mm_owned_keys: list[str] = field(default_factory=list)
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -612,7 +621,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     `<key_prefix>/<salt dir>/<block hash>` with the key directory of its client
     cache salt (`aux_salt_dir`), and list them in its final output."""
 
-    def __init__(self, kv_cache_manager: KVCacheManager, key_prefix: str) -> None:
+    def __init__(
+        self,
+        kv_cache_manager: KVCacheManager,
+        key_prefix: str,
+        *,
+        enable_mm_embeds: bool = False,
+    ) -> None:
         super().__init__(kv_cache_manager)
         if not kv_cache_manager.enable_caching:
             raise ValueError("AuxOutputConfig.object_key_prefix needs prefix caching.")
@@ -632,9 +647,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             else self._block_size
         )
         self._key_prefix = key_prefix
+        self._enable_mm_embeds = enable_mm_embeds
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
         self._writes: dict[str, list[AuxObject]] = {}
+        self._mm_writes: dict[str, list[tuple[str, str]]] = {}
+        self._written_mm_keys: set[str] = set()
         self._dropped: set[bytes] = set()
 
     def build_connector_meta(
@@ -675,8 +693,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 if (state := self._requests[r]).emit_end is not None
             }
             or None,
+            object_mm_writes=self._mm_writes or None,
         )
-        self._runs, self._writes = [], {}
+        self._runs, self._writes, self._mm_writes = [], {}, {}
         return metadata
 
     def _start_run(self, request: Request) -> None:
@@ -691,11 +710,25 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if state is None:
             params = request.sampling_params
             assert params is not None
-            salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
+            client_salt = client_cache_salt(request.cache_salt)
+            salt_dir = aux_salt_dir(client_salt)
             start, end = aux_output_window(params) or (params.aux_output_start, None)
             if start is None:
                 start = self._emit_start(request)
             state = _ObjectRequest(request, salt_dir, start, emit_end=end)
+            if self._enable_mm_embeds and getattr(request, "mm_features", None):
+                for feat in request.mm_features:
+                    key = aux_mm_embeds_key(
+                        self._key_prefix, client_salt, feat.identifier
+                    )
+                    pos = feat.mm_position
+                    state.mm_listing.append((key, pos.offset, pos.offset + pos.length))
+                    if key not in self._written_mm_keys:
+                        self._written_mm_keys.add(key)
+                        state.mm_owned_keys.append(key)
+                        self._mm_writes.setdefault(request.request_id, []).append(
+                            (key, feat.identifier)
+                        )
             self._requests[request.request_id] = state
         if state.running:
             return
@@ -830,7 +863,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         """Stop hits on the spans whose objects the writer dropped, until a
         request computes and writes them again."""
         for key in keys or ():
-            if not (name := key.rpartition("/")[2]).startswith("tail-"):
+            if is_mm_embeds_key(key):
+                self._written_mm_keys.discard(key)
+            elif not (name := key.rpartition("/")[2]).startswith("tail-"):
                 self._dropped.add(bytes.fromhex(name))
 
     def _before_dropped(self, request: Request) -> int:
@@ -871,6 +906,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if state.in_worker:
             self._finished_requests[request_id] = None
         if request.status == RequestStatus.FINISHED_ERROR:
+            if state.mm_owned_keys and num_computed == 0:
+                self._written_mm_keys.difference_update(state.mm_owned_keys)
             if state.running:
                 self._write_blocks(state, num_computed)
             return
@@ -890,6 +927,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             limit = min(state.computed, request.num_tokens - 1)
         listing = self._end_run(state, end, limit, tail)
         aborted = request.status == RequestStatus.FINISHED_ABORTED
+        if state.mm_listing:
+            if aborted and num_computed == 0:
+                # Aborted before encoder executed: roll back ownership and omit keys.
+                self._written_mm_keys.difference_update(state.mm_owned_keys)
+                self._mm_writes.pop(request_id, None)
+            else:
+                listing = [*listing, *state.mm_listing]
         request.aux_objects = None if aborted and not listing else listing
 
     def reset(self, *, clear_dropped: bool = True) -> None:
@@ -900,3 +944,4 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.in_worker = False
         if clear_dropped:
             self._dropped.clear()
+            self._written_mm_keys.clear()

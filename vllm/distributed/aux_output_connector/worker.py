@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -29,9 +29,11 @@ from vllm.distributed.aux_output_connector.fields import (
     select_rows,
 )
 from vllm.distributed.aux_output_connector.object_store import (
+    MM_EMBEDS_FIELD,
     AuxObjects,
     AuxObjectWriter,
     create_aux_object_store,
+    is_mm_embeds_key,
 )
 from vllm.distributed.aux_output_connector.routed_experts import (
     RoutedExpertsBuffer,
@@ -548,6 +550,11 @@ class AuxOutputWorkerConnector(ABC):
         """Keys of the objects the writer dropped since the last call."""
         return None
 
+    def copy_aux_mm_embeds(  # noqa: B027
+        self, encoder_outputs: Mapping[str, torch.Tensor] | None
+    ) -> None:
+        """Snapshot and enqueue content-hashed multimodal embeddings."""
+
     def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
         """Wait for all queued auxiliary-output writes to finish."""
 
@@ -898,8 +905,10 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         self._array_pool = _HostArrayPool()
         self._submit_lock = Lock()
         self._submit_queue: deque[
-            tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
+            tuple[AuxObjectWriter, AuxObjects, list[np.ndarray], Any]
         ] = deque()
+        self._pending_mm_writes: dict[str, list[tuple[str, str]]] = {}
+        self._submitted_mm_keys: set[str] = set()
 
     def _drain_submit_queue(self) -> None:
         # Drain under _submit_lock so writer.put() preserves take_ready() FIFO order.
@@ -909,11 +918,17 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 with self._lock:
                     if not self._submit_queue:
                         return
-                    writer, objects, recyclable = self._submit_queue.popleft()
+                    writer, objects, recyclable, ready_event = (
+                        self._submit_queue.popleft()
+                    )
                 if recyclable and pool is not None:
-                    writer.put(objects, on_done=lambda a=recyclable: pool.release(a))
+                    writer.put(
+                        objects,
+                        on_done=lambda a=recyclable: pool.release(a),
+                        ready_event=ready_event,
+                    )
                 else:
-                    writer.put(objects)
+                    writer.put(objects, ready_event=ready_event)
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
@@ -1019,7 +1034,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                     )
                     objects.extend(run.take_ready(recyclable=recyclable))
                 if objects and self._writer is not None:
-                    self._submit_queue.append((self._writer, objects, recyclable))
+                    self._submit_queue.append(
+                        (self._writer, objects, recyclable, None)
+                    )
                     has_submit = True
             finally:
                 if pending in self._pending_outputs:
@@ -1031,10 +1048,74 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             self._drain_submit_queue()
         return {}
 
+    def copy_aux_mm_embeds(
+        self, encoder_outputs: Mapping[str, torch.Tensor] | None
+    ) -> None:
+        """Snapshot scheduled content-hashed `mm_embeds` into the object writer."""
+        if not encoder_outputs or self._writer is None:
+            return
+        objects: AuxObjects = []
+        copy_event: Any = None
+        has_submit = False
+        with self._lock:
+            if not self._pending_mm_writes or self._writer is None:
+                return
+            next_pending: dict[str, list[tuple[str, str]]] = {}
+            used_async_d2h = False
+            for req_id, req_writes in self._pending_mm_writes.items():
+                remaining: list[tuple[str, str]] = []
+                for key, mm_hash in req_writes:
+                    if key in self._submitted_mm_keys:
+                        continue
+                    tensor = encoder_outputs.get(mm_hash)
+                    if tensor is None:
+                        remaining.append((key, mm_hash))
+                        continue
+                    dtype_name = str(tensor.dtype).removeprefix("torch.")
+                    src = tensor.detach()
+                    if not src.is_contiguous():
+                        src = src.clone(memory_format=torch.contiguous_format)
+                    if src.dtype == torch.bfloat16:
+                        src = src.view(torch.int16)
+                    pin_memory = src.device.type != "cpu" and is_pin_memory_available()
+                    dst = torch.empty(
+                        src.shape,
+                        dtype=src.dtype,
+                        device="cpu",
+                        pin_memory=pin_memory,
+                    )
+                    dst.copy_(src, non_blocking=pin_memory)
+                    if pin_memory:
+                        src.record_stream(torch.accelerator.current_stream(src.device))
+                        used_async_d2h = True
+                    meta = {
+                        f"{MM_EMBEDS_FIELD}_dtype": dtype_name,
+                        "mm_hash": mm_hash,
+                    }
+                    objects.append((key, {MM_EMBEDS_FIELD: dst.numpy()}, meta))
+                    self._submitted_mm_keys.add(key)
+                if remaining:
+                    next_pending[req_id] = remaining
+            self._pending_mm_writes = next_pending
+            if used_async_d2h:
+                copy_event = torch.Event()
+                copy_event.record()
+            if objects and self._writer is not None:
+                self._submit_queue.append((self._writer, objects, [], copy_event))
+                has_submit = True
+        if has_submit:
+            self._drain_submit_queue()
+
     def take_dropped_objects(self) -> list[str] | None:
         """Keys of the objects the writer dropped since the last call."""
         writer = self._writer
-        return (writer.take_dropped() or None) if writer is not None else None
+        dropped = (writer.take_dropped() or None) if writer is not None else None
+        if dropped:
+            with self._lock:
+                for key in dropped:
+                    if is_mm_embeds_key(key):
+                        self._submitted_mm_keys.discard(key)
+        return dropped
 
     def flush(self, timeout_s: float | None = None) -> None:
         """Wait for all queued asynchronous object-store writes to complete."""
@@ -1062,11 +1143,23 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 "auxiliary output generation changed with output in flight"
             )
             self._runs.clear()
+            self._pending_mm_writes.clear()
+            self._submitted_mm_keys.clear()
             self._generation = metadata.generation
+        if metadata.object_mm_writes:
+            for req_id, req_writes in metadata.object_mm_writes.items():
+                fresh = [
+                    item
+                    for item in req_writes
+                    if item[0] not in self._submitted_mm_keys
+                ]
+                if fresh:
+                    self._pending_mm_writes.setdefault(req_id, []).extend(fresh)
         # Step outputs in flight keep the runs they cover; blocks still
         # referenced by queued writer batches are released naturally via GC.
         for request_id in metadata.finished_requests:
             self._runs.pop(request_id)
+            self._pending_mm_writes.pop(request_id, None)
         pool = self._array_pool
         for request_id in metadata.object_runs or ():
             start, end = (metadata.object_windows or {}).get(request_id, (0, None))
@@ -1077,7 +1170,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 window_end=end,
             )
         if objects and self._writer is not None:
-            self._submit_queue.append((self._writer, objects, recyclable))
+            self._submit_queue.append((self._writer, objects, recyclable, None))
             return True
         return None
 
