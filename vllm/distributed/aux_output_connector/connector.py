@@ -25,7 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
@@ -602,9 +602,13 @@ class _ObjectRequest:
     computed: int = 0
     running: bool = False
     in_worker: bool = False
-    # Finite windows only: their end, and the private objects written so far.
+    # Finite windows only: their end.
     emit_end: int | None = None
-    listing: list[AuxObject] = field(default_factory=list)
+    # Private spans written by the current run: finite-window chunks or a
+    # single mid-block resume prefix [start, next_block).
+    private_spans: list[AuxObject] = field(default_factory=list)
+    # Aligned start of the single block resumed mid-block (lacks shared obj).
+    partial_block: int | None = None
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -651,6 +655,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return self._take_object_metadata()
 
     def _take_object_metadata(self) -> AuxOutputConnectorMetadata:
+        self._sync_partial_blocks()
         size = self._object_size
         for state in self._requests.values():
             # Only settled steps publish; most steps complete no span.
@@ -679,6 +684,19 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._runs, self._writes = [], {}
         return metadata
 
+    def _emit_bounds(self, request: Request) -> tuple[int, int | None]:
+        """Invariant target token interval `(start, end)` for `request`."""
+        params = request.sampling_params
+        assert params is not None
+        if (window := aux_output_window(params)) is not None:
+            return window
+        start = (
+            params.aux_output_start
+            if params.aux_output_start is not None
+            else min(params.routed_experts_prompt_start, request.num_prompt_tokens)
+        )
+        return start, None
+
     def _start_run(self, request: Request) -> None:
         """Start a run of a scheduled request, in which the worker keeps the
         rows it computes. A preempted request runs again from its
@@ -689,31 +707,57 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         the end of the hit, so that row is neither written nor listed."""
         state = self._requests.get(request.request_id)
         if state is None:
-            params = request.sampling_params
-            assert params is not None
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
-            start, end = aux_output_window(params) or (params.aux_output_start, None)
-            if start is None:
-                start = self._emit_start(request)
+            start, end = self._emit_bounds(request)
             state = _ObjectRequest(request, salt_dir, start, emit_end=end)
             self._requests[request.request_id] = state
         if state.running:
             return
         state.running = state.in_worker = True
-        start = request.num_computed_tokens
-        if state.emit_end is None:
-            start = round_up(start, self._object_size)
+        resume = request.num_computed_tokens
+        size = self._object_size
+        state.partial_block = None
+        if state.emit_end is not None:
+            start = max(resume, state.prompt_start)
+        elif resume % size == 0:
+            start = resume
         else:
-            start = max(start, state.prompt_start)
+            block_start = resume - resume % size
+            next_block = block_start + size
+            state.partial_block = block_start
+            self._mark_partial_block_dropped(state)
+            start = (
+                state.prompt_start
+                if resume <= state.prompt_start < next_block
+                else next_block
+            )
         state.start = state.written = start
-        state.listing.clear()
+        state.private_spans.clear()
         self._runs.append(request.request_id)
+
+    def _sync_partial_blocks(self) -> None:
+        for state in self._requests.values():
+            if state.partial_block is not None:
+                self._mark_partial_block_dropped(state)
+
+    def _mark_partial_block_dropped(self, state: _ObjectRequest) -> None:
+        if state.partial_block is None:
+            return
+        end = state.partial_block + self._object_size
+        if end <= len(state.request.block_hashes) * self._hash_block_size:
+            self._dropped.add(
+                state.request.block_hashes[end // self._hash_block_size - 1]
+            )
+            state.partial_block = None
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
         block_hash = state.request.block_hashes[
             (start + self._object_size) // self._hash_block_size - 1
         ]
         return f"{self._key_prefix}/{state.salt_dir}/{block_hash.hex()}"
+
+    def _private_key(self, state: _ObjectRequest) -> str:
+        return f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
 
     def _write_blocks(self, state: _ObjectRequest, limit: int) -> None:
         """Write the full spans of the current run that end at `limit` or
@@ -723,9 +767,15 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             end = min(limit, state.request.num_tokens - 1, state.emit_end)
             if end != state.emit_end:
                 end -= end % self._object_size
-            self._write_window(state, end)
+            self._write_private(state, end)
             return
         request, size = state.request, self._object_size
+        self._mark_partial_block_dropped(state)
+        if state.written % size:
+            next_block = state.written - state.written % size + size
+            if limit < next_block:
+                return
+            self._write_private(state, next_block)
         end = min(limit, len(request.block_hashes) * self._hash_block_size)
         writes = [
             (self._object_key(state, start), start, start + size)
@@ -739,13 +789,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                     bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes
                 )
 
-    def _write_window(self, state: _ObjectRequest, end: int) -> None:
+    def _write_private(self, state: _ObjectRequest, end: int) -> None:
         size = self._object_size
         while state.written < end:
             stop = min(end, state.written - state.written % size + size)
-            key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
-            span = (key, state.written, stop)
-            state.listing.append(span)
+            span = (self._private_key(state), state.written, stop)
+            state.private_spans.append(span)
             self._writes.setdefault(state.request.request_id, []).append(span)
             state.written = stop
 
@@ -765,25 +814,42 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             end = min(end, state.emit_end)
             self._write_blocks(state, min(limit, end))
             if tail:
-                self._write_window(state, end)
+                self._write_private(state, end)
             return [
                 (key, start, min(stop, end))
-                for key, start, stop in state.listing
+                for key, start, stop in state.private_spans
                 if start < end
             ]
         self._write_blocks(state, limit)
         size = self._object_size
-        first = state.prompt_start - state.prompt_start % size
+        if state.written % size:
+            if tail and end > state.written:
+                self._write_private(state, end)
+            return [
+                (key, start, min(stop, end))
+                for key, start, stop in state.private_spans
+                if start < end
+            ]
+        first = (
+            state.private_spans[-1][2]
+            if state.private_spans
+            else state.prompt_start - state.prompt_start % size
+        )
         written = min(state.written, end)
         boundary = max(written - written % size, first)
         listing = [
+            (key, start, min(stop, end))
+            for key, start, stop in state.private_spans
+            if start < end
+        ]
+        listing.extend(
             (self._object_key(state, start), start, start + size)
             for start in range(first, boundary, size)
-        ]
+        )
         if tail and end > max(boundary, state.prompt_start) and boundary >= state.start:
-            key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
-            listing.append((key, boundary, end))
-            self._writes.setdefault(request.request_id, []).append((key, boundary, end))
+            span = (self._private_key(state), boundary, end)
+            listing.append(span)
+            self._writes.setdefault(request.request_id, []).append(span)
         return listing
 
     @staticmethod
@@ -795,25 +861,38 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return request.num_computed_tokens - in_flight
 
     def max_cache_hit(self, request: Request) -> int:
-        window = aux_output_window(request.sampling_params)
-        if window is None:
-            limit = self._before_dropped(request)
-        else:
+        req_start, req_end = self._emit_bounds(request)
+        if req_end is not None:
             # A window computes its own rows; an empty one needs none.
-            limit = window[0] if window[0] < window[1] else request.num_tokens
+            limit = req_start if req_start < req_end else request.num_tokens
+        else:
+            limit = max(req_start, self._before_dropped(request, req_start))
         return min(limit, request.num_tokens - 1)
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
-        if aux_output_window(request.sampling_params) is not None:
-            return num_external if num_hit <= self.max_cache_hit(request) else 0
+        # Whole-prompt P/D loads still recompute the last prompt token.
+        resume = min(num_hit, request.num_tokens - 1)
+        req_start, req_end = self._emit_bounds(request)
+        if req_end is not None:
+            return num_external if req_start >= req_end or resume <= req_start else 0
+        if resume <= req_start:
+            # Mark any already-hashed block enclosing an unaligned resume
+            # dropped immediately before later requests probe the prefix cache.
+            if resume % self._object_size:
+                end = resume - resume % self._object_size + self._object_size
+                if end <= len(request.block_hashes) * self._hash_block_size:
+                    self._dropped.add(
+                        request.block_hashes[end // self._hash_block_size - 1]
+                    )
+            return num_external
         hashed = len(request.block_hashes) * self._hash_block_size
-        usable = num_hit % self._object_size == 0 and num_hit <= min(
-            hashed, self._before_dropped(request)
+        limit = min(hashed, self._before_dropped(request, req_start))
+        return (
+            num_external if resume % self._object_size == 0 and resume <= limit else 0
         )
-        return num_external if usable else 0
 
     def request_loading(self, request: Request, num_tokens: int) -> None:
         """Hits are capped by `cap_external_hit` alone."""
@@ -833,11 +912,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             if not (name := key.rpartition("/")[2]).startswith("tail-"):
                 self._dropped.add(bytes.fromhex(name))
 
-    def _before_dropped(self, request: Request) -> int:
-        """Start of the first object of `request` that was dropped."""
+    def _before_dropped(self, request: Request, from_pos: int = 0) -> int:
+        """Start of the first dropped object of `request` at or after `from_pos`."""
+        self._sync_partial_blocks()
         if self._dropped:
             step = self._object_size // self._hash_block_size
-            for end in range(step, len(request.block_hashes) + 1, step):
+            first = (from_pos // self._object_size + 1) * step
+            for end in range(first, len(request.block_hashes) + 1, step):
                 if request.block_hashes[end - 1] in self._dropped:
                     return (end - step) * self._hash_block_size
         return request.num_tokens
@@ -861,6 +942,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         state = self._requests.get(request_id)
         if state is None:
             return
+        self._mark_partial_block_dropped(state)
         num_computed = request.num_computed_tokens
         if not request.is_finished():
             self._write_blocks(state, num_computed)

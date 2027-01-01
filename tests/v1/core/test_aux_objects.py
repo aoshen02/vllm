@@ -320,13 +320,21 @@ def _check(engine: _Engine):
         if start is None:
             start = req.sampling_params.routed_experts_prompt_start
         window = aux_output_window(req.sampling_params)
+        tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         if window is not None:
             start, stop = window
             first, end = start, min(stop, num_tokens - 1)
         else:
-            first, end = start - start % engine.connector._object_size, num_tokens - 1
+            aligned_first = start - start % engine.connector._object_size
+            first = (
+                start
+                if objects
+                and objects[0][1] == start
+                and tail_re.fullmatch(objects[0][0])
+                else aligned_first
+            )
+            end = num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
-        tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         cursor = first
         for key, s, e in objects:
             assert s == cursor and s < e
@@ -1259,3 +1267,186 @@ def test_short_finite_window_recycles_host_array_pool_and_fifo_submit():
     engine.worker._drain_submit_queue()
     assert submitted == [["k1"], ["k2"]]
     engine.close()
+
+
+@pytest.mark.parametrize(
+    "prompt_len,num_external,aux_output_start,expected",
+    [
+        # Full prompt hit P=65: recomputes last token -> starts at 64 (aligned).
+        (65, 65, None, 65),
+        (65, 65, 64, 65),
+        # Hybrid GDN/Mamba 1-token prefill backoff (P=128 -> hit=127), D-side decode.
+        (128, 127, 127, 127),
+        (128, 127, 128, 127),
+        # Unaligned prompt length P=100 (full hit or 1-token backoff), D-side decode.
+        (100, 100, 99, 100),
+        (100, 100, 100, 100),
+        (100, 99, 99, 99),
+        # Must refuse when prompt_start falls inside the unaligned tail [64, hit).
+        (100, 100, None, 0),
+        (100, 99, 35, 0),
+        (128, 127, 64, 0),
+    ],
+)
+def test_unwindowed_pd_cap_external_hit_aligned_and_hybrid_backoff(
+    prompt_len, num_external, aux_output_start, expected
+):
+    """Unwindowed P/D accepts full-prompt hits aligned after last-token backoff
+    and unaligned hits when open-ended collection starts at or after the hit."""
+    engine = _Engine(num_blocks=16, max_model_len=256)
+    req = _requests(
+        ["pd-req"],
+        prompt_len,
+        16,
+        aux_output_start=aux_output_start,
+    )[0]
+    assert engine.connector.cap_external_hit(req, 0, num_external) == expected
+    engine.close()
+
+
+@pytest.mark.parametrize(
+    "prompt_len,resume_pos,aux_output_start,max_tokens",
+    [
+        (128, 127, 127, 72),
+        (100, 99, 100, 96),
+        (100, 99, 99, 16),
+    ],
+    ids=["hybrid-backoff-cross-block", "unaligned-prompt-cross-block", "short-tail"],
+)
+def test_unwindowed_pd_unaligned_resume_writes_private_prefix_and_marks_dropped(
+    prompt_len, resume_pos, aux_output_start, max_tokens
+):
+    """Resuming mid-block in unwindowed P/D writes a private tail for the
+    partial block, shared blocks afterward, and marks the partial block dropped
+    so subsequent full-collection requests do not reference a missing object."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    req = _requests(
+        ["pd-decode"],
+        prompt_len,
+        max_tokens,
+        aux_output_start=aux_output_start,
+    )[0]
+    req.num_computed_tokens = resume_pos
+    # Simulate KV blocks already populated up to resume_pos via external load.
+    engine.scheduler.kv_cache_manager.allocate_slots(req, resume_pos)
+    engine.scheduler.add_request(req)
+    engine.run()
+    engine.pause()
+
+    listing = engine.listings["pd-decode"]
+    expected_end = prompt_len + max_tokens - 1
+    assert listing[0][1] == aux_output_start
+    assert listing[-1][2] == expected_end
+    # Partial block span must use a private tail-* key, never a shared hash key.
+    assert listing[0][0].rpartition("/")[2].startswith("tail-")
+    rows, tokens, pos = read_aux_tensors(
+        engine.store, listing, "routed_experts", timeout_s=5.0
+    )
+    expected_pos = list(range(aux_output_start, expected_end))
+    assert pos.tolist() == expected_pos
+    assert rows[:, 0, 0].tolist() == expected_pos
+
+    # If decode crossed the partial block boundary, that partial block must be
+    # marked dropped so a full-collection sibling stops at its aligned prefix.
+    aligned = resume_pos - resume_pos % engine.connector._object_size
+    if expected_end >= aligned + engine.connector._object_size:
+        sibling = _requests(["full-sibling"], 140, 1)[0]
+        assert engine.connector.max_cache_hit(sibling) <= aligned
+    engine.close()
+
+
+def test_unwindowed_pd_mid_block_resume_shares_subsequent_blocks():
+    """Mid-block resume only marks its single partial block dropped; full blocks
+    after it are written as shared objects even when aux_output_start skips ahead."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    size = engine.connector._object_size
+    req = _requests(["pd-skip"], 100, 64, aux_output_start=130)[0]
+    req.num_computed_tokens = 99
+    engine.scheduler.kv_cache_manager.allocate_slots(req, 99)
+    engine.scheduler.add_request(req)
+    engine.run()
+    engine.pause()
+
+    # Only the single partial block [96, 112) is dropped.
+    partial_bh = req.block_hashes[(112 // _BLOCK) - 1]
+    assert partial_bh in engine.connector._dropped
+    # Subsequent full blocks [112, 128), [128, 144), [144, 160) are written shared.
+    for start in range(112, 160, size):
+        bh = req.block_hashes[(start + size) // _BLOCK - 1]
+        assert bh not in engine.connector._dropped
+        assert f"{aux_salt_prefix(_PREFIX, _SALT)}{bh.hex()}" in engine.client.objects
+    # Listing starts directly at the shared block [128, 144) with no private prefix.
+    listing = engine.listings["pd-skip"]
+    assert listing[0][1] == 128
+    assert not listing[0][0].rpartition("/")[2].startswith("tail-")
+    # A full sibling stops before dropped [96, 112); an open sibling starting
+    # at 128 still hits past [96, 112) into the intact shared blocks.
+    full_sibling = _requests(["full-sibling"], 140, 1)[0]
+    assert engine.connector.max_cache_hit(full_sibling) == 96
+    open_sibling = _requests(["open-sibling"], 140, 1, aux_output_start=128)[0]
+    assert engine.connector.max_cache_hit(open_sibling) == 139
+    engine.close()
+
+
+def test_unwindowed_pd_hybrid_backoff_aligned_prompt_start_skips_private_prefix():
+    """When resume=127 and aux_output_start=128 (next block boundary), no private
+    prefix object is needed; [112, 128) is marked dropped and [128, ...) is shared."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    req = _requests(["pd-decode-128"], 128, 32, aux_output_start=128)[0]
+    req.num_computed_tokens = 127
+    engine.scheduler.kv_cache_manager.allocate_slots(req, 127)
+    engine.scheduler.add_request(req)
+    engine.run()
+    engine.pause()
+
+    listing = engine.listings["pd-decode-128"]
+    assert listing[0][1] == 128
+    assert not listing[0][0].rpartition("/")[2].startswith("tail-")
+    partial_bh = req.block_hashes[(128 // _BLOCK) - 1]
+    assert partial_bh in engine.connector._dropped
+    engine.close()
+
+
+def test_unwindowed_pd_abort_before_settle_still_marks_hashed_partial_block_dropped():
+    """P0-2 regression: aborting a mid-block resume before the partial block
+    settles (limit=127 < block_end=128) must still mark the already-hashed
+    partial block [112, 128) as dropped."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    req = _requests(["pd-abort"], 128, 8, aux_output_start=127)[0]
+    req.num_computed_tokens = 127
+    # Start a run (emits metadata), then abort before any token settles (limit=127).
+    engine.connector._start_run(req)
+    engine.worker.begin_step(engine.connector.flush_metadata())
+    req.status = RequestStatus.FINISHED_ABORTED
+    engine.connector.request_finished(req)
+
+    size = engine.connector._object_size
+    partial_bh = req.block_hashes[(128 // _BLOCK) - 1]
+    assert partial_bh in engine.connector._dropped
+    sibling = _requests(["full-sibling"], 140, 1)[0]
+    assert engine.connector.max_cache_hit(sibling) <= 127 - 127 % size
+    engine.close()
+
+
+def test_unwindowed_pd_partial_block_dropped_immediately_before_settle():
+    """A mid-block resume must block sibling hits on its partial block as soon
+    as the block is hashed, even before any step settles."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    # 1) Immediate mark on cap_external_hit when partial block [112, 128) is hashed.
+    req_a = _requests(["pd-a"], 128, 8, aux_output_start=127)[0]
+    assert engine.connector.cap_external_hit(req_a, 0, 127) == 127
+    sibling_a = _requests(["sib-a"], 140, 1)[0]
+    assert engine.connector.max_cache_hit(sibling_a) == 112
+
+    # 2) Unhashed partial block [96, 112) at resume=99 becomes hashed once
+    #    decode reaches 112; sibling max_cache_hit syncs it before settle!
+    engine2 = _Engine(num_blocks=32, max_model_len=256)
+    req_b = _requests(["pd-b"], 100, 32, aux_output_start=100)[0]
+    req_b.num_computed_tokens = 99
+    engine2.connector._start_run(req_b)
+    # Simulate 13 tokens decoded & hashed (crossing 112) before settle runs.
+    req_b.append_output_token_ids([0] * 13)
+    sibling_b = _requests(["sib-b"], 140, 1)[0]
+    assert engine2.connector.max_cache_hit(sibling_b) == 96
+    engine.close()
+    engine2.close()
