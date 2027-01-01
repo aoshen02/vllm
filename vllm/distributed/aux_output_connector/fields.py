@@ -11,21 +11,19 @@ TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
+import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
-
-import vllm.envs as envs
-from vllm.utils.torch_utils import async_tensor_h2d
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 HIDDEN_STATES = "hidden_states"
 TOPK_LOGPROBS = "topk_logprobs"
@@ -41,7 +39,8 @@ class FieldCaptureContext:
     ) = None
     # The rows to snapshot; None for all of them.
     row_slices: list[slice] | None = None
-    input_batch: InputBatch | None = None
+    # Pre-extracted (ids, logprobs) from sampling logits when all rows are covered.
+    sample_topk: tuple[torch.Tensor | None, torch.Tensor | None] | None = None
 
 
 def _unpack_hidden_states(
@@ -248,7 +247,7 @@ _TOPK_LOGITS_BUDGET_BYTES = 512 << 20
 _TOPK_LOGITS_BYTES_PER_ELEM = 6
 
 
-def _extract_topk_from_logits(
+def extract_topk_from_logits(
     logits: torch.Tensor, k: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Extract raw top-k token IDs (int32) and logprobs (float32) from full logits."""
@@ -261,7 +260,9 @@ def _extract_topk_from_logits(
 
         compute_lps = compute_token_logprobs
 
-    chunk_size = max(1, TOPK_MAX_ELEMENTS // max(k, 1))
+    row_bytes = max(logits.shape[-1] * logits.element_size(), 1)
+    max_rows_budget = max(1, _TOPK_LOGITS_BUDGET_BYTES // row_bytes)
+    chunk_size = max(1, min(max_rows_budget, TOPK_MAX_ELEMENTS // max(k, 1)))
     ids_list, lps_list = [], []
     for start in range(0, logits.shape[0], chunk_size):
         chunk = logits[start : start + chunk_size]
@@ -281,159 +282,43 @@ def _extract_topk_from_logits(
     return ids_out.contiguous(), lps_out.contiguous()
 
 
-def _index_rows(tensor: torch.Tensor, idx_np: np.ndarray) -> torch.Tensor:
-    if len(idx_np) > 0 and idx_np[-1] - idx_np[0] + 1 == len(idx_np):
-        return tensor[int(idx_np[0]) : int(idx_np[-1]) + 1]
-    return tensor[async_tensor_h2d(idx_np, device=tensor.device, dtype=torch.int64)]
-
-
-class _TopKSnapshot:
-    """Top-k logprobs snapshot reusing sampling logits via a one-shot forward hook."""
-
-    def __init__(
-        self, lp: Any, lm_head: Any, k: int, chunk_size: int, *, can_hook: bool
-    ) -> None:
-        self._lp, self._lm_head = lp, lm_head
-        self._k, self._chunk_size = k, chunk_size
-        self._can_hook = can_hook
-        self._is_output_rank = True
-        self._active = False
-        self._cached: tuple[torch.Tensor | None, torch.Tensor | None, int] | None = None
-        self._hook_handle: Any = None
-
-    def attach_sample_hook(self, *, is_output_rank: bool) -> None:
-        self._is_output_rank = is_output_rank
-        if self._can_hook and isinstance(self._lp, torch.nn.Module):
-            self._hook_handle = self._lp.register_forward_hook(
-                self._on_logits, with_kwargs=True
-            )
-
-    def begin_step(self, active: bool) -> None:
-        self._active, self._cached = active, None
-
-    def close(self) -> None:
-        self._active, self._cached = False, None
-        if self._hook_handle is not None:
-            self._hook_handle.remove()
-            self._hook_handle = None
-
-    def _on_logits(
-        self,
-        _module: torch.nn.Module,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        output: Any,
-    ) -> None:
-        if not self._active:
-            return
-        # One-shot per step: capture only the first logits call (sampling).
-        self._active = False
-        if (
-            envs.VLLM_BATCH_INVARIANT
-            or kwargs.get("skip_gather")
-            or (len(args) >= 4 and args[3])
-        ):
-            return
-        call_head = args[0] if args else kwargs.get("lm_head")
-        hidden_in = args[1] if len(args) >= 2 else kwargs.get("hidden_states")
-        if (
-            call_head is not self._lm_head
-            or not isinstance(hidden_in, torch.Tensor)
-            or hidden_in.ndim != 2
-            or hidden_in.shape[0] == 0
-        ):
-            return
-        n_rows = int(hidden_in.shape[0])
-        if not self._is_output_rank:
-            self._cached = (None, None, n_rows)
-        elif (
-            isinstance(output, torch.Tensor)
-            and output.ndim == 2
-            and output.shape[0] == n_rows
-        ):
-            self._cached = (*_extract_topk_from_logits(output, self._k), n_rows)
-
-    def _compute(
-        self, num_rows: int, ctx: FieldCaptureContext, uncov: np.ndarray | None = None
-    ) -> dict[str, torch.Tensor]:
-        final_hidden, _ = _unpack_hidden_states(ctx)
-        if final_hidden is None:
-            raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
-        rows = select_rows(final_hidden[:num_rows], ctx.row_slices)
-        if uncov is not None:
-            rows = _index_rows(rows, uncov)
-        return _compute_topk_logprobs(
-            self._lp, self._lm_head, rows, self._k, self._chunk_size
-        )
-
-    def _try_reuse(
-        self,
-        num_rows: int,
-        ctx: FieldCaptureContext,
-        c_ids: torch.Tensor | None,
-        c_lps: torch.Tensor | None,
-        c_rows: int,
-    ) -> dict[str, torch.Tensor] | None:
-        batch = ctx.input_batch
-        if (
-            batch is None
-            or getattr(batch, "num_admitted_draft_tokens", None) is not None
-        ):
-            return None
-        num_reqs = len(batch.req_ids)
-        cu_logits = getattr(batch, "cu_num_logits_np", None)
-        if cu_logits is None or int(cu_logits[num_reqs]) != c_rows:
-            return None
-        # Pure decode / verify fast path: every batch row matches sampling order 1:1.
-        if ctx.row_slices is None and c_rows == num_rows:
-            return (
-                {}
-                if c_ids is None or c_lps is None
-                else {TOPK_TOKEN_IDS: c_ids, TOPK_LOGPROBS: c_lps}
-            )
-        mapping = np.full(num_rows, -1, dtype=np.int64)
-        q_locs = batch.query_start_loc_np
-        for i in range(num_reqs):
-            s_lo, s_hi = int(cu_logits[i]), int(cu_logits[i + 1])
-            if s_hi > s_lo:
-                q_hi = int(q_locs[i + 1])
-                mapping[q_hi - (s_hi - s_lo) : q_hi] = np.arange(s_lo, s_hi)
-        if ctx.row_slices is not None:
-            mapping = np.concatenate([mapping[s] for s in ctx.row_slices])
-        cov = np.flatnonzero(mapping >= 0)
-        if len(cov) == 0:
-            return None
-        uncov = np.flatnonzero(mapping < 0)
-        comp = self._compute(num_rows, ctx, uncov) if len(uncov) > 0 else None
-        if c_ids is None or c_lps is None:
-            return {}
-        if comp is None:
-            s_idx = mapping[cov]
-            return {
-                TOPK_TOKEN_IDS: _index_rows(c_ids, s_idx).contiguous(),
-                TOPK_LOGPROBS: _index_rows(c_lps, s_idx).contiguous(),
-            }
-        dev = c_ids.device
-        out_ids = torch.empty((len(mapping), self._k), dtype=torch.int32, device=dev)
-        out_lps = torch.empty((len(mapping), self._k), dtype=torch.float32, device=dev)
-        cov_t = async_tensor_h2d(cov, device=dev, dtype=torch.int64)
-        uncov_t = async_tensor_h2d(uncov, device=dev, dtype=torch.int64)
-        out_ids[cov_t], out_lps[cov_t] = (
-            _index_rows(c_ids, mapping[cov]),
-            _index_rows(c_lps, mapping[cov]),
-        )
-        out_ids[uncov_t], out_lps[uncov_t] = comp[TOPK_TOKEN_IDS], comp[TOPK_LOGPROBS]
-        return {TOPK_TOKEN_IDS: out_ids, TOPK_LOGPROBS: out_lps}
-
-    def __call__(
-        self, num_rows: int, ctx: FieldCaptureContext
-    ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-        cached, self._cached, self._active = self._cached, None, False
-        if cached is not None:
-            reused = self._try_reuse(num_rows, ctx, *cached)
-            if reused is not None:
-                return reused, {}
-        return self._compute(num_rows, ctx), {}
+def _is_plain_compute_logits(module: torch.nn.Module) -> bool:
+    """Return True if `module.compute_logits` is absent or directly forwards to
+    `logits_processor`/`compute_logits` without post-processing logits."""
+    fn = getattr(type(module), "compute_logits", None)
+    if fn is None:
+        return True
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    except (OSError, TypeError, SyntaxError):
+        return False
+    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+        return False
+    stmts = list(tree.body[0].body)
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
+    if (len(stmts) == 1 and isinstance(stmts[0], ast.Return)) or (
+        len(stmts) == 2
+        and isinstance(stmts[0], ast.Assign)
+        and len(stmts[0].targets) == 1
+        and isinstance(stmts[0].targets[0], ast.Name)
+        and isinstance(stmts[1], ast.Return)
+        and isinstance(stmts[1].value, ast.Name)
+        and stmts[1].value.id == stmts[0].targets[0].id
+    ):
+        call = stmts[0].value
+    else:
+        return False
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr in ("logits_processor", "compute_logits")
+    )
 
 
 def _bind_topk_logprobs(
@@ -456,16 +341,36 @@ def _bind_topk_logprobs(
         else TOPK_MAX_ELEMENTS
     )
     chunk_size = max(1, min(max_rows_logits, TOPK_MAX_ELEMENTS // (k * tp_size)))
+
+    def _snapshot(
+        num_rows: int, ctx: FieldCaptureContext
+    ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+        if ctx.sample_topk is not None:
+            ids, lps = ctx.sample_topk
+            return (
+                {}
+                if ids is None or lps is None
+                else {TOPK_TOKEN_IDS: ids, TOPK_LOGPROBS: lps}
+            ), {}
+        final_hidden, _ = _unpack_hidden_states(ctx)
+        if final_hidden is None:
+            raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
+        rows = select_rows(final_hidden[:num_rows], ctx.row_slices)
+        tensors = _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size)
+        return tensors, {}
+
     target = (
         model
         if getattr(model, "logits_processor", None) is not None
         else resolve_language_model(model)
     )
-    can_hook = (
+    _snapshot.supports_sample_logits_reuse = (  # type: ignore[attr-defined]
         not isinstance(logits_processor, BaseLayerWithLoRA)
         and getattr(target, "opaque_head", None) is None
+        and _is_plain_compute_logits(model)
+        and (target is model or _is_plain_compute_logits(target))
     )
-    return _TopKSnapshot(logits_processor, lm_head, k, chunk_size, can_hook=can_hook)
+    return _snapshot
 
 
 FIELD_BINDERS: dict[str, FieldBinder] = {
@@ -483,30 +388,25 @@ class AuxFieldCapturer:
         vllm_config: VllmConfig,
         *,
         is_output_rank: bool = True,
-        reuse_sample_logits: bool = True,
     ) -> None:
         self._snapshots: dict[str, FieldSnapshot] = {}
         for name in sorted(vllm_config.aux_output_config.aux_fields):
             binder = FIELD_BINDERS[name]
             if is_output_rank or getattr(binder, "tp_collective", False):
-                snap = binder(model, vllm_config)
-                if reuse_sample_logits and isinstance(snap, _TopKSnapshot):
-                    snap.attach_sample_hook(is_output_rank=is_output_rank)
-                self._snapshots[name] = snap
+                self._snapshots[name] = binder(model, vllm_config)
+        topk_snap = self._snapshots.get(TOPK_LOGPROBS)
+        self._supports_sample_logits_reuse = bool(
+            topk_snap is not None
+            and getattr(topk_snap, "supports_sample_logits_reuse", False)
+        )
 
     @property
     def has_fields(self) -> bool:
         return bool(self._snapshots)
 
-    def begin_step(self, active: bool) -> None:
-        for snap in self._snapshots.values():
-            if isinstance(snap, _TopKSnapshot):
-                snap.begin_step(active)
-
-    def close(self) -> None:
-        for snap in self._snapshots.values():
-            if isinstance(snap, _TopKSnapshot):
-                snap.close()
+    @property
+    def supports_sample_logits_reuse(self) -> bool:
+        return self._supports_sample_logits_reuse
 
     def snapshot(
         self,

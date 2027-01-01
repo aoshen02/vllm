@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxObject,
@@ -26,6 +27,7 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     AuxFieldCapturer,
     FieldCaptureContext,
+    extract_topk_from_logits,
     select_rows,
 )
 from vllm.distributed.aux_output_connector.object_store import (
@@ -362,6 +364,7 @@ class AuxOutputWorkerConnector(ABC):
     _uses_aux_hidden_states: bool = False
     _pcp_manager: PCPManager | None = None
     _reuse_sample_logits: bool = True
+    _sample_topk: tuple[torch.Tensor | None, torch.Tensor | None] | None = None
 
     def __init__(
         self,
@@ -485,6 +488,44 @@ class AuxOutputWorkerConnector(ABC):
     def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
         return None
 
+    def capture_sample_logits(
+        self, logits: torch.Tensor | None, input_batch: InputBatch
+    ) -> None:
+        """Extract raw top-k from sampling logits when all captured rows are covered."""
+        self._sample_topk = None
+        if (
+            self._step_metadata is None
+            or self._field_capturer is None
+            or not self._reuse_sample_logits
+            or not self._field_capturer.supports_sample_logits_reuse
+            or envs.VLLM_BATCH_INVARIANT
+        ):
+            return
+        k = self._vllm_config.aux_output_config.return_topk_logprobs
+        assert k is not None and k > 0
+        num_reqs = len(input_batch.req_ids)
+        num_rows = int(input_batch.query_start_loc_np[num_reqs])
+        if num_rows == 0:
+            return
+        slices = self._capture_slices(input_batch)
+        if slices == []:
+            return
+        sample_slices = _full_coverage_sample_slices(
+            input_batch, num_reqs, num_rows, slices, input_batch.cu_num_logits_np
+        )
+        if sample_slices is None:
+            return
+        if not self._owns_output():
+            self._sample_topk = (None, None)
+            return
+        assert logits is not None
+        selected = (
+            logits
+            if sample_slices == [slice(0, logits.shape[0])]
+            else select_rows(logits, sample_slices)
+        )
+        self._sample_topk = extract_topk_from_logits(selected, k)
+
     def prepare_output(
         self,
         input_batch: InputBatch,
@@ -496,6 +537,7 @@ class AuxOutputWorkerConnector(ABC):
         binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
         non-owning TP ranks drop their local results and return `None`.
         """
+        sample_topk, self._sample_topk = self._sample_topk, None
         if self._step_metadata is None:
             return None
         self._restore_pcp_rows()
@@ -506,20 +548,22 @@ class AuxOutputWorkerConnector(ABC):
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
         slices = self._capture_slices(input_batch)
+        base_ctx = capture_ctx or FieldCaptureContext()
         capture_ctx = replace(
-            capture_ctx or FieldCaptureContext(),
+            base_ctx,
             row_slices=slices,
-            input_batch=input_batch,
+            sample_topk=(
+                base_ctx.sample_topk
+                if base_ctx.sample_topk is not None
+                else sample_topk
+            ),
         )
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
-        if self._field_capturer is not None:
-            if slices != []:
-                field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
-                    num_rows, capture_ctx
-                )
-            else:
-                self._field_capturer.begin_step(False)
+        if self._field_capturer is not None and slices != []:
+            field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
+                num_rows, capture_ctx
+            )
         if not self._owns_output():
             return None
         routed_experts_gpu = (
@@ -566,8 +610,7 @@ class AuxOutputWorkerConnector(ABC):
         deferred to that step's process_output.
         """
         self._step_metadata = metadata
-        if self._field_capturer is not None:
-            self._field_capturer.begin_step(metadata is not None)
+        self._sample_topk = None
         if not self._owns_output() or metadata is None:
             return
         assert not metadata.requests.keys() & metadata.finished_requests, (
@@ -601,8 +644,7 @@ class AuxOutputWorkerConnector(ABC):
         self._pcp_manager.restore_buffer(self._capturer.device_buffer)
 
     def close(self) -> None:
-        if self._field_capturer is not None:
-            self._field_capturer.close()
+        self._sample_topk = None
         with self._lock:
             self._pending_outputs.clear()
             if self._pinned_slabs is not None:
@@ -936,10 +978,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         config = self._vllm_config.aux_output_config
         if config.aux_fields:
             capturer = AuxFieldCapturer(
-                self._model,
-                self._vllm_config,
-                is_output_rank=is_output_rank,
-                reuse_sample_logits=self._reuse_sample_logits,
+                self._model, self._vllm_config, is_output_rank=is_output_rank
             )
             if capturer.has_fields:
                 self._field_capturer = capturer
@@ -1164,13 +1203,40 @@ def get_aux_output_connector(
     return cls(model=model, vllm_config=vllm_config, pcp_manager=pcp_manager)
 
 
+def _full_coverage_sample_slices(
+    input_batch: InputBatch,
+    num_reqs: int,
+    num_rows: int,
+    slices: list[slice] | None,
+    cu_logits: np.ndarray,
+) -> list[slice] | None:
+    """Return sample-logits slices if sampling covers 100% of requested rows."""
+    total_logits = int(cu_logits[num_reqs])
+    if slices is None:
+        return [slice(0, total_logits)] if total_logits == num_rows else None
+    q_locs = input_batch.query_start_loc_np
+    cov = np.full(num_rows, -1, dtype=np.int64)
+    for i in range(num_reqs):
+        s_lo, s_hi = int(cu_logits[i]), int(cu_logits[i + 1])
+        if s_hi > s_lo:
+            q_hi = int(q_locs[i + 1])
+            cov[q_hi - (s_hi - s_lo) : q_hi] = np.arange(s_lo, s_hi)
+    sel = np.concatenate([cov[s] for s in slices])
+    if (sel < 0).any():
+        return None
+    # Coalesce contiguous runs into slices for zero-extra-indexing select_rows.
+    breaks = np.flatnonzero(np.diff(sel) != 1) + 1
+    starts = np.concatenate(([0], breaks))
+    stops = np.concatenate((breaks, [len(sel)]))
+    return [slice(int(sel[a]), int(sel[b - 1]) + 1) for a, b in zip(starts, stops)]
+
+
 def _can_reuse_sample_logits(runner: Any) -> bool:
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     model_state = getattr(runner, "model_state", None)
     return (
-        getattr(runner, "batch_sharder", None) is None
-        and getattr(type(model_state), "select_sample_hidden_states", None)
+        getattr(type(model_state), "select_sample_hidden_states", None)
         is ModelState.select_sample_hidden_states
         and getattr(type(model_state), "compute_sample_logits", None)
         is ModelState.compute_sample_logits

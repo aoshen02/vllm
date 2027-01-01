@@ -999,70 +999,25 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
         worker.close()
 
 
-class _HookableLogitsProcessor(torch.nn.Module):
-    def __init__(self, org_vocab_size: int, *, pad_to: int | None = None) -> None:
-        super().__init__()
-        self.org_vocab_size = org_vocab_size
-        self._pad_to = pad_to or org_vocab_size
-        self.call_row_counts: list[int] = []
-
-    def forward(
-        self,
-        lm_head: Any,
-        hidden_states: torch.Tensor,
-        embedding_bias: torch.Tensor | None = None,
-        skip_gather: bool = False,
-    ) -> torch.Tensor | None:
-        if skip_gather:
-            return hidden_states.float() @ lm_head.weight.float().T
-        raw = hidden_states.float() @ lm_head.weight.float().T
-        if embedding_bias is not None:
-            raw = raw + embedding_bias.float()
-        if self._pad_to > self.org_vocab_size:
-            buf = torch.full((raw.shape[0], self._pad_to), float("-inf"))
-            buf[:, : self.org_vocab_size] = raw
-            return buf[:, : self.org_vocab_size]
-        return raw
-
-    def get_top_k_tokens(
-        self,
-        lm_head: Any,
-        hidden_states: torch.Tensor,
-        k: int,
-        embedding_bias: torch.Tensor | None = None,
-        *,
-        return_log_probs: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert return_log_probs is True
-        self.call_row_counts.append(len(hidden_states))
-        logits = self.forward(lm_head, hidden_states, embedding_bias)
-        assert logits is not None
-        values, ids = torch.log_softmax(logits, dim=-1).topk(k, dim=-1)
-        return ids, values
-
-
 def _make_step_batch(
-    req_lengths: list[int],
-    logits_per_req: list[int],
-    *,
-    num_admitted_draft_tokens: Any = None,
+    req_lengths: list[int], logits_per_req: list[int]
 ) -> SimpleNamespace:
     q_locs = np.zeros(len(req_lengths) + 1, dtype=np.int32)
     np.cumsum(req_lengths, out=q_locs[1:])
     cu_logits = np.zeros(len(logits_per_req) + 1, dtype=np.int32)
     np.cumsum(logits_per_req, out=cu_logits[1:])
-    total = int(q_locs[-1])
     return SimpleNamespace(
         req_ids=[f"req-{i}" for i in range(len(req_lengths))],
         query_start_loc_np=q_locs,
         cu_num_logits_np=cu_logits,
         num_computed_tokens_np=np.zeros(len(req_lengths), dtype=np.int32),
-        num_admitted_draft_tokens=num_admitted_draft_tokens,
-        input_ids=torch.arange(total, dtype=torch.int32),
+        input_ids=torch.arange(int(q_locs[-1]), dtype=torch.int32),
     )
 
 
-def _sample_rows(hidden: torch.Tensor, batch: SimpleNamespace) -> torch.Tensor:
+def _sample_logits_for_batch(
+    hidden: torch.Tensor, lm_head: SimpleNamespace, batch: SimpleNamespace
+) -> torch.Tensor:
     parts = [
         hidden[
             int(batch.query_start_loc_np[i + 1])
@@ -1073,11 +1028,21 @@ def _sample_rows(hidden: torch.Tensor, batch: SimpleNamespace) -> torch.Tensor:
         for i in range(len(batch.req_ids))
         if int(batch.cu_num_logits_np[i + 1] - batch.cu_num_logits_np[i]) > 0
     ]
-    return torch.cat(parts, dim=0)
+    raw = torch.cat(parts, dim=0).float() @ lm_head.weight.float().T
+    if lm_head.bias is not None:
+        raw = raw + lm_head.bias.float()
+    # Strided vocab-padded view matching VocabParallelEmbedding padding.
+    padded = torch.full((raw.shape[0], raw.shape[1] + 16), float("-inf"))
+    padded[:, : raw.shape[1]] = raw
+    return padded[:, : raw.shape[1]]
 
 
-def test_reuse_sample_logits_hook_decode_mixed_window_tp_and_guards(monkeypatch):
+def test_reuse_sample_logits_full_coverage_tp_lockstep_and_guards(monkeypatch):
     import vllm.envs as envs
+    from vllm.distributed.aux_output_connector.worker import (
+        InlineAuxOutputWorkerConnector,
+    )
+    from vllm.lora.layers.base import BaseLayerWithLoRA
 
     monkeypatch.setattr(
         "vllm.distributed.aux_output_connector.worker.get_pcp_group",
@@ -1089,37 +1054,31 @@ def test_reuse_sample_logits_hook_decode_mixed_window_tp_and_guards(monkeypatch)
     )
     aux_cfg = AuxOutputConfig(
         return_topk_logprobs=5,
-        object_key_prefix="reuse-hook",
+        object_key_prefix="reuse-topk",
         object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
     )
     vllm_cfg = _make_vllm_config(aux_cfg)
 
-    def _build(is_first_tp: bool, *, pad_to: int = 48):
+    def _build(is_first_tp: bool):
         monkeypatch.setattr(
             "vllm.distributed.aux_output_connector.worker.get_tp_group",
             lambda: SimpleNamespace(is_first_rank=is_first_tp),
         )
-        m, _, head = _make_lm_model(8, 32, tp_size=2, with_bias=True)
-        lp = _HookableLogitsProcessor(32, pad_to=pad_to)
-        m.logits_processor = lp  # type: ignore[assignment]
+        m, lp, head = _make_lm_model(8, 32, tp_size=2, with_bias=True)
         w = ObjectAuxOutputWorkerConnector(vllm_config=vllm_cfg, model=m)  # type: ignore[arg-type]
         w.initialize_output_storage(KVCacheConfig(0, [], []))
         return w, lp, head
 
     w0, lp0, head0 = _build(True)
-    w1, lp1, head1 = _build(False)
+    w1, lp1, _ = _build(False)
     try:
         cases = [
-            # Pure decode (4x1) with strided vocab-padded logits: 0 recompute.
+            # Pure decode (4x1): 0 recompute.
             ([1, 1, 1, 1], [1, 1, 1, 1], None, [], None),
-            # Mixed prefill + decode + prefill: recompute only 7 prefill rows.
-            ([5, 1, 4], [1, 1, 1], None, [7], None),
             # Speculative verify: 0 recompute.
             ([3, 2], [3, 2], None, [], None),
             # Decode-only window on last prompt token: 0 recompute.
             ([5], [1], {"req-0": (4, 5)}, [], [4]),
-            # Prompt-only window excluding last prompt token: 3 rows computed.
-            ([5], [1], {"req-0": (0, 3)}, [3], [0, 1, 2]),
             # Non-contiguous decode window subset: 0 recompute.
             (
                 [1, 1, 1, 1],
@@ -1128,6 +1087,10 @@ def test_reuse_sample_logits_hook_decode_mixed_window_tp_and_guards(monkeypatch)
                 [],
                 [0, 2],
             ),
+            # Mixed prefill+decode: falls back to get_top_k_tokens (all 10 rows).
+            ([5, 1, 4], [1, 1, 1], None, [10], None),
+            # Prompt-only window: falls back cleanly to get_top_k_tokens (3 rows).
+            ([5], [1], {"req-0": (0, 3)}, [3], [0, 1, 2]),
         ]
         for gen, (lens, n_logs, windows, exp_calls, exp_idx) in enumerate(cases):
             batch = _make_step_batch(lens, n_logs)
@@ -1146,17 +1109,12 @@ def test_reuse_sample_logits_hook_decode_mixed_window_tp_and_guards(monkeypatch)
             lp0.call_row_counts.clear()
             lp1.call_row_counts.clear()
 
-            s_rows = _sample_rows(hs, batch)
-            # First call simulates self.sample(); hook captures before mutation.
-            logits0 = lp0(head0, s_rows, head0.bias)
-            assert logits0 is not None
-            if logits0.shape[0] > 1:
-                assert not logits0.is_contiguous()
-            logits0.fill_(float("-inf"))
-            lp1(head1, s_rows, head1.bias)
-            # Second call simulates prompt_logprobs; one-shot hook must ignore it.
-            lp0(head0, hs[:1], head0.bias)
-            lp1(head1, hs[:1], head1.bias)
+            sample_logits = _sample_logits_for_batch(hs, head0, batch)
+            if sample_logits.shape[0] > 1:
+                assert not sample_logits.is_contiguous()
+            w0.capture_sample_logits(sample_logits, batch)  # type: ignore[arg-type]
+            w1.capture_sample_logits(None, batch)  # type: ignore[arg-type]
+            sample_logits.fill_(float("-inf"))
 
             p0 = w0.prepare_output(batch, FieldCaptureContext(hidden_states=hs))  # type: ignore[arg-type]
             p1 = w1.prepare_output(batch, FieldCaptureContext(hidden_states=hs))  # type: ignore[arg-type]
@@ -1174,40 +1132,52 @@ def test_reuse_sample_logits_hook_decode_mixed_window_tp_and_guards(monkeypatch)
             torch.testing.assert_close(p0.field_tensors_gpu[TOPK_LOGPROBS], ref_lps)
             w0._pending_outputs.clear()
 
-        # Guard checks: skip_gather (batch_sharder), adaptive_verification, BI=1.
+        # VLLM_BATCH_INVARIANT=1 skips reuse to preserve cross-chunk parity.
         b_dec = _make_step_batch([1, 1], [1, 1])
         hs_dec = torch.randn((2, 8))
         meta_g = AuxOutputConnectorMetadata(
             50, {}, {}, (), object_runs=b_dec.req_ids, object_block_size=4
         )
-        w0.begin_step(meta_g)
-        lp0.call_row_counts.clear()
-        lp0(head0, hs_dec, head0.bias, skip_gather=True)
-        w0.prepare_output(b_dec, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
-        assert lp0.call_row_counts == [2]
-        w0._pending_outputs.clear()
-
-        b_adapt = _make_step_batch([1, 1], [1, 1], num_admitted_draft_tokens=object())
-        w0.begin_step(meta_g)
-        lp0.call_row_counts.clear()
-        lp0(head0, hs_dec, head0.bias)
-        w0.prepare_output(b_adapt, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
-        assert lp0.call_row_counts == [2]
-        w0._pending_outputs.clear()
-
         monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
         w0.begin_step(meta_g)
         lp0.call_row_counts.clear()
-        lp0(head0, hs_dec, head0.bias)
+        w0.capture_sample_logits(_sample_logits_for_batch(hs_dec, head0, b_dec), b_dec)  # type: ignore[arg-type]
         w0.prepare_output(b_dec, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
         assert lp0.call_row_counts == [2]
         w0._pending_outputs.clear()
         monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
 
-        # Hook must be removed on close().
-        assert len(lp0._forward_hooks) == 1
-        w0.close()
-        assert len(lp0._forward_hooks) == 0
+        # BaseLayerWithLoRA disables reuse; object.__new__ subclasses stay safe.
+        class _LoRALP(BaseLayerWithLoRA):
+            def __init__(self, base):
+                super().__init__()
+                self.base_layer = base
+                self.org_vocab_size = base.org_vocab_size
+
+            def get_top_k_tokens(self, *args, **kwargs):
+                return self.base_layer.get_top_k_tokens(*args, **kwargs)
+
+        lm, llp, _ = _make_lm_model(8, 32, tp_size=1)
+        lm.logits_processor = _LoRALP(llp)  # type: ignore[assignment]
+        assert AuxFieldCapturer(lm, vllm_cfg).supports_sample_logits_reuse is False  # type: ignore[arg-type]
+
+        # Models that post-process logits in compute_logits disable reuse.
+        class _PostProcModel(torch.nn.Module):
+            def __init__(self, lp, head):
+                super().__init__()
+                self.logits_processor = lp
+                self.lm_head = head
+
+            def compute_logits(self, hidden_states):
+                logits = self.logits_processor(self.lm_head, hidden_states)
+                return logits * 0.5
+
+        pp_m = _PostProcModel(lp0, head0)
+        assert AuxFieldCapturer(pp_m, vllm_cfg).supports_sample_logits_reuse is False
+
+        bare = object.__new__(InlineAuxOutputWorkerConnector)
+        bare._step_metadata = None
+        assert bare.prepare_output(b_dec) is None  # type: ignore[arg-type]
     finally:
         w0.close()
         w1.close()
