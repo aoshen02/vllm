@@ -557,7 +557,7 @@ class PackedIpcConsumer:
                 self._buf = torch.empty(
                     0, dtype=torch.uint8, device=f"cuda:{self._device_index}"
                 )
-            self._unpacker = _Unpacker(chunk_capacity, views=False)
+            self._unpacker = _Unpacker(chunk_capacity, views=True)
         assert self._buf is not None
         unpacker = self._unpacker
         unpacker.feed(
