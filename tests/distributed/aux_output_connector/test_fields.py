@@ -997,3 +997,217 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
         assert torch.equal(got_hidden, hidden[3:6])
     finally:
         worker.close()
+
+
+class _HookableLogitsProcessor(torch.nn.Module):
+    def __init__(self, org_vocab_size: int, *, pad_to: int | None = None) -> None:
+        super().__init__()
+        self.org_vocab_size = org_vocab_size
+        self._pad_to = pad_to or org_vocab_size
+        self.call_row_counts: list[int] = []
+
+    def forward(
+        self,
+        lm_head: Any,
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None = None,
+        skip_gather: bool = False,
+    ) -> torch.Tensor | None:
+        if skip_gather:
+            return hidden_states.float() @ lm_head.weight.float().T
+        raw = hidden_states.float() @ lm_head.weight.float().T
+        if embedding_bias is not None:
+            raw = raw + embedding_bias.float()
+        if self._pad_to > self.org_vocab_size:
+            buf = torch.full((raw.shape[0], self._pad_to), float("-inf"))
+            buf[:, : self.org_vocab_size] = raw
+            return buf[:, : self.org_vocab_size]
+        return raw
+
+    def get_top_k_tokens(
+        self,
+        lm_head: Any,
+        hidden_states: torch.Tensor,
+        k: int,
+        embedding_bias: torch.Tensor | None = None,
+        *,
+        return_log_probs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert return_log_probs is True
+        self.call_row_counts.append(len(hidden_states))
+        logits = self.forward(lm_head, hidden_states, embedding_bias)
+        assert logits is not None
+        values, ids = torch.log_softmax(logits, dim=-1).topk(k, dim=-1)
+        return ids, values
+
+
+def _make_step_batch(
+    req_lengths: list[int],
+    logits_per_req: list[int],
+    *,
+    num_admitted_draft_tokens: Any = None,
+) -> SimpleNamespace:
+    q_locs = np.zeros(len(req_lengths) + 1, dtype=np.int32)
+    np.cumsum(req_lengths, out=q_locs[1:])
+    cu_logits = np.zeros(len(logits_per_req) + 1, dtype=np.int32)
+    np.cumsum(logits_per_req, out=cu_logits[1:])
+    total = int(q_locs[-1])
+    return SimpleNamespace(
+        req_ids=[f"req-{i}" for i in range(len(req_lengths))],
+        query_start_loc_np=q_locs,
+        cu_num_logits_np=cu_logits,
+        num_computed_tokens_np=np.zeros(len(req_lengths), dtype=np.int32),
+        num_admitted_draft_tokens=num_admitted_draft_tokens,
+        input_ids=torch.arange(total, dtype=torch.int32),
+    )
+
+
+def _sample_rows(hidden: torch.Tensor, batch: SimpleNamespace) -> torch.Tensor:
+    parts = [
+        hidden[
+            int(batch.query_start_loc_np[i + 1])
+            - int(batch.cu_num_logits_np[i + 1] - batch.cu_num_logits_np[i]) : int(
+                batch.query_start_loc_np[i + 1]
+            )
+        ]
+        for i in range(len(batch.req_ids))
+        if int(batch.cu_num_logits_np[i + 1] - batch.cu_num_logits_np[i]) > 0
+    ]
+    return torch.cat(parts, dim=0)
+
+
+def test_reuse_sample_logits_hook_decode_mixed_window_tp_and_guards(monkeypatch):
+    import vllm.envs as envs
+
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+    aux_cfg = AuxOutputConfig(
+        return_topk_logprobs=5,
+        object_key_prefix="reuse-hook",
+        object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+    )
+    vllm_cfg = _make_vllm_config(aux_cfg)
+
+    def _build(is_first_tp: bool, *, pad_to: int = 48):
+        monkeypatch.setattr(
+            "vllm.distributed.aux_output_connector.worker.get_tp_group",
+            lambda: SimpleNamespace(is_first_rank=is_first_tp),
+        )
+        m, _, head = _make_lm_model(8, 32, tp_size=2, with_bias=True)
+        lp = _HookableLogitsProcessor(32, pad_to=pad_to)
+        m.logits_processor = lp  # type: ignore[assignment]
+        w = ObjectAuxOutputWorkerConnector(vllm_config=vllm_cfg, model=m)  # type: ignore[arg-type]
+        w.initialize_output_storage(KVCacheConfig(0, [], []))
+        return w, lp, head
+
+    w0, lp0, head0 = _build(True)
+    w1, lp1, head1 = _build(False)
+    try:
+        cases = [
+            # Pure decode (4x1) with strided vocab-padded logits: 0 recompute.
+            ([1, 1, 1, 1], [1, 1, 1, 1], None, [], None),
+            # Mixed prefill + decode + prefill: recompute only 7 prefill rows.
+            ([5, 1, 4], [1, 1, 1], None, [7], None),
+            # Speculative verify: 0 recompute.
+            ([3, 2], [3, 2], None, [], None),
+            # Decode-only window on last prompt token: 0 recompute.
+            ([5], [1], {"req-0": (4, 5)}, [], [4]),
+            # Prompt-only window excluding last prompt token: 3 rows computed.
+            ([5], [1], {"req-0": (0, 3)}, [3], [0, 1, 2]),
+            # Non-contiguous decode window subset: 0 recompute.
+            (
+                [1, 1, 1, 1],
+                [1, 1, 1, 1],
+                {"req-0": (0, 1), "req-1": (0, 0), "req-2": (0, 1), "req-3": (0, 0)},
+                [],
+                [0, 2],
+            ),
+        ]
+        for gen, (lens, n_logs, windows, exp_calls, exp_idx) in enumerate(cases):
+            batch = _make_step_batch(lens, n_logs)
+            hs = torch.randn((int(batch.query_start_loc_np[-1]), 8))
+            meta = AuxOutputConnectorMetadata(
+                gen,
+                {},
+                {},
+                (),
+                object_runs=batch.req_ids,
+                object_block_size=4,
+                object_windows=windows,
+            )
+            w0.begin_step(meta)
+            w1.begin_step(meta)
+            lp0.call_row_counts.clear()
+            lp1.call_row_counts.clear()
+
+            s_rows = _sample_rows(hs, batch)
+            # First call simulates self.sample(); hook captures before mutation.
+            logits0 = lp0(head0, s_rows, head0.bias)
+            assert logits0 is not None
+            if logits0.shape[0] > 1:
+                assert not logits0.is_contiguous()
+            logits0.fill_(float("-inf"))
+            lp1(head1, s_rows, head1.bias)
+            # Second call simulates prompt_logprobs; one-shot hook must ignore it.
+            lp0(head0, hs[:1], head0.bias)
+            lp1(head1, hs[:1], head1.bias)
+
+            p0 = w0.prepare_output(batch, FieldCaptureContext(hidden_states=hs))  # type: ignore[arg-type]
+            p1 = w1.prepare_output(batch, FieldCaptureContext(hidden_states=hs))  # type: ignore[arg-type]
+            assert p0 is not None and p1 is None
+            assert lp0.call_row_counts == exp_calls
+            assert lp1.call_row_counts == exp_calls
+
+            full = hs @ head0.weight.T + head0.bias
+            ref_lps, ref_ids = torch.log_softmax(full, dim=-1).topk(5, dim=-1)
+            if exp_idx is not None:
+                ref_ids, ref_lps = ref_ids[exp_idx], ref_lps[exp_idx]
+            assert torch.equal(
+                p0.field_tensors_gpu[TOPK_TOKEN_IDS], ref_ids.to(torch.int32)
+            )
+            torch.testing.assert_close(p0.field_tensors_gpu[TOPK_LOGPROBS], ref_lps)
+            w0._pending_outputs.clear()
+
+        # Guard checks: skip_gather (batch_sharder), adaptive_verification, BI=1.
+        b_dec = _make_step_batch([1, 1], [1, 1])
+        hs_dec = torch.randn((2, 8))
+        meta_g = AuxOutputConnectorMetadata(
+            50, {}, {}, (), object_runs=b_dec.req_ids, object_block_size=4
+        )
+        w0.begin_step(meta_g)
+        lp0.call_row_counts.clear()
+        lp0(head0, hs_dec, head0.bias, skip_gather=True)
+        w0.prepare_output(b_dec, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
+        assert lp0.call_row_counts == [2]
+        w0._pending_outputs.clear()
+
+        b_adapt = _make_step_batch([1, 1], [1, 1], num_admitted_draft_tokens=object())
+        w0.begin_step(meta_g)
+        lp0.call_row_counts.clear()
+        lp0(head0, hs_dec, head0.bias)
+        w0.prepare_output(b_adapt, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
+        assert lp0.call_row_counts == [2]
+        w0._pending_outputs.clear()
+
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        w0.begin_step(meta_g)
+        lp0.call_row_counts.clear()
+        lp0(head0, hs_dec, head0.bias)
+        w0.prepare_output(b_dec, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
+        assert lp0.call_row_counts == [2]
+        w0._pending_outputs.clear()
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+
+        # Hook must be removed on close().
+        assert len(lp0._forward_hooks) == 1
+        w0.close()
+        assert len(lp0._forward_hooks) == 0
+    finally:
+        w0.close()
+        w1.close()

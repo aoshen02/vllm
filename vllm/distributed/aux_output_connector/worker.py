@@ -361,6 +361,7 @@ class AuxOutputWorkerConnector(ABC):
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
     _pcp_manager: PCPManager | None = None
+    _reuse_sample_logits: bool = True
 
     def __init__(
         self,
@@ -505,13 +506,20 @@ class AuxOutputWorkerConnector(ABC):
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
         slices = self._capture_slices(input_batch)
-        capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
+        capture_ctx = replace(
+            capture_ctx or FieldCaptureContext(),
+            row_slices=slices,
+            input_batch=input_batch,
+        )
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
-        if self._field_capturer is not None and slices != []:
-            field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
-                num_rows, capture_ctx
-            )
+        if self._field_capturer is not None:
+            if slices != []:
+                field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
+                    num_rows, capture_ctx
+                )
+            else:
+                self._field_capturer.begin_step(False)
         if not self._owns_output():
             return None
         routed_experts_gpu = (
@@ -558,6 +566,8 @@ class AuxOutputWorkerConnector(ABC):
         deferred to that step's process_output.
         """
         self._step_metadata = metadata
+        if self._field_capturer is not None:
+            self._field_capturer.begin_step(metadata is not None)
         if not self._owns_output() or metadata is None:
             return
         assert not metadata.requests.keys() & metadata.finished_requests, (
@@ -591,6 +601,8 @@ class AuxOutputWorkerConnector(ABC):
         self._pcp_manager.restore_buffer(self._capturer.device_buffer)
 
     def close(self) -> None:
+        if self._field_capturer is not None:
+            self._field_capturer.close()
         with self._lock:
             self._pending_outputs.clear()
             if self._pinned_slabs is not None:
@@ -924,7 +936,10 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         config = self._vllm_config.aux_output_config
         if config.aux_fields:
             capturer = AuxFieldCapturer(
-                self._model, self._vllm_config, is_output_rank=is_output_rank
+                self._model,
+                self._vllm_config,
+                is_output_rank=is_output_rank,
+                reuse_sample_logits=self._reuse_sample_logits,
             )
             if capturer.has_fields:
                 self._field_capturer = capturer
@@ -1149,6 +1164,19 @@ def get_aux_output_connector(
     return cls(model=model, vllm_config=vllm_config, pcp_manager=pcp_manager)
 
 
+def _can_reuse_sample_logits(runner: Any) -> bool:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    model_state = getattr(runner, "model_state", None)
+    return (
+        getattr(runner, "batch_sharder", None) is None
+        and getattr(type(model_state), "select_sample_hidden_states", None)
+        is ModelState.select_sample_hidden_states
+        and getattr(type(model_state), "compute_sample_logits", None)
+        is ModelState.compute_sample_logits
+    )
+
+
 def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
     """Create and bind the runner's AuxOutput connector once enabled."""
     connector = runner.aux_output_connector
@@ -1156,6 +1184,7 @@ def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
         connector = get_aux_output_connector(
             runner.model, runner.vllm_config, getattr(runner, "pcp_manager", None)
         )
+        connector._reuse_sample_logits = _can_reuse_sample_logits(runner)
         runner.aux_output_connector = connector
         if connector.uses_aux_hidden_states:
             runner.use_aux_hidden_state_outputs = True
