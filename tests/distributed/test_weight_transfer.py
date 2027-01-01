@@ -2243,7 +2243,7 @@ def _packed_ipc_engine(monkeypatch, bufs: list[torch.Tensor]):
 
     monkeypatch.setattr(packed_mod, "rebuild_cuda_tensor", lambda *a: bufs[a[0]])
     monkeypatch.setattr(reload_mod, "start_reload", lambda model: None)
-    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args: None)
+    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args, **kwargs: None)
     model = MagicMock(spec=torch.nn.Module)
     model.load_weights = MagicMock()
     engine = IPCWeightTransferEngine(
@@ -2477,6 +2477,11 @@ class TestTrainerClients:
         with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
             client.finish_weight_update(baseline=baseline)
         assert captured["json"] == {"baseline": baseline}
+
+        draft_baseline = {"draft:dp0:pp0:pcp0:tp0:w": "0" * 64}
+        with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:w"):
+            client.finish_weight_update(baseline=draft_baseline, model="draft")
+        assert captured["json"] == {"baseline": draft_baseline, "model": "draft"}
 
 
 class TestTrainerManagedPause:
@@ -3679,7 +3684,7 @@ def mx_worker(mx_client, monkeypatch):
     worker.weight_transfer_engine = _make_modelexpress_engine()
     worker.vllm_config = worker.weight_transfer_engine.vllm_config
     worker._weight_update_active = False
-    worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
@@ -3991,3 +3996,109 @@ def test_inproc_receive_weights_clones_only_on_layerwise_fallback(monkeypatch):
     ):
         assert got_name == exp_name
         assert got_tensor.data_ptr() == exp_tensor.data_ptr()
+
+
+def test_sparse_nccl_draft_weight_update(monkeypatch):
+    """SparseNCCL supports retargeting to a draft model without using target's plan."""
+    from vllm.distributed.weight_transfer.sparse_nccl_engine import (
+        SparseNCCLTrainerWeightTransferEngine,
+        SparseNCCLWeightTransferEngine,
+        SparseNCCLWeightTransferUpdateInfo,
+        SparseWeightPatch,
+    )
+
+    assert SparseNCCLWeightTransferEngine.supports_draft_weight_update is True
+
+    class _SimpleModel(torch.nn.Module):
+        def __init__(self, fill: float) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.full((4,), fill), requires_grad=False)
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                if name == "w":
+                    mask = ~torch.isnan(tensor)
+                    self.w.data[mask] = tensor[mask]
+
+    dev = (
+        torch.device("cuda:0")
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    target = _SimpleModel(1.0).to(dev)
+    draft = _SimpleModel(2.0).to(dev)
+    engine = SparseNCCLWeightTransferEngine(
+        config=WeightTransferConfig(backend="sparse_nccl"),
+        vllm_config=create_mock_vllm_config(),
+        device=dev,
+        model=target,
+    )
+    # Attach a fake target plan + communicator that populates broadcast buffers.
+    broadcast_payloads = [
+        torch.tensor([1, 3], dtype=torch.int32, device=dev),
+        torch.tensor([9.0, 11.0], dtype=torch.float32, device=dev),
+    ]
+
+    class _FakeGroup:
+        device = dev
+
+        def broadcast(self, tensor, src=0, stream=None):
+            del src, stream
+            tensor.copy_(broadcast_payloads.pop(0))
+
+    engine.model_update_group = _FakeGroup()
+    sentinel_plan = object()
+    engine._plan = sentinel_plan  # type: ignore[assignment]
+
+    engine.set_weight_update_target(draft, engine.model_config)
+    engine.start_weight_update()
+    engine.receive_weights(
+        SparseNCCLWeightTransferUpdateInfo(
+            names=["w"],
+            dtype_names=["float32"],
+            shapes=[[4]],
+            num_updates_list=[2],
+            wire_batch_bytes=1024,
+        )
+    )
+    engine.finish_weight_update()
+    engine.reset_weight_update_target()
+
+    assert torch.equal(draft.w.cpu(), torch.tensor([2.0, 9.0, 2.0, 11.0]))
+    assert torch.equal(target.w.cpu(), torch.full((4,), 1.0))
+    assert engine._plan is sentinel_plan
+
+    # Trainer-side send_weights(is_draft=True) calls start_draft_weight_update
+    # and bypasses the target manifest check.
+    events: list[str] = []
+
+    class _FakeClient:
+        def start_weight_update(self):
+            events.append("start_target")
+
+        def start_draft_weight_update(self):
+            events.append("start_draft")
+
+        def finish_weight_update(self):
+            events.append("finish")
+
+    trainer = object.__new__(SparseNCCLTrainerWeightTransferEngine)
+    trainer.client = _FakeClient()  # type: ignore[assignment]
+    trainer.is_sender = True
+    trainer.model_update_group = object()  # type: ignore[assignment]
+    trainer._plan_manifest = {"target_only": (torch.float32, (4,))}  # type: ignore[assignment]
+    trainer._pause_for_update = lambda: nullcontext()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        trainer,
+        "_broadcast_chunk",
+        lambda patches: events.append(f"bcast:{patches[0].name}"),
+    )
+
+    patch = SparseWeightPatch(
+        name="draft_only.w",
+        indices=torch.tensor([0], dtype=torch.int32),
+        values=torch.tensor([5.0], dtype=torch.float32),
+        full_shape=(4,),
+    )
+    trainer.send_weights([patch], is_draft=True)
+    assert events == ["start_draft", "bcast:draft_only.w", "finish"]
