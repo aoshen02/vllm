@@ -2081,7 +2081,7 @@ class Worker(WorkerBase):
                 else:
                     touched[id(module)] = module
             elif isinstance((buf := getattr(module, f"_{attr}", None)), torch.Tensor):
-                # Runtime-only kv_cache_dtype="fp8" exposes _k_scale/_v_scale buffers directly.
+                # Runtime kv_cache_dtype="fp8" exposes _k_scale/_v_scale directly.
                 buf.data.fill_(val)
                 if hasattr(module, f"_{attr}_float"):
                     setattr(module, f"_{attr}_float", val)
