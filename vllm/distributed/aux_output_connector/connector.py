@@ -189,12 +189,27 @@ def create_aux_output_scheduler_connector(
     vllm_config: VllmConfig, kv_cache_manager: KVCacheManager
 ) -> AuxOutputSchedulerConnector:
     """The scheduler connector of the instance's delivery: objects when
-    `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
-    key_prefix = vllm_config.aux_output_config.object_key_prefix
-    if key_prefix is not None:
-        return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
+    `AuxOutputConfig.object_key_prefix` is set, streamed plugin outputs when
+    `AuxOutputConfig.stream_inline` is set, else inline R3 rows."""
+    aux_cfg = vllm_config.aux_output_config
+    if aux_cfg.object_key_prefix is not None:
+        return ObjectAuxOutputSchedulerConnector(
+            kv_cache_manager, aux_cfg.object_key_prefix
+        )
+    if aux_cfg.stream_inline:
+        return StreamAuxOutputSchedulerConnector(kv_cache_manager)
     num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
     return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
+
+
+def merge_aux_outputs(
+    chunks: Sequence[dict[str, np.ndarray]],
+) -> dict[str, np.ndarray]:
+    """Concatenate per-step plugin auxiliary output dicts along the token axis."""
+    if len(chunks) == 1:
+        return chunks[0]
+    keys = dict.fromkeys(k for chunk in chunks for k in chunk)
+    return {k: np.concatenate([c[k] for c in chunks if k in c], axis=0) for k in keys}
 
 
 AuxObject = tuple[str, int, int]
@@ -235,6 +250,7 @@ class AuxOutputConnectorMetadata:
 class AuxRequestOutput:
     token_start: int
     rows: np.ndarray
+    aux_outputs: dict[str, np.ndarray] | None = None
 
 
 class AuxOutputSchedulerConnector(ABC):
@@ -292,6 +308,16 @@ class AuxOutputSchedulerConnector(ABC):
         output: dict[str, AuxRequestOutput] | None,
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
+
+    def take_aux_outputs(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool = True,
+    ) -> dict[str, np.ndarray] | None:
+        """Return inline streamed plugin auxiliary tensors for one step."""
+        return None
 
     @abstractmethod
     def request_finished(self, request: Request) -> None:
@@ -900,3 +926,69 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.in_worker = False
         if clear_dropped:
             self._dropped.clear()
+
+
+class StreamAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
+    """Stream per-step plugin auxiliary tensors inline on `RequestOutput`."""
+
+    def __init__(self, kv_cache_manager: KVCacheManager) -> None:
+        super().__init__(kv_cache_manager)
+        self._pending: dict[str, list[dict[str, np.ndarray]]] = {}
+
+    def build_connector_meta(
+        self,
+        scheduler_output: SchedulerOutput,
+        requests: dict[str, Request],
+    ) -> AuxOutputConnectorMetadata:
+        return self._take_metadata({}, {})
+
+    def max_cache_hit(self, request: Request) -> int:
+        return request.num_tokens - 1
+
+    def cap_external_hit(
+        self, request: Request, num_local: int, num_external: int
+    ) -> int:
+        return num_external
+
+    def request_loading(self, request: Request, num_tokens: int) -> None:
+        """Streamed plugin outputs do not restrict KV loads."""
+
+    def take_output(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+    ) -> np.ndarray | None:
+        return None
+
+    def take_aux_outputs(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool = True,
+    ) -> dict[str, np.ndarray] | None:
+        req_id = request.request_id
+        if (
+            output is not None
+            and (req_out := output.get(req_id)) is not None
+            and req_out.aux_outputs
+        ):
+            self._pending.setdefault(req_id, []).append(req_out.aux_outputs)
+        if not emit:
+            return None
+        chunks = self._pending.pop(req_id, None)
+        return merge_aux_outputs(chunks) if chunks else None
+
+    def request_finished(self, request: Request) -> None:
+        self._pending.pop(request.request_id, None)
+
+    def objects_dropped(self, keys: list[str] | None) -> None:
+        """No objects are written."""
+
+    def loads_failed(self, request_ids: set[str]) -> None:
+        for req_id in request_ids:
+            self._pending.pop(req_id, None)
+
+    def reset(self, *, clear_dropped: bool = True) -> None:
+        super().reset(clear_dropped=clear_dropped)
+        self._pending.clear()

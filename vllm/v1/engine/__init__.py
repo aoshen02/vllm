@@ -370,6 +370,8 @@ class EngineCoreOutput(
     # Prefill work still to compute for this request, while it prefills.
     # Appended last for `array_like` compatibility.
     remaining_prefill_tokens: int | None = None
+    # Incremental inline plugin auxiliary outputs; appended last for array_like.
+    aux_outputs: dict[str, np.ndarray] | None = None
 
     @property
     def finished(self) -> bool:

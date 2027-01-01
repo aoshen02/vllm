@@ -1135,15 +1135,112 @@ def configure_hidden_state_layers(
         model.set_aux_hidden_state_layers(layers)
 
 
+class StreamAuxOutputWorkerConnector(AuxOutputWorkerConnector):
+    """Stateless per-step inline streamer for plugin auxiliary outputs."""
+
+    _EMPTY_ROWS = np.empty(0)
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        model: torch.nn.Module,
+        pcp_manager: PCPManager | None = None,
+    ) -> None:
+        super().__init__(vllm_config=vllm_config, model=model, pcp_manager=pcp_manager)
+        self._capture_mode = vllm_config.aux_output_config.capture_mode
+        self._active = False
+
+    def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
+        if not get_pp_group().is_last_rank:
+            return
+        is_output_rank = self._is_output_rank()
+        capturer = AuxFieldCapturer(
+            self._model, self._vllm_config, is_output_rank=is_output_rank
+        )
+        if capturer.has_fields:
+            self._field_capturer = capturer
+        self._active = is_output_rank
+
+    def _owns_output(self) -> bool:
+        return self._active
+
+    def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
+        if self._capture_mode != "decode_only":
+            return None
+        selected: list[slice] = []
+        for i in range(len(input_batch.req_ids)):
+            lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
+            skip = int(input_batch.prefill_len_np[i]) - int(
+                input_batch.num_computed_tokens_np[i]
+            )
+            lo += max(0, skip)
+            if lo < hi:
+                if selected and selected[-1].stop == lo:
+                    selected[-1] = slice(selected[-1].start, hi)
+                else:
+                    selected.append(slice(lo, hi))
+        num_rows = int(input_batch.query_start_loc_np[len(input_batch.req_ids)])
+        return None if selected == [slice(0, num_rows)] else selected
+
+    def _track_output(self, pending: PendingAuxOutput) -> None:
+        """Stateless streamer tracks no per-request buffers."""
+
+    def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+        with self._lock:
+            if not self._active or pending not in self._pending_outputs:
+                return {}
+            try:
+                if not pending.field_arrays or pending.copy_slices == []:
+                    return {}
+                captured = (
+                    np.concatenate(
+                        [np.arange(s.start, s.stop) for s in pending.copy_slices]
+                    )
+                    if pending.copy_slices
+                    else None
+                )
+                outputs: dict[str, AuxRequestOutput] = {}
+                for request_id, token_start, _, _, kept in pending.kept_slices():
+                    selected = kept
+                    if captured is not None:
+                        lo = int(np.searchsorted(captured, kept.start))
+                        hi = int(np.searchsorted(captured, kept.stop))
+                        selected = slice(lo, hi)
+                    if selected.stop > selected.start:
+                        outputs[request_id] = AuxRequestOutput(
+                            token_start,
+                            self._EMPTY_ROWS,
+                            aux_outputs={
+                                k: v[selected].copy()
+                                for k, v in pending.field_arrays.items()
+                            },
+                        )
+                return outputs
+            finally:
+                self._pending_outputs.remove(pending)
+                pending.field_tensors_gpu.clear()
+
+    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
+        self._generation = metadata.generation
+
+    def _close_output_storage(self) -> None:
+        self._active = False
+
+
 def get_aux_output_connector(
     model: torch.nn.Module,
     vllm_config: VllmConfig,
     pcp_manager: PCPManager | None = None,
 ) -> AuxOutputWorkerConnector:
     """The worker connector of the instance's delivery: objects when
-    `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
-    if vllm_config.aux_output_config.object_key_prefix is not None:
+    `AuxOutputConfig.object_key_prefix` is set, streamed plugin outputs when
+    `AuxOutputConfig.stream_inline` is set, else inline R3 rows."""
+    aux_cfg = vllm_config.aux_output_config
+    if aux_cfg.object_key_prefix is not None:
         cls: type[AuxOutputWorkerConnector] = ObjectAuxOutputWorkerConnector
+    elif aux_cfg.stream_inline:
+        cls = StreamAuxOutputWorkerConnector
     else:
         cls = InlineAuxOutputWorkerConnector
     return cls(model=model, vllm_config=vllm_config, pcp_manager=pcp_manager)
