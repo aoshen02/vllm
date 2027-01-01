@@ -162,7 +162,7 @@ class SparseNCCLWeightTransferEngine(
 
     init_info_cls = NCCLWeightTransferInitInfo
     update_info_cls = SparseNCCLWeightTransferUpdateInfo
-    supports_draft_weight_update = False
+    supports_draft_weight_update = True
 
     def __init__(
         self,
@@ -432,28 +432,42 @@ class SparseNCCLTrainerWeightTransferEngine(
 
         return engine
 
-    def send_weights(self, patches: Iterable[SparseWeightPatch] | None = None) -> None:
+    def send_weights(
+        self,
+        patches: Iterable[SparseWeightPatch] | None = None,
+        *,
+        is_draft: bool = False,
+    ) -> None:
         """Broadcast one sparse update through a one-shot lifecycle."""
-        patches = self._prepare_patches(patches)
+        patches = self._prepare_patches(patches, is_draft=is_draft)
         if not patches:
             return
 
         with self._pause_for_update():
-            self.client.start_weight_update()
+            if is_draft:
+                self.client.start_draft_weight_update()
+            else:
+                self.client.start_weight_update()
             self._broadcast_chunk(patches)
             self.client.finish_weight_update()
 
     def send_weight_chunk(
-        self, patches: Iterable[SparseWeightPatch] | None = None
+        self,
+        patches: Iterable[SparseWeightPatch] | None = None,
+        *,
+        is_draft: bool = False,
     ) -> None:
         """Broadcast one chunk inside a caller-owned weight update lifecycle."""
-        patches = self._prepare_patches(patches)
+        patches = self._prepare_patches(patches, is_draft=is_draft)
         if not patches:
             return
         self._broadcast_chunk(patches)
 
     def _prepare_patches(
-        self, patches: Iterable[SparseWeightPatch] | None
+        self,
+        patches: Iterable[SparseWeightPatch] | None,
+        *,
+        is_draft: bool = False,
     ) -> list[SparseWeightPatch]:
         if not self.is_sender:
             return []
@@ -465,7 +479,7 @@ class SparseNCCLTrainerWeightTransferEngine(
             raise RuntimeError("trainer_init() must be called before sending weights.")
         for patch in prepared:
             self._validate_patch(patch)
-        if self._plan_manifest is not None:
+        if not is_draft and self._plan_manifest is not None:
             check_manifest(
                 self._plan_manifest,
                 (
