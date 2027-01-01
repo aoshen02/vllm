@@ -4,7 +4,8 @@
 
 import pickle
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar, Self
+from functools import partial
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import pybase64 as base64
 import torch
@@ -24,6 +25,15 @@ from vllm.distributed.weight_transfer.base import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.model_loader.reload import LoadPlan
+from vllm.distributed.weight_transfer.base import ParamMeta
+from vllm.distributed.weight_transfer.nccl_common import (
+    Manifest,
+    build_manifest,
+    check_manifest,
+    metadata_payload,
+    parse_metadata,
+)
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     PackedIpcConsumer,
@@ -37,6 +47,8 @@ class IPCWeightTransferInitInfo(WeightTransferInitInfo):
     `packed` here at the handshake."""
 
     packed: bool = False
+    use_load_plan: bool = False
+    metadata: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -47,6 +59,7 @@ class IPCTrainerInitInfo(TrainerInitInfo):
     backend: ClassVar[str] = "ipc"
     packed: bool = False
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
+    use_load_plan: bool = False
 
 
 @dataclass
@@ -118,6 +131,10 @@ class IPCWeightTransferEngine(
     This implementation uses CUDA IPC to transfer weights from the trainer (rank 0)
     to all inference workers in a process group. IPC handles are used to share
     memory between processes on the same node.
+
+    For rank-local parameter subsets (e.g. EP-local MoE experts), callers may
+    pass `update_info: list[dict]` to `update_weights`; `GPUWorker._local_update_info`
+    selects each worker's entry at `data_parallel_index * world_size + rank`.
     """
 
     # Define backend-specific dataclass types
@@ -136,6 +153,9 @@ class IPCWeightTransferEngine(
         self.packed = False
         # The current packed transfer, between start and finish.
         self._packed_consumer: PackedIpcConsumer | None = None
+        self._plan_manifest: Manifest | None = None
+        self._plan_metadata: list[ParamMeta] | None = None
+        self._plan: LoadPlan | None = None
 
     def _local_gpu(self) -> tuple[str, int]:
         """This worker's GPU UUID and device index, for rebuilding handles."""
@@ -151,13 +171,39 @@ class IPCWeightTransferEngine(
             init_info: IPC initialization info (carries `packed`).
 
         """
+        from vllm.model_executor.model_loader.reload import check_plannable
+
         self.packed = init_info.packed
+        self._plan = self._plan_metadata = self._plan_manifest = None
+        if init_info.use_load_plan:
+            if not init_info.metadata:
+                raise ValueError(
+                    "IPC weight transfer: use_load_plan needs the trainer's "
+                    "metadata in the init info"
+                )
+            check_plannable(self._default_model)
+            self._plan_metadata = parse_metadata(init_info.metadata)
+            self._plan_manifest = build_manifest(self._plan_metadata)
 
     def start_weight_update(self) -> None:
         """Begin reloading the incoming checkpoint weights."""
-        from vllm.model_executor.model_loader.reload import start_reload
+        from vllm.model_executor.model_loader.reload import plan_loads, start_reload
 
         start_reload(self.model)
+        if (
+            self._plan_metadata is not None
+            and self._plan is None
+            and self.model is self._default_model
+        ):
+            try:
+                self._plan = plan_loads(self.model, self._plan_metadata)
+            except Exception as e:
+                self._plan_metadata = self._plan_manifest = None
+                e.add_note(
+                    "IPC weight transfer: load planning failed after "
+                    "start_reload; later updates use load_weights"
+                )
+                raise
         if self.packed:
             gpu_uuid, device_index = self._local_gpu()
             self._packed_consumer = PackedIpcConsumer(device_index, gpu_uuid)
@@ -169,7 +215,12 @@ class IPCWeightTransferEngine(
         consumer, self._packed_consumer = self._packed_consumer, None
         if consumer is not None:
             consumer.close()  # raises if the transfer was cut short
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def receive_weights(self, update_info: IPCWeightTransferUpdateInfo) -> None:
         """Receive weights from the trainer via CUDA IPC handles and load them.
@@ -232,10 +283,28 @@ class IPCWeightTransferEngine(
                 weight = rebuild_cuda_tensor(*list_args)
                 weights.append((name, weight))
 
-        self.model.load_weights(weights)
+        from vllm.model_executor.model_loader.reload import load_planned
+
+        plan = self._plan if self.model is self._default_model else None
+        if plan is not None:
+            assert self._plan_manifest is not None
+            check_manifest(
+                self._plan_manifest,
+                ((n, t.dtype, list(t.shape)) for n, t in weights),
+            )
+        load_weights = (
+            self.model.load_weights
+            if plan is None
+            else partial(load_planned, self.model, plan)
+        )
+        load_weights(weights)
+        if self.packed:
+            # Complete zero-copy view reads before the producer refills the IPC buffer.
+            torch.accelerator.current_stream(self.device).synchronize()
 
     def shutdown(self) -> None:
         self._packed_consumer = None
+        self._plan = self._plan_metadata = self._plan_manifest = None
 
 
 class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitInfo]):
@@ -250,7 +319,10 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     on non-senders.
 
     `packed` / `packed_buffer_size_bytes` come from `IPCTrainerInitInfo`; the
-    sender propagates `packed` to the worker at `trainer_init`.
+    sender propagates `packed` to the worker at `trainer_init`. For per-worker
+    parameter subsets without cross-rank all-gather, call `update_weights`
+    directly with `update_info: list[dict]` (dispatched per worker by
+    `GPUWorker._local_update_info`).
     """
 
     init_info_cls = IPCTrainerInitInfo
@@ -303,7 +375,13 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         # IPC needs no data-plane rendezvous. The sender ships the must-agree
         # `packed` flag so the worker decodes exactly as this trainer encodes.
         if engine.is_sender:
-            engine.client.init_weight_transfer_engine({"packed": init_info.packed})
+            worker_init: dict[str, Any] = {
+                "packed": init_info.packed,
+                "use_load_plan": init_info.use_load_plan,
+            }
+            if init_info.use_load_plan:
+                worker_init["metadata"] = metadata_payload(source.metadata)
+            engine.client.init_weight_transfer_engine(worker_init)
         return engine
 
     def send_weights(self) -> None:
