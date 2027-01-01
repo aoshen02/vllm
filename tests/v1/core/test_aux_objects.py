@@ -1355,10 +1355,9 @@ def test_unwindowed_pd_unaligned_resume_writes_private_prefix_and_marks_dropped(
     engine.close()
 
 
-def test_unwindowed_pd_skipped_blocks_before_aux_output_start_all_marked_dropped():
-    """P0-1 regression: when aux_output_start skips past intermediate blocks
-    after a mid-block resume, every skipped block in [aligned, round_up(start))
-    must be marked dropped so siblings never reference missing shared objects."""
+def test_unwindowed_pd_mid_block_resume_shares_subsequent_blocks():
+    """Mid-block resume only marks its single partial block dropped; full blocks
+    after it are written as shared objects even when aux_output_start skips ahead."""
     engine = _Engine(num_blocks=32, max_model_len=256)
     size = engine.connector._object_size
     req = _requests(["pd-skip"], 100, 64, aux_output_start=130)[0]
@@ -1368,13 +1367,43 @@ def test_unwindowed_pd_skipped_blocks_before_aux_output_start_all_marked_dropped
     engine.run()
     engine.pause()
 
-    # [96, 112), [112, 128), [128, 144) were never written as shared objects.
-    for start in range(96, 144, size):
+    # Only the single partial block [96, 112) is dropped.
+    partial_bh = req.block_hashes[(112 // _BLOCK) - 1]
+    assert partial_bh in engine.connector._dropped
+    # Subsequent full blocks [112, 128), [128, 144), [144, 160) are written shared.
+    for start in range(112, 160, size):
         bh = req.block_hashes[(start + size) // _BLOCK - 1]
-        assert bh in engine.connector._dropped
-    # [144, 160) was written as a shared object and must NOT remain dropped.
-    shared_bh = req.block_hashes[(144 + size) // _BLOCK - 1]
-    assert shared_bh not in engine.connector._dropped
+        assert bh not in engine.connector._dropped
+        assert f"{aux_salt_prefix(_PREFIX, _SALT)}{bh.hex()}" in engine.client.objects
+    # Listing starts directly at the shared block [128, 144) with no private prefix.
+    listing = engine.listings["pd-skip"]
+    assert listing[0][1] == 128
+    assert not listing[0][0].rpartition("/")[2].startswith("tail-")
+    # A full sibling stops before dropped [96, 112); an open sibling starting
+    # at 128 still hits past [96, 112) into the intact shared blocks.
+    full_sibling = _requests(["full-sibling"], 140, 1)[0]
+    assert engine.connector.max_cache_hit(full_sibling) == 96
+    open_sibling = _requests(["open-sibling"], 140, 1, aux_output_start=128)[0]
+    assert engine.connector.max_cache_hit(open_sibling) == 139
+    engine.close()
+
+
+def test_unwindowed_pd_hybrid_backoff_aligned_prompt_start_skips_private_prefix():
+    """When resume=127 and aux_output_start=128 (next block boundary), no private
+    prefix object is needed; [112, 128) is marked dropped and [128, ...) is shared."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    req = _requests(["pd-decode-128"], 128, 32, aux_output_start=128)[0]
+    req.num_computed_tokens = 127
+    engine.scheduler.kv_cache_manager.allocate_slots(req, 127)
+    engine.scheduler.add_request(req)
+    engine.run()
+    engine.pause()
+
+    listing = engine.listings["pd-decode-128"]
+    assert listing[0][1] == 128
+    assert not listing[0][0].rpartition("/")[2].startswith("tail-")
+    partial_bh = req.block_hashes[(128 // _BLOCK) - 1]
+    assert partial_bh in engine.connector._dropped
     engine.close()
 
 
@@ -1397,3 +1426,27 @@ def test_unwindowed_pd_abort_before_settle_still_marks_hashed_partial_block_drop
     sibling = _requests(["full-sibling"], 140, 1)[0]
     assert engine.connector.max_cache_hit(sibling) <= 127 - 127 % size
     engine.close()
+
+
+def test_unwindowed_pd_partial_block_dropped_immediately_before_settle():
+    """A mid-block resume must block sibling hits on its partial block as soon
+    as the block is hashed, even before any step settles."""
+    engine = _Engine(num_blocks=32, max_model_len=256)
+    # 1) Immediate mark on cap_external_hit when partial block [112, 128) is hashed.
+    req_a = _requests(["pd-a"], 128, 8, aux_output_start=127)[0]
+    assert engine.connector.cap_external_hit(req_a, 0, 127) == 127
+    sibling_a = _requests(["sib-a"], 140, 1)[0]
+    assert engine.connector.max_cache_hit(sibling_a) == 112
+
+    # 2) Unhashed partial block [96, 112) at resume=99 becomes hashed once
+    #    decode reaches 112; sibling max_cache_hit syncs it before settle!
+    engine2 = _Engine(num_blocks=32, max_model_len=256)
+    req_b = _requests(["pd-b"], 100, 32, aux_output_start=100)[0]
+    req_b.num_computed_tokens = 99
+    engine2.connector._start_run(req_b)
+    # Simulate 13 tokens decoded & hashed (crossing 112) before settle runs.
+    req_b.append_output_token_ids([0] * 13)
+    sibling_b = _requests(["sib-b"], 140, 1)[0]
+    assert engine2.connector.max_cache_hit(sibling_b) == 96
+    engine.close()
+    engine2.close()
