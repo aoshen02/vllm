@@ -997,3 +997,187 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
         assert torch.equal(got_hidden, hidden[3:6])
     finally:
         worker.close()
+
+
+def _make_step_batch(
+    req_lengths: list[int], logits_per_req: list[int]
+) -> SimpleNamespace:
+    q_locs = np.zeros(len(req_lengths) + 1, dtype=np.int32)
+    np.cumsum(req_lengths, out=q_locs[1:])
+    cu_logits = np.zeros(len(logits_per_req) + 1, dtype=np.int32)
+    np.cumsum(logits_per_req, out=cu_logits[1:])
+    return SimpleNamespace(
+        req_ids=[f"req-{i}" for i in range(len(req_lengths))],
+        query_start_loc_np=q_locs,
+        cu_num_logits_np=cu_logits,
+        num_computed_tokens_np=np.zeros(len(req_lengths), dtype=np.int32),
+        input_ids=torch.arange(int(q_locs[-1]), dtype=torch.int32),
+    )
+
+
+def _sample_logits_for_batch(
+    hidden: torch.Tensor, lm_head: SimpleNamespace, batch: SimpleNamespace
+) -> torch.Tensor:
+    parts = [
+        hidden[
+            int(batch.query_start_loc_np[i + 1])
+            - int(batch.cu_num_logits_np[i + 1] - batch.cu_num_logits_np[i]) : int(
+                batch.query_start_loc_np[i + 1]
+            )
+        ]
+        for i in range(len(batch.req_ids))
+        if int(batch.cu_num_logits_np[i + 1] - batch.cu_num_logits_np[i]) > 0
+    ]
+    raw = torch.cat(parts, dim=0).float() @ lm_head.weight.float().T
+    if lm_head.bias is not None:
+        raw = raw + lm_head.bias.float()
+    # Strided vocab-padded view matching VocabParallelEmbedding padding.
+    padded = torch.full((raw.shape[0], raw.shape[1] + 16), float("-inf"))
+    padded[:, : raw.shape[1]] = raw
+    return padded[:, : raw.shape[1]]
+
+
+def test_reuse_sample_logits_full_coverage_tp_lockstep_and_guards(monkeypatch):
+    import vllm.envs as envs
+    from vllm.distributed.aux_output_connector.worker import (
+        InlineAuxOutputWorkerConnector,
+    )
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+    aux_cfg = AuxOutputConfig(
+        return_topk_logprobs=5,
+        object_key_prefix="reuse-topk",
+        object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+    )
+    vllm_cfg = _make_vllm_config(aux_cfg)
+
+    def _build(is_first_tp: bool):
+        monkeypatch.setattr(
+            "vllm.distributed.aux_output_connector.worker.get_tp_group",
+            lambda: SimpleNamespace(is_first_rank=is_first_tp),
+        )
+        m, lp, head = _make_lm_model(8, 32, tp_size=2, with_bias=True)
+        w = ObjectAuxOutputWorkerConnector(vllm_config=vllm_cfg, model=m)  # type: ignore[arg-type]
+        w.initialize_output_storage(KVCacheConfig(0, [], []))
+        return w, lp, head
+
+    w0, lp0, head0 = _build(True)
+    w1, lp1, _ = _build(False)
+    try:
+        cases = [
+            # Pure decode (4x1): 0 recompute.
+            ([1, 1, 1, 1], [1, 1, 1, 1], None, [], None),
+            # Speculative verify: 0 recompute.
+            ([3, 2], [3, 2], None, [], None),
+            # Decode-only window on last prompt token: 0 recompute.
+            ([5], [1], {"req-0": (4, 5)}, [], [4]),
+            # Non-contiguous decode window subset: 0 recompute.
+            (
+                [1, 1, 1, 1],
+                [1, 1, 1, 1],
+                {"req-0": (0, 1), "req-1": (0, 0), "req-2": (0, 1), "req-3": (0, 0)},
+                [],
+                [0, 2],
+            ),
+            # Mixed prefill+decode: falls back to get_top_k_tokens (all 10 rows).
+            ([5, 1, 4], [1, 1, 1], None, [10], None),
+            # Prompt-only window: falls back cleanly to get_top_k_tokens (3 rows).
+            ([5], [1], {"req-0": (0, 3)}, [3], [0, 1, 2]),
+        ]
+        for gen, (lens, n_logs, windows, exp_calls, exp_idx) in enumerate(cases):
+            batch = _make_step_batch(lens, n_logs)
+            hs = torch.randn((int(batch.query_start_loc_np[-1]), 8))
+            meta = AuxOutputConnectorMetadata(
+                gen,
+                {},
+                {},
+                (),
+                object_runs=batch.req_ids,
+                object_block_size=4,
+                object_windows=windows,
+            )
+            w0.begin_step(meta)
+            w1.begin_step(meta)
+            lp0.call_row_counts.clear()
+            lp1.call_row_counts.clear()
+
+            sample_logits = _sample_logits_for_batch(hs, head0, batch)
+            if sample_logits.shape[0] > 1:
+                assert not sample_logits.is_contiguous()
+            w0.capture_sample_logits(sample_logits, batch)  # type: ignore[arg-type]
+            w1.capture_sample_logits(None, batch)  # type: ignore[arg-type]
+            sample_logits.fill_(float("-inf"))
+
+            p0 = w0.prepare_output(batch, FieldCaptureContext(hidden_states=hs))  # type: ignore[arg-type]
+            p1 = w1.prepare_output(batch, FieldCaptureContext(hidden_states=hs))  # type: ignore[arg-type]
+            assert p0 is not None and p1 is None
+            assert lp0.call_row_counts == exp_calls
+            assert lp1.call_row_counts == exp_calls
+
+            full = hs @ head0.weight.T + head0.bias
+            ref_lps, ref_ids = torch.log_softmax(full, dim=-1).topk(5, dim=-1)
+            if exp_idx is not None:
+                ref_ids, ref_lps = ref_ids[exp_idx], ref_lps[exp_idx]
+            assert torch.equal(
+                p0.field_tensors_gpu[TOPK_TOKEN_IDS], ref_ids.to(torch.int32)
+            )
+            torch.testing.assert_close(p0.field_tensors_gpu[TOPK_LOGPROBS], ref_lps)
+            w0._pending_outputs.clear()
+
+        # VLLM_BATCH_INVARIANT=1 skips reuse to preserve cross-chunk parity.
+        b_dec = _make_step_batch([1, 1], [1, 1])
+        hs_dec = torch.randn((2, 8))
+        meta_g = AuxOutputConnectorMetadata(
+            50, {}, {}, (), object_runs=b_dec.req_ids, object_block_size=4
+        )
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        w0.begin_step(meta_g)
+        lp0.call_row_counts.clear()
+        w0.capture_sample_logits(_sample_logits_for_batch(hs_dec, head0, b_dec), b_dec)  # type: ignore[arg-type]
+        w0.prepare_output(b_dec, FieldCaptureContext(hidden_states=hs_dec))  # type: ignore[arg-type]
+        assert lp0.call_row_counts == [2]
+        w0._pending_outputs.clear()
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+
+        # BaseLayerWithLoRA disables reuse; object.__new__ subclasses stay safe.
+        class _LoRALP(BaseLayerWithLoRA):
+            def __init__(self, base):
+                super().__init__()
+                self.base_layer = base
+                self.org_vocab_size = base.org_vocab_size
+
+            def get_top_k_tokens(self, *args, **kwargs):
+                return self.base_layer.get_top_k_tokens(*args, **kwargs)
+
+        lm, llp, _ = _make_lm_model(8, 32, tp_size=1)
+        lm.logits_processor = _LoRALP(llp)  # type: ignore[assignment]
+        assert AuxFieldCapturer(lm, vllm_cfg).supports_sample_logits_reuse is False  # type: ignore[arg-type]
+
+        # Models that post-process logits in compute_logits disable reuse.
+        class _PostProcModel(torch.nn.Module):
+            def __init__(self, lp, head):
+                super().__init__()
+                self.logits_processor = lp
+                self.lm_head = head
+
+            def compute_logits(self, hidden_states):
+                logits = self.logits_processor(self.lm_head, hidden_states)
+                return logits * 0.5
+
+        pp_m = _PostProcModel(lp0, head0)
+        assert AuxFieldCapturer(pp_m, vllm_cfg).supports_sample_logits_reuse is False
+
+        bare = object.__new__(InlineAuxOutputWorkerConnector)
+        bare._step_metadata = None
+        assert bare.prepare_output(b_dec) is None  # type: ignore[arg-type]
+    finally:
+        w0.close()
+        w1.close()

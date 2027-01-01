@@ -1858,6 +1858,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 hidden_states, input_batch
             )
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if self.aux_output_connector is not None and (
+                self.adaptive_verification is None or input_batch.num_draft_tokens == 0
+            ):
+                self.aux_output_connector.capture_sample_logits(logits, input_batch)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))

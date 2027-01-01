@@ -11,7 +11,10 @@ TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
+import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -36,6 +39,8 @@ class FieldCaptureContext:
     ) = None
     # The rows to snapshot; None for all of them.
     row_slices: list[slice] | None = None
+    # Pre-extracted (ids, logprobs) from sampling logits when all rows are covered.
+    sample_topk: tuple[torch.Tensor | None, torch.Tensor | None] | None = None
 
 
 def _unpack_hidden_states(
@@ -242,9 +247,85 @@ _TOPK_LOGITS_BUDGET_BYTES = 512 << 20
 _TOPK_LOGITS_BYTES_PER_ELEM = 6
 
 
+def extract_topk_from_logits(
+    logits: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract raw top-k token IDs (int32) and logprobs (float32) from full logits."""
+    from vllm.model_executor.layers.logits_processor import _topk
+    from vllm.v1.worker.gpu.sample.prompt_logprob import TOPK_MAX_ELEMENTS
+
+    compute_lps = None
+    if logits.is_cuda:
+        from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+        compute_lps = compute_token_logprobs
+
+    row_bytes = max(logits.shape[-1] * logits.element_size(), 1)
+    max_rows_budget = max(1, _TOPK_LOGITS_BUDGET_BYTES // row_bytes)
+    chunk_size = max(1, min(max_rows_budget, TOPK_MAX_ELEMENTS // max(k, 1)))
+    ids_list, lps_list = [], []
+    for start in range(0, logits.shape[0], chunk_size):
+        chunk = logits[start : start + chunk_size]
+        # FlashInfer radix top-k requires contiguous input (vocab-padded views are not).
+        if not chunk.is_contiguous():
+            chunk = chunk.contiguous()
+        values, ids = _topk(chunk, k)
+        lps = (
+            compute_lps(chunk, ids)
+            if compute_lps is not None
+            else values.float() - torch.logsumexp(chunk.float(), dim=-1, keepdim=True)
+        )
+        ids_list.append(ids.to(torch.int32))
+        lps_list.append(lps)
+    ids_out = ids_list[0] if len(ids_list) == 1 else torch.cat(ids_list, dim=0)
+    lps_out = lps_list[0] if len(lps_list) == 1 else torch.cat(lps_list, dim=0)
+    return ids_out.contiguous(), lps_out.contiguous()
+
+
+def _is_plain_compute_logits(module: torch.nn.Module) -> bool:
+    """Return True if `module.compute_logits` is absent or directly forwards to
+    `logits_processor`/`compute_logits` without post-processing logits."""
+    fn = getattr(type(module), "compute_logits", None)
+    if fn is None:
+        return True
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    except (OSError, TypeError, SyntaxError):
+        return False
+    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+        return False
+    stmts = list(tree.body[0].body)
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
+    if (len(stmts) == 1 and isinstance(stmts[0], ast.Return)) or (
+        len(stmts) == 2
+        and isinstance(stmts[0], ast.Assign)
+        and len(stmts[0].targets) == 1
+        and isinstance(stmts[0].targets[0], ast.Name)
+        and isinstance(stmts[1], ast.Return)
+        and isinstance(stmts[1].value, ast.Name)
+        and stmts[1].value.id == stmts[0].targets[0].id
+    ):
+        call = stmts[0].value
+    else:
+        return False
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr in ("logits_processor", "compute_logits")
+    )
+
+
 def _bind_topk_logprobs(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> FieldSnapshot:
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+    from vllm.model_executor.models.utils import resolve_language_model
     from vllm.v1.worker.gpu.sample.prompt_logprob import TOPK_MAX_ELEMENTS
 
     k = vllm_config.aux_output_config.return_topk_logprobs
@@ -264,6 +345,13 @@ def _bind_topk_logprobs(
     def _snapshot(
         num_rows: int, ctx: FieldCaptureContext
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+        if ctx.sample_topk is not None:
+            ids, lps = ctx.sample_topk
+            return (
+                {}
+                if ids is None or lps is None
+                else {TOPK_TOKEN_IDS: ids, TOPK_LOGPROBS: lps}
+            ), {}
         final_hidden, _ = _unpack_hidden_states(ctx)
         if final_hidden is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
@@ -271,6 +359,17 @@ def _bind_topk_logprobs(
         tensors = _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size)
         return tensors, {}
 
+    target = (
+        model
+        if getattr(model, "logits_processor", None) is not None
+        else resolve_language_model(model)
+    )
+    _snapshot.supports_sample_logits_reuse = (  # type: ignore[attr-defined]
+        not isinstance(logits_processor, BaseLayerWithLoRA)
+        and getattr(target, "opaque_head", None) is None
+        and _is_plain_compute_logits(model)
+        and (target is model or _is_plain_compute_logits(target))
+    )
     return _snapshot
 
 
@@ -295,10 +394,19 @@ class AuxFieldCapturer:
             binder = FIELD_BINDERS[name]
             if is_output_rank or getattr(binder, "tp_collective", False):
                 self._snapshots[name] = binder(model, vllm_config)
+        topk_snap = self._snapshots.get(TOPK_LOGPROBS)
+        self._supports_sample_logits_reuse = bool(
+            topk_snap is not None
+            and getattr(topk_snap, "supports_sample_logits_reuse", False)
+        )
 
     @property
     def has_fields(self) -> bool:
         return bool(self._snapshots)
+
+    @property
+    def supports_sample_logits_reuse(self) -> bool:
+        return self._supports_sample_logits_reuse
 
     def snapshot(
         self,
