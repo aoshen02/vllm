@@ -324,6 +324,10 @@ def nvfp4_swizzled_scale_to_cutedsl_mma_view(scale: torch.Tensor) -> torch.Tenso
     return mma_view
 
 
+# Cross-layer GPU cache for TRT-LLM FP4 MoE permute indices.
+_TRTLLM_FP4_PERMUTE_CACHE: dict[tuple[object, ...], torch.Tensor] = {}
+
+
 def prepare_static_weights_for_trtllm_fp4_moe(
     gemm1_weights: torch.Tensor,
     gemm2_weights: torch.Tensor,
@@ -341,7 +345,6 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         get_w2_permute_indices_with_cache,
     )
 
-    permute_indices_cache: dict[tuple[object, ...], torch.Tensor] = {}
     epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
     gemm1_intermediate_size = (
         2 * intermediate_size if is_gated_activation else intermediate_size
@@ -364,74 +367,79 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         torch.float8_e4m3fn
     ).reshape(num_experts, hidden_size, intermediate_size // 16)  # fp8 scaling factors
 
-    gemm1_weight_indices = _maybe_get_cached_w3_w1_permute_indices(
-        permute_indices_cache,
-        gemm1_weights_fp4[0].view(torch.uint8),
-        epilogue_tile_m,
-        is_gated_act_gemm=is_gated_activation,
+    device = gemm1_weights.device
+
+    def _cached_w13_idx(
+        sample: torch.Tensor, num_elts_per_sf: int | None
+    ) -> torch.Tensor:
+        key = (
+            "w13",
+            device,
+            tuple(sample.shape),
+            epilogue_tile_m,
+            num_elts_per_sf,
+            is_gated_activation,
+        )
+        idx = _TRTLLM_FP4_PERMUTE_CACHE.get(key)
+        if idx is None:
+            tmp: dict[tuple[object, ...], torch.Tensor] = {}
+            kw: dict[str, object] = {"is_gated_act_gemm": is_gated_activation}
+            if num_elts_per_sf is not None:
+                kw["num_elts_per_sf"] = num_elts_per_sf
+            idx = _maybe_get_cached_w3_w1_permute_indices(
+                tmp, sample, epilogue_tile_m, **kw
+            ).to(device)
+            _TRTLLM_FP4_PERMUTE_CACHE[key] = idx
+        return idx
+
+    def _cached_w2_idx(
+        sample: torch.Tensor, num_elts_per_sf: int | None
+    ) -> torch.Tensor:
+        key = ("w2", device, tuple(sample.shape), epilogue_tile_m, num_elts_per_sf)
+        idx = _TRTLLM_FP4_PERMUTE_CACHE.get(key)
+        if idx is None:
+            tmp: dict[tuple[object, ...], torch.Tensor] = {}
+            kw: dict[str, object] = (
+                {} if num_elts_per_sf is None else {"num_elts_per_sf": num_elts_per_sf}
+            )
+            idx = get_w2_permute_indices_with_cache(
+                tmp, sample, epilogue_tile_m, **kw
+            ).to(device)
+            _TRTLLM_FP4_PERMUTE_CACHE[key] = idx
+        return idx
+
+    gemm1_weight_indices = _cached_w13_idx(
+        gemm1_weights_fp4[0].view(torch.uint8), None
     )
-    gemm1_scale_indices = _maybe_get_cached_w3_w1_permute_indices(
-        permute_indices_cache,
-        gemm1_scales_linear_fp4[0].view(torch.uint8),
-        epilogue_tile_m,
-        num_elts_per_sf=16,
-        is_gated_act_gemm=is_gated_activation,
+    gemm1_scale_indices = _cached_w13_idx(
+        gemm1_scales_linear_fp4[0].view(torch.uint8), 16
     )
-    gemm2_weight_indices = get_w2_permute_indices_with_cache(
-        permute_indices_cache,
-        gemm2_weights_fp4[0].view(torch.uint8),
-        epilogue_tile_m,
+    gemm2_weight_indices = _cached_w2_idx(
+        gemm2_weights_fp4[0].view(torch.uint8), None
     )
-    gemm2_scale_indices = get_w2_permute_indices_with_cache(
-        permute_indices_cache,
-        gemm2_scales_linear_fp4[0].view(torch.uint8),
-        epilogue_tile_m,
-        num_elts_per_sf=16,
+    gemm2_scale_indices = _cached_w2_idx(
+        gemm2_scales_linear_fp4[0].view(torch.uint8), 16
     )
 
-    gemm1_weights_fp4_shuffled = torch.empty_like(gemm1_weights_fp4, dtype=torch.uint8)
-    gemm1_scales_fp4_shuffled = torch.empty_like(gemm1_scales_linear_fp4)
-    gemm2_weights_fp4_shuffled = torch.empty_like(gemm2_weights_fp4, dtype=torch.uint8)
-    gemm2_scales_fp4_shuffled = torch.empty_like(gemm2_scales_linear_fp4)
-    gemm1_scale_scratch = torch.empty_like(
-        gemm1_scales_linear_fp4[0], dtype=torch.uint8
+    gemm1_weights_fp4_shuffled = torch.index_select(
+        gemm1_weights_fp4.view(torch.uint8), 1, gemm1_weight_indices
     )
-    gemm2_scale_scratch = torch.empty_like(
-        gemm2_scales_linear_fp4[0], dtype=torch.uint8
+    gemm2_weights_fp4_shuffled = torch.index_select(
+        gemm2_weights_fp4.view(torch.uint8), 1, gemm2_weight_indices
     )
 
-    for expert_id in range(num_experts):
-        torch.index_select(
-            gemm1_weights_fp4[expert_id].view(torch.uint8),
-            0,
-            gemm1_weight_indices,
-            out=gemm1_weights_fp4_shuffled[expert_id],
-        )
-        torch.index_select(
-            gemm1_scales_linear_fp4[expert_id].view(torch.uint8),
-            0,
-            gemm1_scale_indices,
-            out=gemm1_scale_scratch,
-        )
-        gemm1_scales_fp4_shuffled[expert_id].view(torch.uint8).reshape(-1).copy_(
-            nvfp4_block_scale_interleave(gemm1_scale_scratch)
-        )
-
-        torch.index_select(
-            gemm2_weights_fp4[expert_id].view(torch.uint8),
-            0,
-            gemm2_weight_indices,
-            out=gemm2_weights_fp4_shuffled[expert_id],
-        )
-        torch.index_select(
-            gemm2_scales_linear_fp4[expert_id].view(torch.uint8),
-            0,
-            gemm2_scale_indices,
-            out=gemm2_scale_scratch,
-        )
-        gemm2_scales_fp4_shuffled[expert_id].view(torch.uint8).reshape(-1).copy_(
-            nvfp4_block_scale_interleave(gemm2_scale_scratch)
-        )
+    gemm1_scales_perm = torch.index_select(
+        gemm1_scales_linear_fp4.view(torch.uint8), 1, gemm1_scale_indices
+    )
+    gemm2_scales_perm = torch.index_select(
+        gemm2_scales_linear_fp4.view(torch.uint8), 1, gemm2_scale_indices
+    )
+    gemm1_scales_fp4_shuffled = nvfp4_block_scale_interleave(
+        gemm1_scales_perm
+    ).view(torch.float8_e4m3fn).reshape(gemm1_scales_linear_fp4.shape)
+    gemm2_scales_fp4_shuffled = nvfp4_block_scale_interleave(
+        gemm2_scales_perm
+    ).view(torch.float8_e4m3fn).reshape(gemm2_scales_linear_fp4.shape)
 
     return (
         gemm1_weights_fp4_shuffled,
