@@ -251,8 +251,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
     trainer, which frees a gathered unit only once every live worker has.
     """
 
-    # The plan belongs to one model's tensors.
-    supports_draft_weight_update = False
+    # Re-plans automatically when retargeted between target and draft models.
+    supports_draft_weight_update = True
     # How a backend names itself in messages; each backend sets it.
     backend_label: str
 
@@ -274,8 +274,9 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._buffer_bytes = DEFAULT_BUFFER_BYTES
         self._num_buffers = DEFAULT_NUM_BUFFERS
         self._num_producers = 0
-        # Built at the first start_weight_update after an init.
+        # Built at the first start_weight_update after an init (or model retarget).
         self._planned = False
+        self._planned_model: torch.nn.Module | None = None
         self._buckets: list[_Bucket] = []
         self._written: list[str] = []  # parameters the direct copies write
         # Receive arena: `num_buffers` slots of the largest bucket of at most
@@ -388,8 +389,10 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 "init_transfer_engine()."
             )
         start_reload(self.model)
-        if self._planned:
+        if self._planned and self._planned_model is self.model:
             return
+        if self._planned:
+            self._drop_plan()
         # Trace the real tensors `start_reload` just viewed back, so every
         # destination is the one direct reload restores.
         try:
@@ -411,7 +414,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 "the model is mid-reload; the next start_weight_update plans again"
             )
             raise
-        self._planned, self._buckets = True, buckets
+        self._planned, self._planned_model, self._buckets = True, self.model, buckets
         logger.info(
             "%s plan: %d buckets, %d pieces (%d loaded in full), "
             "%.1f MiB, receive arena %.1f MiB, in %.2f s",
@@ -694,10 +697,16 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         """Rerun post-load processing on the received weights."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def _drop_plan(self) -> None:
         self._planned = False
+        self._planned_model = None
         self._buckets, self._written = [], []
         if self._arena is not None:
             self._api.unpin(self._arena)
