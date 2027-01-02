@@ -163,6 +163,11 @@ def rotate_weights_for_fi_trtllm_fp8_per_tensor_moe(
     )
 
 
+# Cross-layer GPU cache keyed by (device, shape, epilogue_tile_m, is_w13, is_gated).
+_TRTLLM_PERMUTE_INDICES_CACHE: dict[tuple[object, ...], torch.Tensor] = {}
+_TRTLLM_SCRATCH_BUDGET_BYTES = 128 << 20
+
+
 def convert_moe_weights_to_flashinfer_trtllm_block_layout(
     cache_permute_indices: dict[torch.Size, torch.Tensor],
     w13_weight: torch.Tensor,
@@ -172,8 +177,9 @@ def convert_moe_weights_to_flashinfer_trtllm_block_layout(
     """Convert expert weights to FlashInfer's block layout.
 
     This reorders W13 and W2 in place into the expected epilogue-tiled block
-    layout and returns views of the shuffled weight tensors. Using one expert
-    as scratch space avoids allocating another full copy of both weights.
+    layout and returns views of the shuffled weight tensors. Chunked batched
+    reordering caps scratch memory while eliminating per-expert kernel launches
+    and host-to-device index transfers.
     """
     if w13_weight.dtype != torch.bfloat16 or w2_weight.dtype != torch.bfloat16:
         raise ValueError(
@@ -187,66 +193,74 @@ def convert_moe_weights_to_flashinfer_trtllm_block_layout(
 
     epilogue_tile_m = 128
     block_k = 128
-
-    # Reorder rows of W13 and W2 for fused gated activation and convert to the
-    # block layout expected by the FlashInfer kernel.
     num_experts = w13_weight.shape[0]
 
-    def _copy_permuted_expert_to_block_layout(
-        out: torch.Tensor,
-        expert_uint8: torch.Tensor,
-        source_indices: torch.Tensor,
-    ) -> None:
-        expert_blocks = expert_uint8.view(
-            expert_uint8.shape[0], out.shape[0], block_k
-        ).permute(1, 0, 2)
-        torch.index_select(
-            expert_blocks,
-            1,
-            source_indices.to(expert_uint8.device),
-            out=out,
+    def _get_gpu_permute_indices(
+        expert_uint8: torch.Tensor, is_w13: bool
+    ) -> torch.Tensor:
+        key = (
+            expert_uint8.device,
+            tuple(expert_uint8.shape),
+            epilogue_tile_m,
+            is_w13,
+            is_gated_act_gemm,
         )
+        cached = _TRTLLM_PERMUTE_INDICES_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if is_w13:
+            idx = _maybe_get_cached_w3_w1_permute_indices(
+                cache_permute_indices,
+                expert_uint8,
+                epilogue_tile_m,
+                is_gated_act_gemm=is_gated_act_gemm,
+            )
+            if is_gated_act_gemm:
+                idx = (idx + expert_uint8.shape[0] // 2) % expert_uint8.shape[0]
+        else:
+            idx = get_w2_permute_indices_with_cache(
+                cache_permute_indices,
+                expert_uint8,
+                epilogue_tile_m,
+            )
+        gpu_idx = idx.to(device=expert_uint8.device, non_blocking=True)
+        _TRTLLM_PERMUTE_INDICES_CACHE[key] = gpu_idx
+        return gpu_idx
 
     def _convert_weight_in_place(
         weight: torch.Tensor,
         is_w13: bool,
     ) -> torch.Tensor:
-        rows, cols = weight[0].view(torch.uint8).shape
-        block_layout_shape = (num_experts, cols // block_k, rows, block_k)
-        expert_scratch = torch.empty(
-            block_layout_shape[1:],
+        w_u8 = weight.view(torch.uint8)
+        rows, cols = w_u8.shape[1], w_u8.shape[2]
+        num_blocks = cols // block_k
+        block_layout_shape = (num_experts, num_blocks, rows, block_k)
+        if num_experts == 0:
+            return w_u8.view(block_layout_shape).view(torch.bfloat16)
+
+        gpu_indices = _get_gpu_permute_indices(w_u8[0], is_w13=is_w13)
+        expert_nbytes = max(1, rows * cols)
+        chunk_size = max(
+            1, min(num_experts, _TRTLLM_SCRATCH_BUDGET_BYTES // expert_nbytes)
+        )
+        scratch = torch.empty(
+            (chunk_size, num_blocks, rows, block_k),
             dtype=torch.uint8,
             device=weight.device,
         )
 
-        for i in range(num_experts):
-            expert_uint8 = weight[i].view(torch.uint8)
-            if is_w13:
-                permute_indices = _maybe_get_cached_w3_w1_permute_indices(
-                    cache_permute_indices,
-                    expert_uint8,
-                    epilogue_tile_m,
-                    is_gated_act_gemm=is_gated_act_gemm,
-                )
-                if is_gated_act_gemm:
-                    permute_indices = (
-                        permute_indices + expert_uint8.shape[0] // 2
-                    ) % expert_uint8.shape[0]
-            else:
-                permute_indices = get_w2_permute_indices_with_cache(
-                    cache_permute_indices,
-                    expert_uint8,
-                    epilogue_tile_m,
-                )
-
-            _copy_permuted_expert_to_block_layout(
-                expert_scratch,
-                expert_uint8,
-                permute_indices,
+        for start in range(0, num_experts, chunk_size):
+            end = min(start + chunk_size, num_experts)
+            c = end - start
+            chunk_u8 = w_u8[start:end]
+            chunk_blocks = chunk_u8.view(c, rows, num_blocks, block_k).permute(
+                0, 2, 1, 3
             )
-            expert_uint8.view(-1).copy_(expert_scratch.view(-1))
+            out = scratch[:c]
+            torch.index_select(chunk_blocks, 2, gpu_indices, out=out)
+            chunk_u8.view(-1).copy_(out.view(-1))
 
-        return weight.view(torch.uint8).view(block_layout_shape).view(torch.bfloat16)
+        return w_u8.view(block_layout_shape).view(torch.bfloat16)
 
     return (
         _convert_weight_in_place(w13_weight, is_w13=True),
